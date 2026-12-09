@@ -6694,7 +6694,6 @@ class Shell {
         this._tilesGridEl.style.display = '';
         this._tilesGridEl.classList.toggle('tiles-grouped', !!this.tilesGrouped);
         this._installTilesDrop();
-        this._updateDashboardPortInfo();
         const existing = new Map();
         for (const node of this._tilesGridEl.querySelectorAll('.tile')) {
             existing.set(Number(node.dataset.tileId), node);
@@ -6740,12 +6739,8 @@ class Shell {
             }
         }
         for (const old of existing.values()) old.remove();
-        // replaceChildren wipes the pinned header cards too — carry them
-        // across the re-render (FLEET bar above, port info below) instead of
-        // waiting for the next async refresh to repaint them.
-        const pinnedPorts = this._tilesGridEl.querySelector('.dashboard-port-info');
+        // Rebuild the tiles, then restore the fleet summary above them.
         this._tilesGridEl.replaceChildren(fragment);
-        if (pinnedPorts) this._tilesGridEl.insertBefore(pinnedPorts, this._tilesGridEl.firstChild);
         this._renderFleetBar();
     }
 
@@ -7316,7 +7311,7 @@ class Shell {
         if (!this._fleetBarEl || !this._fleetBarEl.isConnected) {
             this._fleetBarEl = el('div', { class: 'dashboard-fleet-bar' });
         }
-        // Always pinned above the port info card.
+        // Keep the fleet summary above the session tiles.
         if (this._tilesGridEl.firstChild !== this._fleetBarEl) {
             this._tilesGridEl.insertBefore(this._fleetBarEl, this._tilesGridEl.firstChild);
         }
@@ -7340,87 +7335,6 @@ class Shell {
         const kids = [row];
         if (callout.length) kids.push(el('div', { class: 'fleet-callout', text: callout.join('  ·  ') }));
         this._fleetBarEl.replaceChildren(...kids);
-    }
-
-    async _updateDashboardPortInfo() {
-        if (!this._tilesGridEl) return;
-
-        // _renderTiles fires on every snapshot, and each call used to start
-        // its own fetch; concurrent slow responses then stacked duplicate
-        // "Active Ports" cards (each removed the old card BEFORE its fetch
-        // and inserted AFTER). One in-flight fetch at a time, refreshed at
-        // most every 10s — the existing card stays up in the meantime.
-        if (this._portInfoBusy) return;
-        if (this._portInfoAt && Date.now() - this._portInfoAt < 10_000) return;
-        this._portInfoBusy = true;
-
-        try {
-            const backend = (window.__SOA_WEB__ || {})._resolvedBackend || '';
-            const token = (window.__SOA_WEB__ || {})._resolvedToken || '';
-            const url = new URL(backend + '/api/ports');
-            if (token) url.searchParams.set('t', token);
-
-            const res = await fetch(url.toString(), { credentials: 'include' });
-            if (!res.ok) return;
-
-            const { data } = await res.json();
-            this._portInfoAt = Date.now();
-            if (!this._tilesGridEl) return;
-            const count = data.ports.length;
-
-            const portInfo = el('div', { class: 'dashboard-port-info' });
-            const header = el('div', { class: 'dashboard-port-header' });
-            const countLabel = count === 1 ? '1 Active Port' : `${count} Active Ports`;
-            const countEl = el('span', { class: 'dashboard-port-count', text: countLabel });
-            header.appendChild(countEl);
-
-            if (data.conflict) {
-                const conflictEl = el('span', {
-                    class: 'dashboard-port-conflict',
-                    text: `⚠ Port ${data.conflict.port} conflict`
-                });
-                header.appendChild(conflictEl);
-            }
-
-            portInfo.appendChild(header);
-
-            if (count > 0) {
-                const list = el('div', { class: 'dashboard-port-list' });
-                // Every port is clickable → opens it in the preview (proxied
-                // through /preview/<port>/ so it's viewable here and on paired
-                // phones). It's always safe — the proxy only ever reaches your
-                // own localhost; non-web ports just render whatever they serve.
-                data.ports.forEach(p => {
-                    const item = el('button', {
-                        class: 'dashboard-port-item',
-                        type: 'button',
-                        title: `Open localhost:${p.port} (${p.process}) in the preview`,
-                        text: `:${p.port} — ${p.process}`,
-                        onclick: async () => {
-                            try {
-                                const wp = await import('/assets/previewPanel.js?v=3');
-                                wp.openPreviewModal(this, String(p.port));
-                            } catch (err) { console.warn('[ports] preview open failed', err); }
-                        },
-                    });
-                    list.appendChild(item);
-                });
-                portInfo.appendChild(list);
-            }
-
-            // Swap in atomically: clear every existing copy (including any
-            // duplicates an older build left behind) only now that the
-            // replacement is ready, then pin below the FLEET bar if present.
-            this._tilesGridEl.querySelectorAll('.dashboard-port-info').forEach(n => n.remove());
-            const anchor = (this._fleetBarEl && this._fleetBarEl.isConnected)
-                ? this._fleetBarEl.nextSibling
-                : this._tilesGridEl.firstChild;
-            this._tilesGridEl.insertBefore(portInfo, anchor);
-        } catch (e) {
-            // Silently fail - port info is optional
-        } finally {
-            this._portInfoBusy = false;
-        }
     }
 
     _removeTilesGrid() {
