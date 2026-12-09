@@ -39,6 +39,12 @@ const VOICE_DEFAULTS = {
   useModel: true,          // allow the /api/voice/interpret fallback
   verbosity: 'brief',      // 'brief' | 'detailed'
   duckWhileSpeaking: true, // ignore transcripts while TTS is talking
+  // Say a short confirmation after a control runs ("Chat.", "First tab.").
+  // Useful when the mic is across the room and you cannot see the screen;
+  // grating when you can, because it narrates a button you just pressed. It is
+  // only the CONFIRMATIONS: spoken answers you actually asked for (read the
+  // output, status, usage) are never affected by this.
+  speakConfirmations: true,
 };
 
 class VoiceControl {
@@ -635,6 +641,7 @@ class VoiceControl {
   }
 
   setVerbosity(level) { this.set('verbosity', level); }
+  setSpeakConfirmations(on) { this.set('speakConfirmations', !!on); }
   setRate(rate) { this.set('rate', Math.max(0.5, Math.min(2.0, Number(rate) || 1))); }
   setVoice(voiceURI) { this.set('voiceURI', voiceURI || null); }
   setWakeWord(word) { this.set('wakeWord', String(word || '').toLowerCase().trim() || 'hey anton'); }

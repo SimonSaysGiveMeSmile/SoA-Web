@@ -152,6 +152,18 @@ const VOICE_ACTIONS = [
     click: '#toggle-tts', say: 'Speech toggled.',
   },
   {
+    // The standing preference, not just this sentence: 'shut_up' below cancels
+    // the line being spoken, this stops the per-control announcements for good.
+    id: 'toggle_confirmations', label: 'Confirm controls out loud', group: 'Audio',
+    phrases: ['stop confirming', 'stop announcing', 'stop saying what you did', 'start confirming'],
+    run: (shell, ctx) => {
+      const on = ctx.voice.settings.speakConfirmations === false;
+      ctx.voice.setSpeakConfirmations(on);
+      // Turning them OFF answers with silence, which is the honest confirmation.
+      return on ? 'Confirming out loud.' : null;
+    },
+  },
+  {
     id: 'shut_up', label: 'Stop talking', group: 'Audio',
     phrases: ['be quiet', 'shut up', 'stop talking', 'quiet', 'stop reading'],
     say: null,            // silence is the confirmation

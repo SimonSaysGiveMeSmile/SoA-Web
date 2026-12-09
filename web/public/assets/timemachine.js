@@ -261,6 +261,22 @@ async function _gcBlobs() {
 // Every tab's raw bytes from the daemon in one call. Returns null — not an
 // empty map — when it cannot be reached, so the caller can tell "the daemon
 // says these tabs are empty" apart from "there was no daemon to ask".
+async function _fetchNotes(shell) {
+    try {
+        const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        const timer = ctl ? setTimeout(() => ctl.abort(), FETCH_TIMEOUT_MS) : null;
+        let r;
+        try {
+            r = await fetch(_api(shell, '/api/notes'), {
+                credentials: 'include', signal: ctl ? ctl.signal : undefined,
+            });
+        } finally { if (timer) clearTimeout(timer); }
+        if (!r || !r.ok) return null;
+        const j = await r.json();
+        return (j && Array.isArray(j.notes)) ? j.notes : null;
+    } catch (_) { return null; }
+}
+
 async function _fetchFleetScrollback(shell) {
     try {
         const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null;
@@ -355,6 +371,11 @@ export async function snapshotNow(shell) {
         }
         tabs.push(entry);
     }
+    // The notepad rides along: the daemon already keeps notes.json + lastgood +
+    // a bak ring, and folding the note set into every snapshot adds an
+    // off-daemon copy in IndexedDB for free. Best-effort — a daemon that can't
+    // answer within the timeout costs the snapshot nothing but this field.
+    const notes = await _fetchNotes(shell);
     const ctxPct = {};
     for (const [id, p] of shell._ctxPct || []) ctxPct[id] = p;
     const agentStatus = {};
@@ -371,6 +392,7 @@ export async function snapshotNow(shell) {
         ctxPct,
         agentStatus,
     };
+    if (notes) snap.notes = notes;
     // Never snapshot an empty fleet over a good history: a snapshot taken during
     // boot (or right after a daemon restart, before tabs rehydrate) would
     // otherwise become the newest entry and look like "everything was closed".
@@ -403,6 +425,7 @@ export async function listSnapshots() {
         v: s.v || 1,
         avgCtx: _avgCtx(s),
         viewMode: s.viewMode,
+        noteCount: Array.isArray(s.notes) ? s.notes.length : 0,
     }));
 }
 

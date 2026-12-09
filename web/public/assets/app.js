@@ -18,16 +18,32 @@
 
 import { Bridge, INPUT_KIND } from '/assets/bridge.js?v=19';
 import { AudioFX } from '/assets/audiofx.js?v=18';
-import { mountSidebar, setSidebarHidden } from '/assets/widgets.js?v=agent-unlock-20261014';
-import { t as tr, getLang, setLang, applyStatic, LANGS } from '/assets/i18n.js?v=32';
-import { getSettings, onSettings, openSettingsModal, saveSettings, iso2ToFlagEmoji } from '/assets/settings.js?v=pair-scan-20260930';
+import { mountSidebar, setSidebarHidden } from '/assets/widgets.js?v=perms-low-20261124';
+import { t as tr, getLang, setLang, applyStatic, LANGS } from '/assets/i18n.js?v=36';
+import { getSettings, onSettings, openSettingsModal, saveSettings, iso2ToFlagEmoji } from '/assets/settings.js?v=perms-low-20261124';
 import { PERF, ptime, pstream, prender } from '/assets/perf.js?v=2';
 import { pickFolder } from '/assets/folderPicker.js?v=1';
-import { mountContextPanel } from '/assets/contextPanel.js?v=cli-support-20261005b';
-import { resolveTheme, xtermTheme, applyThemeAttr, onSystemThemeChange } from '/assets/theme.js?v=desktop-packs-20260930';
+import { mountContextPanel } from '/assets/contextPanel.js?v=context-panel-sync-20261119';
+import { resolveTheme, xtermTheme, applyThemeAttr, onSystemThemeChange } from '/assets/theme.js?v=default-w11-20261102';
 import { sessionMetadata, modelBadge } from '/m/sessionMetadata.js';
+import { attachDesktopFailover, findWorkingDoor, doorsSupported } from '/assets/doors.js?v=doors-20261031';
+import { maybeFocus, onAutoFocusChange, isEditable as isTextField } from '/m/focusPolicy.js?v=kbd-20261029b';
+import { loadRecord as loadTabOrg, saveRecord as saveTabOrg, reconcile as reconcileTabOrg, isArchived, archivedIds, setArchived, archivedAt, markUsed, lastUsed, sortIds, matches as tabMatches, ago as agoText, SORT_MODES, SORT_LABELS, SORT_HINTS } from '/m/tabOrganizer.js?v=tab-organizer-20261105';
 
 const CFG = (window.__SOA_WEB__ = window.__SOA_WEB__ || {});
+
+// Open the Mac control page. Inside a Home Screen app on iOS, window.open
+// hands the page to an in-app browser sheet that keeps its own bars and has
+// no full-screen API, so a same-origin page is opened in place instead: it
+// keeps the app's bar-less window, and its Back button returns here.
+function openMacControl(url) {
+    let inApp = false;
+    try { inApp = !!navigator.standalone || ['standalone', 'fullscreen'].some(m => matchMedia(`(display-mode: ${m})`).matches); } catch (_) {}
+    let same = false;
+    try { same = new URL(url, location.href).origin === location.origin; } catch (_) {}
+    if (inApp && same) location.assign(url);
+    else window.open(url, '_blank', 'noopener');
+}
 const LS_KEY = 'soa_web_backend';
 
 // On HTTPS pages, http://127.0.0.1 is blocked as mixed content but
@@ -39,13 +55,37 @@ function normalizeBackend(backend) {
     return backend.replace(/\/+$/, '');
 }
 
+// A backend must be an absolute http(s) origin with a real host. Anything else
+// is junk we should never probe: a hostless string like "https://" survives
+// normalizeBackend() as "https:", and `new URL('https:' + '/api/ping')` quietly
+// re-parses into `https://api/ping` — a request to a host named "api" that
+// fails ERR_NAME_NOT_RESOLVED on every single page load. Reject it at the door
+// (and, for a saved pairing, purge it) so the probe never runs.
+function usableBackend(backend) {
+    const s = normalizeBackend(String(backend || ''));
+    if (!s) return null;
+    let u;
+    try { u = new URL(s); } catch (_) { return null; }
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+    if (!u.host) return null;
+    return s;
+}
+
 function loadSaved() {
     try {
         const raw = localStorage.getItem(LS_KEY);
         if (!raw) return null;
         const j = JSON.parse(raw);
         if (!j || typeof j.backend !== 'string') return null;
-        return { backend: normalizeBackend(j.backend), token: j.token || '', unlock: typeof j.unlock === 'string' ? j.unlock : '' };
+        const backend = usableBackend(j.backend);
+        if (!backend) {
+            // Unreachable pairings are kept (a daemon restart must not un-pair
+            // the browser) — but a MALFORMED one can never come back, so drop it.
+            console.warn('[soa-web] discarding malformed saved backend:', j.backend);
+            try { localStorage.removeItem(LS_KEY); } catch (_) {}
+            return null;
+        }
+        return { backend, token: j.token || '', unlock: typeof j.unlock === 'string' ? j.unlock : '' };
     } catch (_) { return null; }
 }
 
@@ -90,10 +130,18 @@ function pickBackendFromURL() {
     const cleanQuery = q.toString();
     const cleanUrl = location.pathname + (cleanQuery ? '?' + cleanQuery : '') + location.hash;
     history.replaceState(null, '', cleanUrl);
-    return { backend: normalizeBackend(backend), token };
+    const usable = usableBackend(backend);
+    if (!usable) {
+        console.warn('[soa-web] ignoring malformed ?backend=:', backend);
+        return null;
+    }
+    return { backend: usable, token };
 }
 
 async function probePing(backend, token, timeoutMs = 2500) {
+    // Last line of defence: every caller validates first, but a hostless
+    // backend here would fire a doomed cross-origin request on every load.
+    if (!usableBackend(backend)) return null;
     const ctl = new AbortController();
     const timer = setTimeout(() => ctl.abort(), timeoutMs);
     try {
@@ -210,7 +258,8 @@ function bootUnlockPrompt(backend, { wantToken = false } = {}) {
             resolve(r);
         });
         form.querySelector('.boot-unlock-back').addEventListener('click', () => { form.remove(); resolve(null); });
-        setTimeout(() => { try { pw.focus(); } catch (_) {} }, 60);
+        // Shown at boot, not from a tap: on a touch screen the user taps the field.
+        setTimeout(() => maybeFocus(pw), 60);
     });
 }
 
@@ -464,6 +513,7 @@ class TabRuntime {
         this._opened = false;
         this._onData = null;
         this._onResize = null;
+        this._agent = null;
         // Scrollback handed to us in HELLO before this tab's container is
         // visible. Writing it into a hidden xterm means writing at the
         // default 80×24, so any absolute cursor positioning in the stream
@@ -545,7 +595,7 @@ class TabRuntime {
             type: 'button',
             hidden: 'hidden',
             title: tr('term.live.hint'),
-            onclick: () => { this.scrollToBottom(); this.focus(); },
+            onclick: () => { this.scrollToBottom(); maybeFocus(this); },
         }, tr('term.live'));
         this._liveBtn.hidden = true;
         this.container.appendChild(this._liveBtn);
@@ -567,6 +617,7 @@ class TabRuntime {
             this._touchY = y;
         }, { passive: true });
         this._attachTouchScroll();
+        this._attachTouchFocusGuard();
         if (this._onData) this.term.onData(d => this._onData && this._onData(d));
         if (this._onResize) this.term.onResize(({ cols, rows }) => this._onResize && this._onResize(cols, rows));
         if (this._onTitle) this.term.onTitleChange(t => this._onTitle && this._onTitle(t));
@@ -639,6 +690,38 @@ class TabRuntime {
         const end = () => { lastY = null; };
         c.addEventListener('touchend', end, { passive: true, capture: true });
         c.addEventListener('touchcancel', end, { passive: true, capture: true });
+    }
+
+    // ── A drag is not a tap ─────────────────────────────────────────────
+    //
+    // xterm focuses its hidden textarea on mousedown, and a touch screen sends
+    // one after a tap. That is how tapping the terminal opens the keyboard, and
+    // it should. A scroll, a pinch or a long press is reading, not typing, so a
+    // mousedown or focus that lands within a moment of one is dropped before
+    // xterm sees it. Touch events only; a mouse never trips this.
+    _attachTouchFocusGuard() {
+        const c = this.container;
+        let sx = 0, sy = 0, t0 = 0, drag = false, until = 0;
+        c.addEventListener('touchstart', (e) => {
+            if (e.touches.length !== 1) { drag = true; return; }
+            sx = e.touches[0].clientX; sy = e.touches[0].clientY;
+            t0 = performance.now(); drag = false;
+        }, { passive: true, capture: true });
+        c.addEventListener('touchmove', (e) => {
+            const p = e.touches[0];
+            if (e.touches.length !== 1 || (p && Math.hypot(p.clientX - sx, p.clientY - sy) > 10)) drag = true;
+        }, { passive: true, capture: true });
+        const end = () => {
+            if (drag || performance.now() - t0 > 500) until = performance.now() + 600;
+        };
+        c.addEventListener('touchend', end, { passive: true, capture: true });
+        c.addEventListener('touchcancel', () => { until = performance.now() + 600; }, { passive: true, capture: true });
+        c.addEventListener('mousedown', (e) => {
+            if (performance.now() < until) { e.preventDefault(); e.stopPropagation(); }
+        }, true);
+        c.addEventListener('focusin', (e) => {
+            if (performance.now() < until && isTextField(e.target)) e.target.blur();
+        }, true);
     }
 
     // ── Following the tail ──────────────────────────────────────────────
@@ -866,6 +949,20 @@ class TabRuntime {
         }
     }
 
+    // A saved screen can retain the previous CLI's all-motion mouse mode.
+    // Codex then receives pointer reports as prompt text ("<35;9;13M").
+    // Clear only mouse modes when we identify Codex or restore its snapshot;
+    // keep the screen, paste mode and keyboard state, and let a subsequent
+    // LIVE application request enable mouse controls again.
+    static MOUSE_RESET = '\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1015l';
+
+    setAgent(agent) {
+        const next = agent === 'codex' || agent === 'claude' ? agent : null;
+        if (next === this._agent) return;
+        this._agent = next;
+        if (next === 'codex') this.write(TabRuntime.MOUSE_RESET);
+    }
+
     resetReplay(data = '') {
         if (this._replayTimer) clearTimeout(this._replayTimer);
         this._replayTimer = null;
@@ -878,7 +975,7 @@ class TabRuntime {
         this._replayTruncated = false;
         this._resetPending = true;
         this._bandCache.clear();
-        this.queueReplay(data);
+        this.queueReplay(data && this._agent === 'codex' ? data + TabRuntime.MOUSE_RESET : data);
     }
 
     flushPendingReplay() {
@@ -1462,6 +1559,14 @@ class Shell {
         this._tabCwd = new Map();
         this.order = [];
         this.activeId = null;
+        // Tab organizer (search · sort · archive) — per-device VIEW state kept in
+        // this browser (/m/tabOrganizer.js, shared with the phone companion).
+        // this.order stays the server's manual order; the strip, tiles and tab
+        // shortcuts read _displayOrder() instead. Nothing here reaches the daemon:
+        // an archived tab keeps running, it is just off the strip.
+        this._org = loadTabOrg(this._orgStorage());
+        this._orgLastOut = new Map();  // tabId → ms of its last terminal output (Activity sort)
+        this._orgView = null;          // the sorted order last shown (re-sorted on a throttle)
         // CHAT view state — IM-style messaging with the active agent (the top tab
         // strip selects who). Threads keyed by tab id + an away-unread counter.
         this._chatThreads = new Map();   // tabId → [{ from:'you'|'agent', full, t }]
@@ -1650,7 +1755,7 @@ class Shell {
             tmBtn.addEventListener('click', async () => {
                 this.audio.play('panels');
                 try {
-                    const tm = await import('/assets/timemachine.js?v=4');
+                    const tm = await import('/assets/timemachine.js?v=5');
                     tm.openTimemachineModal(this);
                 } catch (err) {
                     console.warn('[timemachine] open failed', err);
@@ -1659,12 +1764,36 @@ class Shell {
         }
 
 
+        // Reload app (⋯ MORE): a fresh copy of the UI without quitting. Only
+        // this page reloads — the server, tabs and every saved setting, token
+        // and unlock in storage are left alone. If a service worker controls
+        // the page (the web build), ask it for an update first so the reload
+        // is not served from a stale cache.
+        const reloadBtn = $('#reload-app');
+        if (reloadBtn) reloadBtn.addEventListener('click', async () => {
+            reloadBtn.disabled = true;
+            try {
+                const reg = navigator.serviceWorker && await navigator.serviceWorker.getRegistration();
+                if (reg) {
+                    await Promise.race([reg.update(), new Promise(r => setTimeout(r, 3000))]);
+                    const next = reg.waiting || reg.installing;
+                    if (next) next.postMessage({ type: 'SKIP_WAITING' });
+                }
+            } catch (_) {}
+            location.reload();
+        });
+
         // Restart the SoA server (⋯ MORE menu). Interrupts every tab's in-flight
         // turn for a few seconds, but tabs + tunnel + Claude sessions re-adopt on
         // boot (boot-resume respawns PTYs and auto-resumes Claude), so it's safe.
         // Confirm first, then POST; the WS drops during the restart and the client
         // auto-reconnects on its own.
         const restartBtn = $('#restart-daemon');
+        const desktopShareBtn = $('#desktop-share');
+        if (desktopShareBtn) desktopShareBtn.addEventListener('click', () => {
+            this.bridge.input(desktopShareBtn.getAttribute('aria-pressed') === 'true'
+                ? INPUT_KIND.DESKTOP_STOP : INPUT_KIND.DESKTOP_START);
+        });
         if (restartBtn) {
             restartBtn.addEventListener('click', async () => {
                 this.audio.play('panels');
@@ -1736,6 +1865,10 @@ class Shell {
 
         const sideBtn = $('#toggle-sidebar');
         const stageEl = $('.stage');
+        // Tab manager: find, sort and archive tabs (also Ctrl/Cmd+Shift+F).
+        const tabMgrBtn = $('#tab-manager');
+        if (tabMgrBtn) tabMgrBtn.addEventListener('click', () => this._toggleTabManager());
+        this._paintTabManagerBtn();
         // On phone-sized viewports the sidebar is an overlay, not a
         // permanent column — start it closed so the terminal owns the
         // full width on first load. Desktop keeps its existing behavior.
@@ -1795,6 +1928,8 @@ class Shell {
             try { localStorage.setItem('soa_context_off', off ? '1' : '0'); } catch (_) {}
             this._fitActive();
         };
+        // The context panel's Code shortcut opens the panel through this.
+        this._setContextOff = setContextOff;
         // Reflect the initial state without persisting it: an unvisited phone
         // shouldn't have "closed" written into localStorage as a preference.
         if (ctxPull) ctxPull.setAttribute('aria-expanded', ctxOff ? 'false' : 'true');
@@ -1878,10 +2013,63 @@ class Shell {
                 else closeMore();
             });
             // Picking an action runs its own handler, then the menu dismisses.
+            // The Panel layout row is only a frame: its three maps are the targets.
             moreMenu.addEventListener('click', (e) => {
-                if (e.target.closest('.more-item')) setTimeout(closeMore, 0);
+                const item = e.target.closest('.more-item');
+                if (!item || (item.classList.contains('mi-layout') && !e.target.closest('.mi-layout-opt'))) return;
+                setTimeout(closeMore, 0);
             });
         }
+
+        // Panel layout (⋯ MORE → Panel layout, Ctrl/Cmd+Shift+\ cycles):
+        // standard (sidebar left, panel right), swapped (panel left, sidebar
+        // right) or left (the panel beside the sidebar). Per device; the <head>
+        // script applies the saved choice pre-paint and CSS keyed on data-sides
+        // does the arranging, so this only sets the attribute and re-fits.
+        const SIDES = ['standard', 'swapped', 'left'];
+        const layoutRow = $('#panel-layout');
+        const layoutOpts = layoutRow ? [...layoutRow.querySelectorAll('.mi-layout-opt')] : [];
+        const curSides = () => {
+            const v = document.documentElement.dataset.sides;
+            return SIDES.includes(v) ? v : 'standard';
+        };
+        const syncLayout = () => {
+            const cur = curSides();
+            for (const b of layoutOpts) {
+                const on = b.dataset.layout === cur;
+                b.setAttribute('aria-checked', on ? 'true' : 'false');
+                b.tabIndex = on ? 0 : -1;
+            }
+        };
+        this._setSides = (mode) => {
+            if (!SIDES.includes(mode) || mode === curSides()) { syncLayout(); return; }
+            const root = document.documentElement;
+            if (mode === 'standard') delete root.dataset.sides;
+            else root.dataset.sides = mode;
+            try { localStorage.setItem('soa-web:sides', mode); } catch (_) {}
+            syncLayout();
+            this.audio.play('panels');
+            // The terminal column moved and may have changed width.
+            this._fitActive();
+            requestAnimationFrame(() => this._fitActive());
+        };
+        this._toggleSides = () => this._setSides(SIDES[(SIDES.indexOf(curSides()) + 1) % SIDES.length]);
+        for (const b of layoutOpts) b.addEventListener('click', () => this._setSides(b.dataset.layout));
+        // Arrow keys move between the three maps; Enter/Space (the button's own
+        // activation) picks one.
+        if (layoutRow) layoutRow.addEventListener('keydown', (e) => {
+            const at = layoutOpts.indexOf(document.activeElement);
+            if (at < 0) return;
+            const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key];
+            const to = e.key === 'Home' ? 0 : e.key === 'End' ? layoutOpts.length - 1
+                : step ? (at + step + layoutOpts.length) % layoutOpts.length : -1;
+            if (to < 0) return;
+            e.preventDefault();
+            for (const b of layoutOpts) b.tabIndex = -1;
+            layoutOpts[to].tabIndex = 0;
+            layoutOpts[to].focus();
+        });
+        syncLayout();
 
         // Full screen (inside the expandable tray). Hidden where the Fullscreen
         // API is missing; aria-pressed follows the real state, so Esc / F11
@@ -1917,7 +2105,7 @@ class Shell {
             const backend = CFG._resolvedBackend || '';
             let url = path;
             if (backend) { try { url = apiUrl(backend, CFG._resolvedToken || '', path); } catch (_) {} }
-            window.open(url, '_blank', 'noopener');
+            openMacControl(url);
         });
 
         // Theme toggle (toolbar): flip between dark and light. The full set
@@ -1982,6 +2170,17 @@ class Shell {
 
         this._initRecovery();
 
+        // A hardware keyboard turning up on a touch screen (or the setting
+        // flipping to Always) is the moment autofocus starts to apply: hand the
+        // active terminal the caret, unless something else already holds it.
+        onAutoFocusChange(allowed => {
+            if (!allowed || this.viewMode !== 'tabs') return;
+            const a = document.activeElement;
+            if (a && a !== document.body) return;
+            const rt = this.tabs.get(this.activeId);
+            if (rt) maybeFocus(rt);
+        });
+
         bridge.addEventListener('hello',     e => this._onHello(e.detail));
         bridge.addEventListener('replay',    e => this._onReplay(e.detail));
         bridge.addEventListener('snapshot',  e => this._onSnapshot(e.detail));
@@ -1990,6 +2189,7 @@ class Shell {
         bridge.addEventListener('term-size', e => this._onTermSize(e.detail));
         bridge.addEventListener('term-exit', e => this._onTermExit(e.detail));
         bridge.addEventListener('status',    e => this._onStatus(e.detail));
+        bridge.addEventListener('desktop-status', e => this._onDesktopStatus(e.detail));
         bridge.addEventListener('tts',       e => { this._onTTS(e.detail); this._onAgentMessage(e.detail); });
         bridge.addEventListener('manager',   e => this._onManager(e.detail));
         // bridge.js re-emits every frame as a DOM event named after msg.t, so a
@@ -2022,6 +2222,8 @@ class Shell {
     }
 
     _onStatus({ state, attempt, retryIn }) {
+        if (state === 'open') this.bridge.input(INPUT_KIND.DESKTOP_STATUS);
+        if (state === 'closed') this._onDesktopStatus({ state: 'off' });
         // The moment the link drops is the moment the archive must be current.
         if (state === 'closed') this._archiveTabs();
         this._updateRecovery(state, attempt, retryIn);
@@ -2035,6 +2237,18 @@ class Shell {
             if (state === 'open')   this.audio.play('granted');
         }
         this._prevConnState = state;
+    }
+
+    _onDesktopStatus({ state, message }) {
+        const button = $('#desktop-share');
+        if (!button) return;
+        const on = state === 'ready' || state === 'live';
+        button.setAttribute('aria-pressed', on ? 'true' : 'false');
+        button.classList.toggle('active', on);
+        button.dataset.label = on ? 'Stop sharing' : state === 'error' ? 'Retry sharing' : 'Share screen';
+        button.title = on ? 'Stop sharing this Mac display' : state === 'error'
+            ? 'Retry screen capture' : "Share this Mac's display with paired devices";
+        if (state === 'error' && message) console.warn('[desktop share]', message);
     }
 
     // ── Recovery panel ──────────────────────────────────────────────────
@@ -2077,7 +2291,7 @@ class Shell {
         // Re-pair from here: the daemon this page knew is unreachable, and on a
         // tablet the camera is the shortest way to a desktop that is up.
         const pairBtn = $('#recovery-pair');
-        if (pairBtn) import('/assets/pairScan.js?v=pair-scan-20260930').then((m) => {
+        if (pairBtn) import('/assets/pairScan.js?v=pair-scan-sync-20261119').then((m) => {
             if (!m.cameraLikely()) return;
             pairBtn.hidden = false;
             pairBtn.addEventListener('click', () => m.openPairSheet());
@@ -2167,9 +2381,12 @@ class Shell {
             // jumping to the session-global activeId (which another device may
             // have moved). Only a fresh load (activeId still null) adopts the
             // server's last-viewed tab.
+            this._orgReconcile(tabs);
             const keepLocal = this.activeId != null && tabs.some(t => t.id === this.activeId);
+            // A fresh load skips a tab this device archived (it can still be opened from the tab manager).
             const target = keepLocal ? this.activeId
-                : (activeId && tabs.some(t => t.id === activeId)) ? activeId : tabs[0].id;
+                : (activeId && tabs.some(t => t.id === activeId) && !this._isTabArchived(activeId)) ? activeId
+                : (this._displayOrder()[0] ?? tabs[0].id);
             this._activate(target);
             // Tell the PTY what width we actually ended up at. _activate's
             // fitNow goes through the debounced _onResize (60ms) — good for
@@ -2235,6 +2452,7 @@ class Shell {
         // from another device sharing the session, must reorder the local tab
         // bar. _ensureTab only appends new ids, so adopt the snapshot order.
         this.order = tabs.map(t => t.id);
+        this._orgReconcile(tabs);
         this._syncTabsUI(tabs);
         // Per-device active tab: do NOT follow the session-global activeId on
         // routine snapshots. Adopt it only when (a) this is effectively initial
@@ -2248,7 +2466,7 @@ class Shell {
         if (this.activeId == null) {
             // Fresh page / reload: restore the last-viewed tab.
             this._adoptNewTabIds = null;
-            const initial = serverActiveValid ? activeId : (tabs[0] ? tabs[0].id : null);
+            const initial = serverActiveValid && !this._isTabArchived(activeId) ? activeId : (this._displayOrder()[0] ?? (tabs[0] ? tabs[0].id : null));
             if (initial && initial !== this.activeId) this._activate(initial);
         } else if (this._adoptNewTabIds && serverActiveValid && !this._adoptNewTabIds.has(activeId)) {
             // This device created/restored a tab and this is its new id — focus it.
@@ -2257,7 +2475,7 @@ class Shell {
         } else if (!this.tabs.has(this.activeId)) {
             // The tab we were viewing disappeared from the snapshot (closed,
             // possibly by another device): fall back locally to the first tab.
-            const fallback = tabs[0] ? tabs[0].id : null;
+            const fallback = this._displayOrder()[0] ?? (tabs[0] ? tabs[0].id : null);
             if (fallback) this._activate(fallback); else this.activeId = null;
         }
         // Otherwise keep the user's current local active tab untouched.
@@ -2307,6 +2525,9 @@ class Shell {
         if (PERF.on) pstream(data ? data.length : 0);
         const t = this.tabs.get(id);
         if (t) {
+            // Activity sort: when this tab last printed anything (re-sort is throttled).
+            this._orgLastOut.set(id, Date.now());
+            if (this._org.sort === 'activity') this._orgResortSoon();
             // Virtualization: only the on-screen terminal parses live into xterm;
             // hidden tabs buffer the raw bytes and catch up via flushPendingReplay
             // on switch — so many sessions run ~1 live ANSI parser, not N. Status
@@ -2403,7 +2624,7 @@ class Shell {
         const rt = new TabRuntime(id, title);
         this.termsEl.appendChild(rt.container);
         rt.attach(
-            data => this.bridge.input(INPUT_KIND.TERM_KEYS, { id, text: data }),
+            data => { this.bridge.input(INPUT_KIND.TERM_KEYS, { id, text: data }); this._orgTouch(id); },
             (cols, rows) => this.bridge.input(INPUT_KIND.TERM_RESIZE, { id, cols, rows, hidden: this._notLooking() }),
             t => this.bridge.input(INPUT_KIND.SET_TITLE, { id, title: t }),
         );
@@ -2432,9 +2653,22 @@ class Shell {
         this._ctxPct.delete(id);
         this._previewUrls.delete(id);
         this._previewVisible.delete(id);
+        this._orgLastOut.delete(id);
         if (this.activeId === id) {
-            const next = this.order[0];
+            const next = this._displayOrder()[0] ?? this.order[0];
             if (next) this._activate(next); else this.activeId = null;
+        }
+    }
+
+    // Give the visible terminal the caret when focusPolicy allows it (desktop,
+    // or a touch screen with a hardware keyboard). When it does not, a caret
+    // left in a terminal that is now hidden is let go, or the next keys would
+    // land in a tab nobody can see.
+    _focusTerm(rt) {
+        if (!rt || maybeFocus(rt)) return;
+        const a = document.activeElement;
+        if (a && a.closest && a.closest('.xterm') && !rt.container.contains(a)) {
+            try { a.blur(); } catch (_) {}
         }
     }
 
@@ -2443,6 +2677,7 @@ class Shell {
         const prevId = this.activeId;
         const sameTab = this.activeId === id;
         this.activeId = id;
+        if (!sameTab) this._orgTouch(id, true);
         if (this.viewMode === 'chat') {
             // In CHAT mode the top tab strip selects which agent you're messaging;
             // skip painting/focusing the terminal hidden under the chat overlay.
@@ -2453,7 +2688,7 @@ class Shell {
             this._renderChat();
             this._renderChatStatus();
             this._updateChatBtn();
-            if (this._chatInput) this._chatInput.focus();
+            maybeFocus(this._chatInput);
             if (switching) this.audio.play('panels');
             return;
         }
@@ -2484,7 +2719,7 @@ class Shell {
                 this._paintRendererStatus();
                 rt.flushPendingReplay();
                 rt.scrollToBottom();
-                rt.focus();
+                this._focusTerm(rt);
                 // flushPendingReplay paints the grid without going through
                 // _onTermData, so seed the dirty flag to re-scan ctx%/status on
                 // the next tick instead of waiting for the ~8s full sweep.
@@ -2500,13 +2735,18 @@ class Shell {
     }
 
     _syncTabsUI(list) {
-        const tabs = list || this.order.map(id => ({ id, title: (this.tabs.get(id) || {}).title }));
+        const all = list || this.order.map(id => ({ id, title: (this.tabs.get(id) || {}).title }));
+        // The strip shows the organizer's view: archived tabs left out, the
+        // rest in the chosen sort (manual = the server's order, untouched).
+        const byId = new Map(all.map(t => [t.id, t]));
+        const tabs = this._displayOrder().filter(id => byId.has(id)).map(id => byId.get(id));
+        this._paintTabManagerBtn();
         // agentStatus is intentionally NOT folded into this signature: status
         // changes are applied as a targeted data-agent attribute swap in
         // _setStatus, so including it here would rebuild all N tab buttons on
         // every working↔done flip. Only structural changes (set/title/active)
         // bust the row cache.
-        const signature = tabs.map(t => `${t.id}:${t.title || ''}:${this._agentKind.get(t.id) || ''}:${this._agentModel.get(t.id) || ''}:${this._agentEffort.get(t.id) || ''}`).join('|') + '#' + (this.activeId || 0);
+        const signature = tabs.map(t => `${t.id}:${t.title || ''}:${this._agentKind.get(t.id) || ''}:${this._agentModel.get(t.id) || ''}:${this._agentEffort.get(t.id) || ''}`).join('|') + '#' + (this.activeId || 0) + '#' + this._org.sort;
         if (signature === this._tabsUISig) return;
         // Rebuilding the row is the biggest single task this page runs: every
         // tab button torn down and rebuilt, twenty-two of them. That is fine
@@ -2521,6 +2761,7 @@ class Shell {
         }
         this._tabsUIDeferred = false;
         this._tabsUISig = signature;
+        if (this._tabMgr) this._renderTabManager();
         // replaceChildren destroys the old tab buttons, which resets the
         // tab row's scrollLeft to 0. Snapshot + restore so that a status
         // color change or a title update doesn't slam the row back to the
@@ -2565,7 +2806,8 @@ class Shell {
                 'data-agent': this._displayAgent(t.id),
                 'data-tab-id': String(t.id),
                 'data-has-preview': previewUrl ? '1' : null,
-                draggable: 'true',
+                // Drag reorders the MANUAL order, so it is off while a sort is on.
+                draggable: this._org.sort === 'manual' ? 'true' : 'false',
                 onclick: () => this._activate(t.id),
                 ondblclick: (e) => { e.preventDefault(); this._promptRename(t.id, t.title); },
                 oncontextmenu: (e) => { e.preventDefault(); this._promptRename(t.id, t.title); },
@@ -2589,6 +2831,312 @@ class Shell {
         }
         this._installTabsDrop();
         if (this.viewMode === 'tiles') this._renderTiles();
+    }
+
+    // ── Tab organizer: search · sort · archive ───────────────────────────
+    // Per-device view state (see /m/tabOrganizer.js). Sort and archive only
+    // change what this browser shows — never a CLOSE_TAB or MOVE_TAB.
+    _orgStorage() { try { return window.localStorage; } catch (_) { return null; } }
+
+    // The same backend identity deviceHistory keys by, so each daemon paired
+    // into this browser keeps its own archive.
+    _orgKey() { return (window.__SOA_WEB__ || {})._resolvedBackend || (typeof location !== "undefined" ? location.origin : "local"); }
+
+    _orgSaveSoon() {
+        if (this._orgSaveTimer) return;
+        this._orgSaveTimer = setTimeout(() => {
+            this._orgSaveTimer = null;
+            saveTabOrg(this._orgStorage(), this._org);
+        }, 1000);
+    }
+
+    _isTabArchived(id) { return isArchived(this._org, this._orgKey(), id); }
+
+    // Live tabs this device has archived (an entry whose tab is gone waits for reconcile).
+    _archivedTabIds() { return this.order.filter(id => this._isTabArchived(id)); }
+
+    // Tab ids can change across a daemon restart; move archive entries onto the live tabs.
+    _orgReconcile(tabs) {
+        const live = tabs.map(t => ({ id: t.id, title: t.title || '', cwd: t.cwd || this._tabCwd.get(t.id) || '' }));
+        if (reconcileTabOrg(this._org, this._orgKey(), live)) saveTabOrg(this._orgStorage(), this._org);
+    }
+
+    // The order the strip shows: manual order minus archived tabs, then sorted.
+    // A sorted view is cached and only re-sorted when a user action marks it
+    // stale or the throttled _orgResortSoon runs, so tabs don't jump on every
+    // byte of output.
+    _displayOrder() {
+        const key = this._orgKey();
+        const arch = archivedIds(this._org, key);
+        const ids = this.order.filter(id => !arch.has(String(id)));
+        if (this._org.sort === 'manual') { this._orgView = null; return ids; }
+        const prev = this._orgView;
+        if (!this._orgStale && prev && prev.length === ids.length) {
+            const have = new Set(prev);
+            if (ids.every(id => have.has(id))) return prev.slice();
+        }
+        this._orgStale = false;
+        this._orgView = sortIds(ids, this._org.sort, {
+            activityOf: id => this._orgLastOut.get(id) || 0,
+            usedOf: id => lastUsed(this._org, key, id),
+        });
+        return this._orgView.slice();
+    }
+
+    // Background re-sort: at most every 10 s, and never while the pointer is
+    // over the tab strip or a drag is in flight — it waits for the pointer to leave.
+    _orgResortSoon() {
+        if (this._orgResortTimer || this._org.sort === 'manual') return;
+        const wait = Math.max(0, 10000 - (Date.now() - (this._orgResortAt || 0)));
+        this._orgResortTimer = setTimeout(() => {
+            this._orgResortTimer = null;
+            if (this._org.sort === 'manual') return;
+            if (this._dragId != null || this._tileDragId != null || this.tabsEl.matches(':hover')) {
+                this._orgResortAt = Date.now() - 8000;   // look again in ~2 s
+                this._orgResortSoon();
+                return;
+            }
+            this._orgResortAt = Date.now();
+            const before = (this._orgView || []).join(',');
+            this._orgStale = true;
+            if (this._displayOrder().join(',') !== before) this._syncTabsUI();
+        }, wait);
+    }
+
+    // Last used: switching to a tab always counts; typing counts at most every 15 s.
+    _orgTouch(id, force) {
+        if (!this._org) return;
+        const key = this._orgKey(), now = Date.now();
+        if (!force && now - lastUsed(this._org, key, id) < 15000) return;
+        markUsed(this._org, key, id, now);
+        this._orgSaveSoon();
+        if (this._org.sort === 'recent') this._orgResortSoon();
+    }
+
+    _setTabSort(mode) {
+        if (!SORT_MODES.includes(mode) || mode === this._org.sort) return;
+        this._org.sort = mode;
+        saveTabOrg(this._orgStorage(), this._org);
+        this._orgStale = true;
+        this._syncTabsUI();
+        this.audio.play('panels');
+    }
+
+    // Archive hides a tab from this device's strip; its PTY and agent keep running.
+    _setTabArchived(id, on) {
+        const rt = this.tabs.get(id);
+        if (!rt || on === this._isTabArchived(id)) return;
+        if (on && id === this.activeId) {
+            // Step off it first: the next tab along the strip, else the one before.
+            const shown = this._displayOrder();
+            const i = shown.indexOf(id);
+            const next = shown[i + 1] ?? shown[i - 1];
+            if (next != null) this._activate(next);
+        }
+        setArchived(this._org, this._orgKey(), { id, cwd: this._tabCwd.get(id) || '', title: rt.title || '' }, on);
+        saveTabOrg(this._orgStorage(), this._org);
+        this._orgStale = true;
+        this._syncTabsUI();
+        this.audio.play('panels');
+    }
+
+    _paintTabManagerBtn() {
+        const btn = $('#tab-manager');
+        if (!btn) return;
+        const n = this._archivedTabIds().length;
+        const badge = btn.querySelector('.tab-manager-badge');
+        if (badge) { badge.hidden = n === 0; badge.textContent = n > 99 ? '99+' : String(n); }
+        btn.setAttribute('aria-label', n ? `Find, sort and archive tabs — ${n} archived` : 'Find, sort and archive tabs');
+    }
+
+    _toggleTabManager() {
+        if (this._tabMgr) this._closeTabManager(); else this._openTabManager();
+    }
+
+    // Popover anchored under the topbar button: search, sort, the tabs on the
+    // strip, then the archived ones. Rebuilt in place whenever the strip changes.
+    _openTabManager() {
+        const btn = $('#tab-manager');
+        if (!btn || this._tabMgr) return;
+        const input = el('input', {
+            class: 'tabmgr-search', type: 'search', placeholder: 'Search tabs',
+            'aria-label': 'Search tabs by name, folder or #number',
+            autocomplete: 'off', spellcheck: 'false',
+        });
+        const sortRow = el('div', { class: 'tabmgr-sort', role: 'radiogroup', 'aria-label': 'Sort tabs' },
+            SORT_MODES.map(mode => el('button', {
+                type: 'button', role: 'radio', 'data-sort': mode, title: SORT_HINTS[mode],
+                text: SORT_LABELS[mode], onclick: () => this._setTabSort(mode),
+            })));
+        const list = el('div', { class: 'tabmgr-list' });
+        const panel = el('div', { class: 'tabmgr', id: 'tab-manager-panel', role: 'dialog', 'aria-label': 'Tabs' },
+            [el('div', { class: 'tabmgr-head' }, [input, sortRow]), list]);
+        const m = this._tabMgr = { btn, panel, input, sortRow, list, hl: 0, rows: [], archOpen: null };
+        input.addEventListener('input', () => { m.hl = 0; this._renderTabManager(); });
+        panel.addEventListener('keydown', (e) => this._tabMgrKey(e));
+        m.onDown = (e) => { if (!panel.contains(e.target) && !btn.contains(e.target)) this._closeTabManager(); };
+        m.onResize = () => this._placeTabManager();
+        document.addEventListener('pointerdown', m.onDown, true);
+        window.addEventListener('resize', m.onResize);
+        document.body.appendChild(panel);
+        btn.setAttribute('aria-expanded', 'true');
+        this._placeTabManager();
+        this._renderTabManager();
+        input.focus();
+        this.audio.play('panels');
+    }
+
+    _closeTabManager(refocus) {
+        const m = this._tabMgr;
+        if (!m) return;
+        this._tabMgr = null;
+        document.removeEventListener('pointerdown', m.onDown, true);
+        window.removeEventListener('resize', m.onResize);
+        m.panel.remove();
+        m.btn.setAttribute('aria-expanded', 'false');
+        if (refocus) this._focusTerm(this.tabs.get(this.activeId));
+    }
+
+    _placeTabManager() {
+        const m = this._tabMgr;
+        if (!m) return;
+        const r = m.btn.getBoundingClientRect();
+        const w = Math.min(380, window.innerWidth - 16);
+        m.panel.style.top = Math.round(r.bottom + 6) + 'px';
+        m.panel.style.left = Math.round(Math.max(8, Math.min(r.left, window.innerWidth - w - 8))) + 'px';
+    }
+
+    _renderTabManager() {
+        const m = this._tabMgr;
+        if (!m) return;
+        const key = this._orgKey();
+        const q = m.input.value;
+        const info = (id) => {
+            const rt = this.tabs.get(id);
+            return { id, title: (rt && rt.title) || tr('tab.default', { id }), cwd: this._tabCwd.get(id) || '' };
+        };
+        const shown = this._displayOrder().map(info).filter(t => tabMatches(q, t));
+        const arch = this._archivedTabIds()
+            .sort((a, b) => archivedAt(this._org, key, b) - archivedAt(this._org, key, a))
+            .map(info);
+        const archHits = arch.filter(t => tabMatches(q, t));
+        for (const b of m.sortRow.children) b.setAttribute('aria-checked', b.dataset.sort === this._org.sort ? 'true' : 'false');
+        // A search always shows its archived matches; otherwise a long archive starts folded.
+        const archOpen = q.trim() ? true : (m.archOpen ?? (arch.length <= 5 || shown.length === 0));
+        m.rows = [];
+        const row = (t, archived) => {
+            const used = lastUsed(this._org, key, t.id);
+            const open = el('button', {
+                type: 'button', class: 'tabmgr-open',
+                title: (archived ? 'Restore and switch to this tab' : 'Switch to this tab') + (t.cwd ? '\n' + t.cwd : ''),
+                onclick: () => this._tabMgrPick(t.id, archived),
+            }, [
+                el('span', { class: 'tabmgr-title' }, this._tabMgrMark(t.title, q)),
+                el('span', { class: 'tabmgr-time', title: used ? 'Last used' : null, text: agoText(used) }),
+                t.cwd ? el('span', { class: 'tabmgr-cwd' }, this._tabMgrMark(this._shortCwd(t.cwd), q)) : null,
+            ]);
+            const act = (label, title, fn) => el('button', { type: 'button', class: 'tabmgr-act', title, text: label, onclick: fn });
+            const node = el('div', {
+                class: 'tabmgr-row' + (archived ? ' archived' : '') + (t.id === this.activeId ? ' current' : ''),
+                'data-agent': this._displayAgent(t.id),
+            }, archived ? [
+                open,
+                act('Open', 'Restore this tab and switch to it', () => this._tabMgrPick(t.id, true)),
+                act('Restore', 'Put this tab back on the strip', () => { this._setTabArchived(t.id, false); m.input.focus(); }),
+            ] : [
+                open,
+                act('Archive', 'Hide this tab from the strip. It keeps running — restore it any time.', () => this._tabMgrArchive(node, t.id)),
+            ]);
+            m.rows.push({ id: t.id, archived, node });
+            return node;
+        };
+        const kids = shown.map(t => row(t, false));
+        if (!shown.length && (q.trim() ? !archHits.length : true)) {
+            kids.push(el('p', { class: 'tabmgr-empty', text: q.trim() ? `No tabs match “${q.trim()}”` : arch.length ? 'Every tab is archived' : 'No tabs open' }));
+            if (q.trim()) kids.push(el('p', { class: 'tabmgr-hint', text: 'Search looks at names, folders and #numbers.' }));
+        }
+        const archList = q.trim() ? archHits : arch;
+        if (archList.length) {
+            const head = el('button', {
+                type: 'button', class: 'tabmgr-arch-head', 'aria-expanded': archOpen ? 'true' : 'false',
+                onclick: () => { m.archOpen = !archOpen; this._renderTabManager(); },
+            }, [el('span', { text: `Archived (${archList.length})` }), el('span', { class: 'tabmgr-chev', 'aria-hidden': 'true' })]);
+            kids.push(el('div', { class: 'tabmgr-arch' }, [head, ...(archOpen ? archList.map(t => row(t, true)) : [])]));
+        }
+        m.list.replaceChildren(...kids);
+        m.hl = Math.max(0, Math.min(m.hl, m.rows.length - 1));
+        this._tabMgrPaintHl();
+    }
+
+    _tabMgrPaintHl(scroll) {
+        const m = this._tabMgr;
+        if (!m) return;
+        m.rows.forEach((r, i) => r.node.classList.toggle('hl', i === m.hl));
+        const cur = m.rows[m.hl];
+        if (scroll && cur) cur.node.scrollIntoView({ block: 'nearest' });
+    }
+
+    _tabMgrKey(e) {
+        const m = this._tabMgr;
+        if (!m) return;
+        if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); this._closeTabManager(true); return; }
+        if (e.target === m.input && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+            e.preventDefault();
+            if (m.rows.length) m.hl = (m.hl + (e.key === 'ArrowDown' ? 1 : -1) + m.rows.length) % m.rows.length;
+            this._tabMgrPaintHl(true);
+        } else if (e.target === m.input && e.key === 'Enter') {
+            e.preventDefault();
+            const cur = m.rows[m.hl];
+            if (cur) this._tabMgrPick(cur.id, cur.archived);
+        } else if (e.target !== m.input && e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey && e.key !== ' ') {
+            m.input.focus();   // type-to-search from any row; the key lands in the field
+        }
+        // Keep the strip's arrow/digit shortcuts from firing behind the popover.
+        if (!e.ctrlKey && !e.metaKey && !e.altKey) e.stopPropagation();
+    }
+
+    _tabMgrPick(id, archived) {
+        if (archived) this._setTabArchived(id, false);
+        this._closeTabManager();
+        this._activate(id);
+    }
+
+    _tabMgrArchive(node, id) {
+        const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        node.classList.add('leaving');
+        setTimeout(() => {
+            this._setTabArchived(id, true);
+            if (this._tabMgr) this._tabMgr.input.focus();
+        }, reduce ? 0 : 160);
+    }
+
+    // Matched words marked in the accent colour as you type.
+    _tabMgrMark(text, q) {
+        const words = String(q || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
+        if (!words.length || !text) return [text || ''];
+        const low = text.toLowerCase();
+        const hit = new Array(text.length).fill(false);
+        for (const w of words) {
+            for (let i = low.indexOf(w); i !== -1; i = low.indexOf(w, i + 1)) hit.fill(true, i, i + w.length);
+        }
+        const out = [];
+        for (let i = 0; i < text.length;) {
+            let j = i;
+            while (j < text.length && hit[j] === hit[i]) j++;
+            out.push(hit[i] ? el('mark', { text: text.slice(i, j) }) : text.slice(i, j));
+            i = j;
+        }
+        return out;
+    }
+
+    _shortCwd(cwd) {
+        let p = String(cwd || '').replace(/^\/(?:Users|home)\/[^/]+(?=\/|$)/, '~');
+        if (p.length > 46) {
+            const parts = p.split('/');
+            while (parts.length > 2 && parts.join('/').length > 44) parts.shift();
+            p = '…/' + parts.join('/');
+        }
+        return p;
     }
 
     // Context consumption at a glance: green (healthy) → yellow → red (near full).
@@ -2623,7 +3171,7 @@ class Shell {
 
     _updateCtxBar(id, pct) {
         const node = this.tabsEl.querySelector(`[data-tab-id="${CSS.escape(String(id))}"] .ctx-bar`);
-        if (!node) { this._tabsUISig = null; this._syncTabsUI(); return; }
+        if (!node) { if (this._isTabArchived(id)) return; this._tabsUISig = null; this._syncTabsUI(); return; }
         node.replaceWith(this._makeCtxBar(pct, id));
     }
 
@@ -3309,6 +3857,7 @@ class Shell {
             const rt = this.tabs.get(id);
             if (!rt) continue;
             const metadata = sessionMetadata(sess, this._agentKind.get(id));
+            rt.setAgent(metadata.agent);
             for (const [map, value] of [[this._agentKind, metadata.agent], [this._agentModel, metadata.model], [this._agentEffort, metadata.effort]]) {
                 if ((map.get(id) || null) !== value) {
                     if (value) map.set(id, value); else map.delete(id);
@@ -3599,8 +4148,10 @@ class Shell {
         if (idx === -1) return;
         const tab = this.tabs.get(id);
         if (!tab) return;
-        const canMoveLeft  = idx > 0;
-        const canMoveRight = idx < this.order.length - 1;
+        // Moves edit the manual order, so they only make sense in Manual sort.
+        const manual = this._org.sort === 'manual';
+        const canMoveLeft  = manual && idx > 0;
+        const canMoveRight = manual && idx < this.order.length - 1;
 
         const close = () => { sheet.remove(); };
         const act = (fn) => () => { close(); fn(); };
@@ -3618,6 +4169,7 @@ class Shell {
             row(tr('tab.rename_prompt') || 'Rename', act(() => this._promptRename(id, tab.title))),
             row('← ' + (tr('tab.move_left')  || 'Move left'),  act(() => this._moveRelative(id, -1)), { disabled: !canMoveLeft }),
             row('→ ' + (tr('tab.move_right') || 'Move right'), act(() => this._moveRelative(id, +1)), { disabled: !canMoveRight }),
+            row('Archive', act(() => this._setTabArchived(id, true))),
             row('× ' + (tr('tab.close') || 'Close'),
                 act(() => this._requestCloseTab(id)),
                 { danger: true }),
@@ -3839,6 +4391,9 @@ class Shell {
     }
 
     _applyMove(dragId, { beforeId }) {
+        // A sorted view is display-only — reordering it would silently rewrite
+        // the manual order underneath. Drag is off there; this catches the rest.
+        if (this._org.sort !== 'manual') return;
         // No-op when dropping onto self or onto the slot immediately after self.
         const curIdx = this.order.indexOf(dragId);
         if (curIdx === -1) return;
@@ -3879,7 +4434,7 @@ class Shell {
         // tabs. Fall back to a full sync only if the node isn't rendered yet.
         const tabNode = this.tabsEl.querySelector(`[data-tab-id="${CSS.escape(String(id))}"]`);
         if (tabNode) tabNode.setAttribute('data-agent', this._displayAgent(id));
-        else { this._tabsUISig = null; this._syncTabsUI(); }
+        else if (!this._isTabArchived(id)) { this._tabsUISig = null; this._syncTabsUI(); }
         // A status flip usually means new activity/status-line text — repaint the
         // subtitle now rather than waiting for the next poll tick.
         this._updateTabPreview(id);
@@ -4580,23 +5135,31 @@ class Shell {
         const focused = document.activeElement;
         const inInput = focused && (focused.tagName === 'INPUT' || focused.tagName === 'TEXTAREA' || focused.tagName === 'SELECT' || focused.isContentEditable);
         const inTerm  = focused && focused.closest('.xterm');
-        if (!inInput && !inTerm && this.order.length > 1) {
+        // Arrows and digits walk the strip as shown: archived tabs skipped, sort applied.
+        const shown = (!inInput && !inTerm) ? this._displayOrder() : [];
+        if (shown.length > 1) {
             if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
                 e.preventDefault();
-                const idx = this.order.indexOf(this.activeId);
+                const idx = shown.indexOf(this.activeId);
                 const next = e.key === 'ArrowLeft'
-                    ? this.order[(idx - 1 + this.order.length) % this.order.length]
-                    : this.order[(idx + 1) % this.order.length];
+                    ? shown[(idx - 1 + shown.length) % shown.length]
+                    : shown[(idx + 1) % shown.length];
                 this._activate(next);
                 return;
             }
             const digit = e.key >= '1' && e.key <= '9' ? +e.key - 1
                         : e.key === '0' ? 9 : -1;
-            if (digit !== -1 && digit < this.order.length && !e.ctrlKey && !e.metaKey && !e.altKey) {
+            if (digit !== -1 && digit < shown.length && !e.ctrlKey && !e.metaKey && !e.altKey) {
                 e.preventDefault();
-                this._activate(this.order[digit]);
+                this._activate(shown[digit]);
                 return;
             }
+        }
+        // Ctrl/Cmd+Shift+F — find, sort and archive tabs (Ctrl+Shift+K is the context canvas).
+        if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'f') {
+            e.preventDefault();
+            this._toggleTabManager();
+            return;
         }
         if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 't') {
             e.preventDefault();
@@ -4628,6 +5191,13 @@ class Shell {
         if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'h') {
             e.preventDefault();
             if (this._toggleActions) this._toggleActions();
+        }
+        // Ctrl/Cmd+Shift+\ — cycle the panel layout (standard → swapped → both
+        // left). By code: Shift turns the key into '|' on US layouts and into
+        // something else elsewhere.
+        if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && e.code === 'Backslash') {
+            e.preventDefault();
+            if (this._toggleSides) this._toggleSides();
         }
     }
 
@@ -4890,7 +5460,7 @@ class Shell {
                 rt.container.classList.add('active');
                 rt.fitNow();
                 rt.scrollToBottom();
-                rt.focus();
+                this._focusTerm(rt);
             }
         }
         this._updateManagerBtn();
@@ -5045,7 +5615,7 @@ class Shell {
             title: `Open localhost:${p.port} (${p.process}) in the preview`,
             text: `:${p.port} — ${p.process}`,
             onclick: async () => {
-                try { const wp = await import('/assets/previewPanel.js?v=3'); wp.openPreviewModal(this, String(p.port)); }
+                try { const wp = await import('/assets/previewPanel.js?v=preview-panel-sync-20261119'); wp.openPreviewModal(this, String(p.port)); }
                 catch (err) { console.warn('[monitor] preview open failed', err); }
             },
         })));
@@ -5183,7 +5753,7 @@ class Shell {
         this._renderChat();
         this._renderChatStatus();
         this._updateChatBtn();
-        if (this._chatInput) setTimeout(() => { try { this._chatInput.focus(); } catch (_) {} }, 0);
+        setTimeout(() => maybeFocus(this._chatInput), 0);
     }
 
     _teardownChat() {
@@ -5419,7 +5989,7 @@ class Shell {
             if (document.hidden || this.viewMode !== 'meeting') return;
             this._refreshMeeting();
         }, 15_000);
-        if (this._meetInput) setTimeout(() => { try { this._meetInput.focus(); } catch (_) {} }, 0);
+        setTimeout(() => maybeFocus(this._meetInput), 0);
     }
 
     _teardownMeeting() {
@@ -6069,8 +6639,7 @@ class Shell {
         setTimeout(() => {
             try {
                 if (mode !== 'convene') { this._meetPickerGoBtn.focus(); return; }
-                this._meetNameInput.focus();
-                this._meetNameInput.select();
+                if (maybeFocus(this._meetNameInput)) this._meetNameInput.select();
             } catch (_) {}
         }, 0);
     }
@@ -6181,7 +6750,7 @@ class Shell {
         this.audio.play('granted');
         this._meetToast('"' + room + '" is open — say something to get the agents talking.');
         await this._refreshMeeting();
-        try { this._meetInput.focus(); } catch (_) {}
+        maybeFocus(this._meetInput);
     }
 
     // Join is one call per agent: the API takes a single member per op, and doing
@@ -6913,7 +7482,7 @@ class Shell {
                 title: `Open localhost:${p.port} (${p.process}) in the preview`,
                 text: `:${p.port} — ${p.process}`,
                 onclick: async () => {
-                    try { const wp = await import('/assets/previewPanel.js?v=3'); wp.openPreviewModal(this, String(p.port)); }
+                    try { const wp = await import('/assets/previewPanel.js?v=preview-panel-sync-20261119'); wp.openPreviewModal(this, String(p.port)); }
                     catch (err) { console.warn('[manager] preview open failed', err); }
                 } }))
             : [el('div', { class: 'mgrv-empty', text: 'No open localhost ports.' })];
@@ -6960,7 +7529,7 @@ class Shell {
         this._mgrvCastOpen = !this._mgrvCastOpen;
         if (!this._mgrvCastOpen) this._mgrvCastPre = null;
         this._mgrvCastEl.hidden = !this._mgrvCastOpen;
-        if (this._mgrvCastOpen) { this._renderManagerCast(); this._mgrvCastInput.focus(); }
+        if (this._mgrvCastOpen) { this._renderManagerCast(); maybeFocus(this._mgrvCastInput); }
     }
 
     _openManagerCast(preIds) {
@@ -6969,7 +7538,7 @@ class Shell {
         this._mgrvCastOpen = true;
         this._mgrvCastEl.hidden = false;
         this._renderManagerCast();
-        this._mgrvCastInput.focus();
+        maybeFocus(this._mgrvCastInput);
     }
 
     _managerCohortIds(c) {
@@ -7045,6 +7614,7 @@ class Shell {
             if (node) { existing.delete(id); this._updateTileNode(node, id); }
             else node = this._createTileNode(id);
             node.style.display = '';
+            node.draggable = this._org.sort === 'manual';
             return node;
         };
         const fragment = document.createDocumentFragment();
@@ -7052,7 +7622,7 @@ class Shell {
             // Grouped view: ONE horizontal-scrolling row per category. Tiles keep
             // their dashboard size; the user scrolls each category sideways.
             const buckets = new Map();
-            for (const id of this.order) {
+            for (const id of this._displayOrder()) {
                 const g = this._agentGroup.get(id) || 'ungrouped';
                 if (!buckets.has(g)) buckets.set(g, []);
                 buckets.get(g).push(id);
@@ -7074,7 +7644,7 @@ class Shell {
             }
         } else {
             // Flat dashboard: every tile in one wrapping grid, no categories.
-            for (const id of this.order) {
+            for (const id of this._displayOrder()) {
                 const n = takeTile(id); n.classList.remove('cat-tile');
                 fragment.appendChild(n);
             }
@@ -7138,46 +7708,91 @@ class Shell {
 
         // ---- target selector: one checkbox row per tab --------------------
         const STATUS_LABELS = { working: 'Working', attention: 'Needs input', done: 'Done', idle: 'Idle' };
+        const KIND_LABELS = { claude: 'Claude', codex: 'Codex' };
         const rows = ids.map((id) => {
             const rt = this.tabs.get(id);
             const title = (rt && rt.title) || tr('tab.default', { id });
             const status = this._agentStatus.get(id) || 'idle';
             const pct = this._ctxPct.get(id) || 0;
+            const kind = KIND_LABELS[this._agentKind.get(id)] ? this._agentKind.get(id) : '';
             const chk = el('input', { type: 'checkbox', class: 'bcast-row-chk' });
             chk.checked = selected.has(id);
-            const row = el('label', { class: 'bcast-row', 'data-agent': status }, [
+            const row = el('label', { class: 'bcast-row', 'data-agent': status, 'data-kind': kind || 'shell' }, [
                 chk,
                 el('span', { class: 'bcast-row-dot' }),
                 el('span', { class: 'bcast-row-title', text: title }),
+                kind ? el('span', { class: 'bcast-row-kind', text: KIND_LABELS[kind] }) : null,
                 el('span', { class: 'bcast-row-ctx', text: pct ? pct + '%' : '' }),
-            ]);
+            ].filter(Boolean));
             chk.addEventListener('change', () => {
                 if (chk.checked) selected.add(id); else selected.delete(id);
                 refresh(); persistSel();
             });
-            return { row, chk, id, status };
+            return { row, chk, id, status, kind };
         });
         const listEl = el('div', { class: 'bcast-list' }, rows.map(r => r.row));
 
         // Quick-select chips: All / None, plus one per agent status present, so
         // "send to everyone that needs input" is a single tap.
+        // The agent filter (All / Claude / Codex) hides the other agent's tabs
+        // and takes them out of the selection, so a Claude command never lands
+        // in a Codex prompt. The status chips then pick within what is shown.
+        // Shown only when the fleet holds more than one kind of tab.
+        let kindSel = 'all';
+        try { const k = localStorage.getItem('soa_bcast_kind'); if (KIND_LABELS[k]) kindSel = k; } catch (_) {}
+        const kindsPresent = [...new Set(rows.map(r => r.kind))];
+        if (!kindsPresent.includes(kindSel)) kindSel = 'all';
+        const inKind = (r) => kindSel === 'all' || r.kind === kindSel;
+        const shown = () => rows.filter(inKind);
         const setSel = (predicate) => {
             selected.clear();
             for (const r of rows) {
-                r.chk.checked = predicate(r);
+                r.chk.checked = inKind(r) && predicate(r);
                 if (r.chk.checked) selected.add(r.id);
             }
             refresh(); persistSel();
         };
-        const present = [...new Set(rows.map(r => r.status))].filter(s => STATUS_LABELS[s]);
-        const quickEl = el('div', { class: 'bcast-quick-row' }, [
-            el('button', { class: 'bcast-quick', type: 'button', text: `All ${n}`, onclick: () => setSel(() => true) }),
-            el('button', { class: 'bcast-quick', type: 'button', text: 'None', onclick: () => setSel(() => false) }),
-            ...present.map(s => el('button', {
-                class: 'bcast-quick', type: 'button', 'data-agent': s,
-                text: STATUS_LABELS[s], onclick: () => setSel(r => r.status === s),
-            })),
-        ]);
+        const quickEl = el('div', { class: 'bcast-quick-row' });
+        const renderQuick = () => {
+            const vis = shown();
+            const present = [...new Set(vis.map(r => r.status))].filter(s => STATUS_LABELS[s]);
+            quickEl.replaceChildren(
+                el('button', { class: 'bcast-quick', type: 'button', text: `All ${vis.length}`, onclick: () => setSel(() => true) }),
+                el('button', { class: 'bcast-quick', type: 'button', text: 'None', onclick: () => setSel(() => false) }),
+                ...present.map(s => el('button', {
+                    class: 'bcast-quick', type: 'button', 'data-agent': s,
+                    text: STATUS_LABELS[s], onclick: () => setSel(r => r.status === s),
+                })),
+            );
+        };
+        const kindEl = el('div', { class: 'bcast-kind-row', role: 'group', 'aria-label': 'Agent' });
+        const renderKinds = () => {
+            const opts = [['all', 'All agents', rows.length],
+                ...Object.keys(KIND_LABELS).map(k => [k, KIND_LABELS[k], rows.filter(r => r.kind === k).length]).filter(o => o[2])];
+            kindEl.replaceChildren(...opts.map(([k, label, c]) => {
+                const b = el('button', { class: 'bcast-kind' + (k === kindSel ? ' is-on' : ''), type: 'button', 'data-kind': k,
+                    'aria-pressed': k === kindSel ? 'true' : 'false', onclick: () => pickKind(k) }, [
+                    label, el('span', { class: 'bcast-kind-n', text: String(c) }),
+                ]);
+                return b;
+            }));
+        };
+        // Hide the rows outside the filter and drop them from the selection.
+        const applyKind = () => {
+            for (const r of rows) {
+                r.row.hidden = !inKind(r);
+                if (r.row.hidden && r.chk.checked) { r.chk.checked = false; selected.delete(r.id); }
+            }
+            renderKinds(); renderQuick(); renderPresets();
+        };
+        // Choosing Claude or Codex selects all of that agent's tabs; All agents
+        // shows everything again and leaves the selection as it was.
+        const pickKind = (k) => {
+            kindSel = k;
+            try { localStorage.setItem('soa_bcast_kind', k); } catch (_) {}
+            applyKind();
+            if (k !== 'all') setSel(() => true); else { refresh(); persistSel(); }
+        };
         const countEl = el('span', { class: 'bcast-count' });
 
         const input = el('input', { class: 'bcast-input', type: 'text', spellcheck: 'false',
@@ -7194,22 +7809,30 @@ class Shell {
         // first. `claude --continue` resumes the most recent conversation in each
         // tab's cwd in-place — the fix for "tabs reopened after a restart but
         // Claude is a dead shell". (Bare `claude` would start fresh and lose context.)
-        const presets = [
-            { label: 'Resume ⟲ (claude -c)', text: 'claude --continue' },
-            { label: 'claude --resume (pick)', text: 'claude --resume' },
-            { label: '/model opus', text: '/model opus' },
+        // With the Codex filter on, the resume and model presets are Codex's own.
+        const keyPresets = [
             { label: 'Enter ⏎ (retry)', key: '\r' },
             { label: 'Esc', key: '\x1b' },
             { label: 'Ctrl-C', key: '\x03' },
         ];
-        const chips = el('div', { class: 'bcast-presets' }, presets.map(p => el('button', {
+        const presetsFor = (k) => (k === 'codex' ? [
+            { label: 'Resume ⟲ (codex resume --last)', text: 'codex resume --last' },
+            { label: 'codex resume (pick)', text: 'codex resume' },
+            { label: '/model', text: '/model' },
+        ] : [
+            { label: 'Resume ⟲ (claude -c)', text: 'claude --continue' },
+            { label: 'claude --resume (pick)', text: 'claude --resume' },
+            { label: '/model opus', text: '/model opus' },
+        ]).concat(keyPresets);
+        const chips = el('div', { class: 'bcast-presets' });
+        const renderPresets = () => chips.replaceChildren(...presetsFor(kindSel).map(p => el('button', {
             class: 'bcast-chip', type: 'button', text: p.label,
             onclick: () => {
                 if (p.key != null) {
                     if (!selected.size) { flashEmpty(); return; }
                     persistSel();
                     this._broadcastRaw(p.key, [...selected]); this.audio.play('granted'); close();
-                } else { input.value = p.text; input.focus(); }
+                } else { input.value = p.text; maybeFocus(input); }
             },
         })));
 
@@ -7244,15 +7867,19 @@ class Shell {
         // current selection.
         const refresh = () => {
             const k = selected.size;
-            countEl.textContent = `${k} of ${n} selected`;
+            const m = shown().length;
+            countEl.textContent = kindSel === 'all' ? `${k} of ${n} selected` : `${k} of ${m} ${KIND_LABELS[kindSel]} selected`;
             sendBtn.textContent = k === n ? `SEND TO ALL ${n}` : `SEND TO ${k}`;
             sendBtn.classList.toggle('is-empty', k === 0);
         };
+        applyKind();
+        if (kindsPresent.length < 2) kindEl.hidden = true;
         refresh();
 
         card.append(
             el('div', { class: 'bcast-title', text: 'BROADCAST' }),
-            el('div', { class: 'bcast-sub', text: 'Types into the selected terminals at once — resume Claude after a restart (claude -c), switch model, or recover from a disruption. Pick targets below; defaults to all.' }),
+            el('div', { class: 'bcast-sub', text: 'Types into the selected terminals at once — resume Claude or Codex after a restart, switch model, or recover from a disruption. Pick targets below; defaults to all.' }),
+            kindEl,
             quickEl,
             countEl,
             listEl,
@@ -7265,7 +7892,7 @@ class Shell {
         backdrop.addEventListener('click', (e) => { if (e.target === backdrop) close(); });
         document.addEventListener('keydown', onKey);
         document.body.appendChild(backdrop);
-        input.focus();
+        maybeFocus(input);
     }
 
     // Type raw bytes into a set of tabs' PTYs. `ids` defaults to every tab
@@ -7305,7 +7932,7 @@ class Shell {
             if (!target) return;
         }
         try {
-            const wp = await import('/assets/previewPanel.js?v=3');
+            const wp = await import('/assets/previewPanel.js?v=preview-panel-sync-20261119');
             wp.openPreviewModal(this, target);
         } catch (err) { console.warn('[preview] open failed', err); }
     }
@@ -7619,6 +8246,7 @@ class Shell {
             const g = s.group || 'ungrouped';
             groups.set(s.id, g);
             const metadata = sessionMetadata(s, this._agentKind.get(s.id));
+            this.tabs.get(s.id)?.setAgent(metadata.agent);
             if (metadata.agent) agents.set(s.id, metadata.agent);
             if (metadata.model) models.set(s.id, metadata.model);
             if (metadata.effort) this._agentEffort.set(s.id, metadata.effort);
@@ -7774,7 +8402,7 @@ class Shell {
             rt.fitNow();
             rt.flushPendingReplay();
             rt.scrollToBottom();
-            rt.focus();
+            this._focusTerm(rt);
             this._pollDirty.add(id);   // re-scan ctx%/status after the flush paint
         });
 
@@ -7854,9 +8482,22 @@ async function resolveBackend() {
         // funnel boot into the sandbox fallback. Keep it; it is re-probed on
         // every load and the user can overwrite it via ?backend= any time.
         console.warn('[soa-web] saved backend unreachable, keeping pairing:', saved.backend);
+        // The desktop may still be up behind another of its public links.
+        const door = saved.token ? await findWorkingDoor({ token: saved.token, unlock: saved.unlock, exclude: [saved.backend] }).catch(() => null) : null;
+        if (door) {
+            // Saved only once it is confirmed below: a door that fails the
+            // check must not replace the pairing.
+            const p2 = await probePing(door, saved.token, 3000);
+            const acc2 = p2 && p2.ok ? await ensureAccess(door, saved.token, p2) : null;
+            if (acc2) {
+                saveBackend(door, acc2.token, acc2.unlock);
+                try { sessionStorage.setItem('soa.doors.switched', door); } catch (_) {}
+                return { backend: door, token: acc2.token };
+            }
+        }
     }
-    if (CFG.backend) {
-        const cfgBackend = String(CFG.backend).replace(/\/+$/, '');
+    const cfgBackend = usableBackend(CFG.backend);
+    if (cfgBackend) {
         const probed = await probePing(cfgBackend, '', 2000);
         if (probed && (probed.ok || probed.loginOffered)) {
             const acc = await ensureAccess(cfgBackend, '', probed);
@@ -7899,6 +8540,11 @@ async function resolveBackend() {
 
 async function bootServerMode({ backend, token }) {
     const crossOrigin = backend !== location.origin.replace(/\/+$/, '');
+    // A paired remote desktop: this browser has made its choice, exactly like
+    // the ?backend= deep link the welcome gate already steps aside for. Without
+    // this, a later cold load while that desktop is down stopped at the
+    // first-run wizard instead of the recovery panel that keeps trying.
+    if (crossOrigin && token) { try { localStorage.setItem('soa_web_welcomed', '1'); } catch (_) {} }
     CFG._resolvedBackend = backend;
     CFG._resolvedToken = token || '';
     $('#boot-status').textContent = tr('boot.negotiating');
@@ -7912,6 +8558,13 @@ async function bootServerMode({ backend, token }) {
     CFG._bridge = bridge;
     CFG._shell = shell;
     bridge.connect();
+    // Backup doors (doors.js): once this backend has been unreachable ~10s, move
+    // to another public link of the same desktop, saved and reloaded exactly
+    // like a picked pairing (same token, same unlock).
+    attachDesktopFailover({
+        bridge, backend, token, getUnlock: () => UNLOCK,
+        switchTo: (origin) => { saveBackend(origin, token, UNLOCK); location.reload(); },
+    });
     $('#status-session').textContent = crossOrigin ? new URL(backend).host : location.host;
 
     mountSidebar($('#sidebar'), { audio, backend, token });
@@ -7919,6 +8572,13 @@ async function bootServerMode({ backend, token }) {
     // changes instead of ever mounting a second one.
     mountContextPanel($('#context'), {
         backend,
+        // The Code view reaches the file service through the daemon's
+        // /preview/ proxy with the same pairing token + unlock.
+        token,
+        unlock: UNLOCK,
+        showPanel: () => { if (shell._setContextOff && $('#context')?.closest('.stage')?.classList.contains('no-context')) shell._setContextOff(false); },
+        // RECALL (the rail's retrieval tab) restores snapshots through the shell.
+        shell,
         getCwd: () => shell._tabCwd.get(shell.activeId) || null,
         // The message queue is per TAB, not per workspace: three tabs on one
         // repo are three agents, each with its own turn to wait for.
@@ -7938,12 +8598,20 @@ async function bootServerMode({ backend, token }) {
         audio.play('theme');
     }, s0.nointro ? 0 : 250);
 
-    import('/assets/timemachine.js?v=4')
+    import('/assets/timemachine.js?v=5')
         .then(tm => tm.startTimemachine(shell))
         .catch(err => console.warn('[timemachine] boot failed', err));
 }
 
 async function _doBoot() {
+    // A touch screen can switch to the phone companion (⋯ → Phone layout), and
+    // reopens there when that was the last choice (/m/layoutPrefs.js).
+    if (isPhone()) {
+        try {
+            const lp = await import('/m/layoutPrefs.js?v=bcast-kind-20261112');
+            if (lp.mountDashboardLayout({ touch: true, saved: loadSaved })) return;
+        } catch (_) {}
+    }
     if (isPhone()) armTouchFullscreen();
     wireLangSelector();
     wireReleaseLink();
@@ -7964,6 +8632,18 @@ async function _doBoot() {
             backend = await resolveBackend();
         }
     }
+    // Paired, but the desktop answers on none of its links right now: open the
+    // pairing anyway, offline. The recovery panel shows, the bridge keeps
+    // reconnecting, and backup links (doors.js) keep being tried, instead of
+    // dropping a paired browser into the sandbox until the next manual reload.
+    if (!backend && !isPhone()) {
+        const saved = loadSaved();
+        if (saved && saved.token && doorsSupported()) {
+            UNLOCK = saved.unlock || '';
+            CFG._resolvedUnlock = UNLOCK;
+            backend = { backend: saved.backend, token: saved.token };
+        }
+    }
     if (backend) {
         await bootServerMode(backend);
         return;
@@ -7977,7 +8657,7 @@ async function _doBoot() {
     // naming only the top-level file. Without the guard that error killed
     // boot dead with no retry and no way to pair a backend.
     try {
-        await import('/assets/app-wc.js?v=pair-scan-20260930');
+        await import('/assets/app-wc.js?v=perms-low-20261124');
     } catch (err) {
         console.error('[soa-web] sandbox module graph failed to load', err);
         // Name the actual failing resource(s) — the error string won't.
@@ -8073,8 +8753,36 @@ function armTouchFullscreen() {
 }
 
 // A tablet has room for the full dashboard, so it is offered the choice.
-function isTabletWidth() {
-    try { return window.matchMedia('(min-width: 700px)').matches; } catch (_) { return false; }
+// Where a pairing made on a touch screen opens: the phone companion for a
+// phone browser; the full dashboard for a tablet, or for a phone that asked
+// for the desktop site (it then sends a computer's user agent). No width rule.
+// A layout picked on this device (soa-web:layout) wins.
+function companionByDefault() {
+    try {
+        const pref = localStorage.getItem('soa-web:layout');
+        if (pref === 'phone' || pref === 'full') return pref === 'phone';
+    } catch (_) {}
+    const ua = navigator.userAgent || '';
+    return /iPhone|iPod/.test(ua) || (/Android/.test(ua) && /Mobile/.test(ua));
+}
+// The companion on THIS address, pointed at the desktop, instead of a walk to
+// the desktop's own (tunnel) address: a Home Screen app shows Safari's bars on
+// any address but its own. Only where the desktop accepts this page (its own
+// origin, or the public site), and never https → http. '' = navigate instead.
+function companionHere(url, token, alt, backend) {
+    try {
+        let primary = (backend || new URL(url).origin).replace(/\/+$/, '');
+        let second = alt || '';
+        const secure = location.protocol === 'https:';
+        if (secure && /^http:/.test(primary) && /^https:/.test(second)) [primary, second] = [second, primary];
+        if (secure && /^http:/.test(primary)) return '';
+        const same = new URL(primary).origin === location.origin;
+        if (!same && !/^(www\.)?s0a\.app$/.test(location.hostname)) return '';
+        const h = new URLSearchParams({ t: token });
+        if (!same) h.set('backend', primary);
+        if (second) h.set('alt', second);
+        return location.origin + '/m/#' + h.toString();
+    } catch (_) { return ''; }
 }
 
 // Friendly mobile landing. A phone with no paired desktop gets ONE decisive
@@ -8099,12 +8807,12 @@ function renderMobileWelcome() {
     // ── Pair by camera (primary action) ───────────────────────────────────
     let scanner = null;
 
-    // Where the pairing lands. The phone companion at /m/ is built for a
-    // phone; a tablet can hold this dashboard, so it gets a switch and
-    // defaults to it. Phones never see the switch.
-    const openAs = { value: isTabletWidth() ? 'desktop' : 'companion' };
+    // Where the pairing lands: the phone companion at /m/, or this dashboard.
+    // Every touch screen gets the switch; it starts on companionByDefault()
+    // and a tap is remembered as this device's layout.
+    const openAs = { value: companionByDefault() ? 'companion' : 'desktop' };
     let openAsEl = null;
-    if (isTabletWidth()) {
+    {
         // Three labels, kept here rather than in i18n.js so this screen does
         // not need every importer of that module re-versioned.
         const OPENAS_T = {
@@ -8120,6 +8828,7 @@ function renderMobileWelcome() {
                 role: 'radio', 'aria-checked': String(openAs.value === v), text: label });
             b.addEventListener('click', () => {
                 openAs.value = v;
+                try { localStorage.setItem('soa-web:layout', v === 'desktop' ? 'full' : 'phone'); } catch (_) {}
                 openAsEl.querySelectorAll('.mwel-openas-o').forEach((o) => {
                     const on = o === b; o.classList.toggle('on', on); o.setAttribute('aria-checked', String(on));
                 });
@@ -8174,6 +8883,8 @@ function renderMobileWelcome() {
         // reads them: `alt` is the second transport (LAN↔tunnel), so dropping
         // it costs the phone its failover and forces a re-pair the next time
         // the network flips.
+        const here = companionHere(p.url, p.token, p.altOrigin, p.backend);
+        if (here) { location.href = here; return true; }
         const target = new URL(p.url);
         if (!target.searchParams.get('t')) target.searchParams.set('t', p.token);
         const hash = new URLSearchParams();
@@ -8257,7 +8968,7 @@ function renderMobileWelcome() {
         const v = document.querySelector('.mwel'); if (v) v.remove();
         if (boot) boot.classList.remove('hidden');
         const bs = $('#boot-status'); if (bs) bs.textContent = tr('boot.opening');
-        import('/assets/app-wc.js?v=pair-scan-20260930').catch((err) => renderSandboxFailure(err));
+        import('/assets/app-wc.js?v=perms-low-20261124').catch((err) => renderSandboxFailure(err));
     });
 
     // Language switcher — flips the page and re-renders the welcome in place.
@@ -8323,8 +9034,18 @@ function bootFailed(err) {
     if (node) node.textContent = tr('boot.failed', { detail });
 }
 
+// What's new: a once-per-release note card plus ⋯ More → What's new. The
+// module waits for itself until the welcome, pairing and boot screens are
+// gone, so it is safe to start here. Loaded lazily: it never blocks boot.
+function mountWhatsNewLater() {
+    import('/assets/whatsNew.js')
+        .then(m => m.mountWhatsNew({ layout: 'desktop' }))
+        .catch(err => console.warn('[whats-new] unavailable', err));
+}
+
 async function boot() {
     const html = document.documentElement;
+    mountWhatsNewLater();
     // Welcome gate: first visit stops here, but we expose __soaBootNow so
     // the "ENTER TERMINAL" button can drop the gate and finish boot
     // without a full reload. The .catch matters: this path used to swallow

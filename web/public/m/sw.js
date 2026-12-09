@@ -7,24 +7,41 @@
  */
 
 // Scope-relative shell cache supports both standalone / and hosted /m/ apps.
-const VERSION = 'soa-mobile-session-models-20261029-' + new URL(self.registration.scope).pathname;
+const VERSION = 'soa-mobile-storage-20261123-' + new URL(self.registration.scope).pathname;
 const SHELL = [
     '/',
     '/index.html',
     '/styles.css',
     '/app.js',
+    '/quotaAccounts.js',
+    '/quotaAccountsView.js',
+    '/quotaAccounts.css',
+    '/cloud-account.js',
+    '/cloud-config.js',
     '/fullscreen.js',
     '/socket.js',
+    '/doors.js',
     '/ansi.js',
     '/terminal.js',
     '/voice-chat.js',
+    '/dictation.js',
+    '/health.js',
+    '/health.css',
+    '/artifacts.js',
+    '/artifacts.css',
+    '/permissions.js',
+    '/permissions.css',
     '/chat-attachments.js',
-    '/voice-chat.css',
+    '/layoutPrefs.js',
+    '/voice-chat.css?v=3',
     '/session-history.js',
+    '/saved-links.js',
+    '/tabOrganizer.js',
     '/vendor/xterm-headless.mjs',
     '/agentDetect.js',
     '/sessionMetadata.js',
     '/keyboard.js',
+    '/focusPolicy.js',
     '/sizeClaim.js',
     '/sounds.js',
     '/qrscan.js',
@@ -50,6 +67,11 @@ self.addEventListener('install', (e) => {
     );
 });
 
+// The ⋯ sheet's Reload app asks a waiting worker to take over at once.
+self.addEventListener('message', (e) => {
+    if (e.data && e.data.type === 'SKIP_WAITING') self.skipWaiting();
+});
+
 self.addEventListener('activate', (e) => {
     e.waitUntil((async () => {
         const keys = await caches.keys();
@@ -68,6 +90,30 @@ self.addEventListener('fetch', (e) => {
     if (url.origin !== scope.origin || !url.pathname.startsWith(scope.pathname)) return;
     // Don't cache API or WS upgrade calls
     if (url.pathname.startsWith('/api/') || url.pathname === '/ws') return;
+    // Proxied local services (code, artifacts, previews) are live data: a
+    // cache-first copy of /preview/6083/api/file would hand back stale code.
+    if (url.pathname.startsWith('/preview/')) return;
+    // Release notes must always be fresh (the What's new card reads them with
+    // cache: 'no-store'): never answer them from, or store them in, the cache.
+    if (url.pathname.endsWith('/release-notes.json')) return;
+
+    // A project can change without a new app version. Keep an offline copy,
+    // but always ask the desktop/site for its current public account config.
+    if (url.pathname.endsWith('/cloud-config.js')) {
+        e.respondWith((async () => {
+            try {
+                const fresh = await fetch(req);
+                if (!fresh.ok) throw new Error('configuration unavailable');
+                const cache = await caches.open(VERSION);
+                await cache.put(req, fresh.clone());
+                return fresh;
+            } catch (_) {
+                return (await caches.match(req)) || new Response('export default null;',
+                    { headers: { 'Content-Type': 'application/javascript' } });
+            }
+        })());
+        return;
+    }
 
     if (req.mode === 'navigate' || req.headers.get('accept')?.includes('text/html')) {
         e.respondWith((async () => {

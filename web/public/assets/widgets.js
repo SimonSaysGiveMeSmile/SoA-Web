@@ -1,3 +1,4 @@
+import { QuotaAccountsView } from '/m/quotaAccountsView.js?v=burn-avg-20261119';
 /**
  * Sidebar widgets — small, self-contained, all driven from JSON endpoints.
  *
@@ -10,10 +11,14 @@
  * without coordinating an extra channel.
  */
 
-import { t as tr } from '/assets/i18n.js?v=35';
-import { getSettings, saveSettings, onSettings } from '/assets/settings.js?v=design-packs-20260927';
+import { t as tr } from '/assets/i18n.js?v=36';
+import { getSettings, saveSettings, onSettings } from '/assets/settings.js?v=perms-low-20261124';
 import { AnimatedWorldView } from '/assets/animated-world-view.js?v=world-view-animated-20260928';
 import { perfStart, perfStop, perfSnapshot, perfVerdict } from '/assets/perf.js?v=2';
+import { Dictation, isEditable } from '/m/dictation.js?v=dictation-sync-20261119';
+import { HealthClient, HealthPanel, HEALTH_PREFIX, sameOrigin } from '/m/health.js?v=storage-20261123';
+import { PermissionsClient, PermissionsPanel, PERMS_PREFIX, flash as permFlash } from '/m/permissions.js?v=permissions-20261103';
+import { loadLayout, saveLayout } from '/assets/sidebarLayout.js?v=perms-low-20261124';
 
 const $el = (tag, props = {}, children = []) => {
     const n = document.createElement(tag);
@@ -91,6 +96,9 @@ async function jget(url) {
     if (!r.ok) throw new Error(`${r.status} ${url}`);
     return r.json();
 }
+// /api/pair/password answers flat ({ ok, enabled, login, … }); older code
+// read it as { data }, so the password row never rendered. Accept both.
+const pwBody = (r) => (r && r.data && typeof r.data === 'object' ? r.data : r) || {};
 async function jpost(url, body) {
     const r = await fetch(api(url), {
         method: 'POST', credentials: 'include',
@@ -134,12 +142,95 @@ export function setSidebarHidden(hidden) {
     _applyWidgetActivity();
 }
 
+// Collapsed sections of merged widgets, { "<widgetId>/<sectionKey>": true }.
+const SECTIONS_KEY = 'soa-web:sidebar-sections';
+function _readSections() {
+    try { const v = JSON.parse(localStorage.getItem(SECTIONS_KEY) || '{}'); return v && typeof v === 'object' ? v : {}; } catch (_) { return {}; }
+}
+function _writeSection(id, collapsed) {
+    try {
+        const v = _readSections();
+        if (collapsed) v[id] = true; else delete v[id];
+        localStorage.setItem(SECTIONS_KEY, JSON.stringify(v));
+    } catch (_) {}
+}
+
 class Widget {
-    constructor({ title, titleKey, helpKey, parent, intervalMs }) {
+    /**
+     * embedded: render as one section of a merged card (CompositeWidget)
+     * instead of a card of its own — a collapsible head and the same body.
+     * A widget built into a CompositeWidget slot is embedded automatically,
+     * and takes the slot's section title, so no body class needs to know.
+     */
+    constructor({ title, titleKey, helpKey, parent, intervalMs, embedded }) {
+        const slot = parent && parent.classList && parent.classList.contains('widget-sec-slot') ? parent : null;
+        this.embedded = !!(embedded || slot);
+        if (slot && slot.dataset.titleKey) titleKey = slot.dataset.titleKey;
         this.titleKey = titleKey || null;
         this.helpKey = helpKey || null;   // instructional prose, hidden behind the ⓘ button
         this.title = titleKey ? tr(titleKey) : title;
         this.intervalMs = intervalMs || 0;
+        this._timer = null;
+        this._destroyed = false;
+        this._langOff = null;
+        if (this.embedded) this._buildSection(slot);
+        else this._buildCard();
+        parent.appendChild(this.root);
+        if (this.titleKey) {
+            const retitle = () => {
+                this.title = tr(this.titleKey);
+                this._titleEl.textContent = this.title;
+                if (this._infoEl) this._infoEl.textContent = tr(this.helpKey);
+                if (this._infoBtn) this._infoBtn.setAttribute('aria-label', `${tr('widget.info')}: ${this.title}`);
+                if (typeof this.onLangChange === 'function') this.onLangChange();
+            };
+            window.addEventListener('soa:lang', retitle);
+            this._langOff = () => window.removeEventListener('soa:lang', retitle);
+        }
+    }
+
+    // A section of a merged card: no pulse, the ⓘ inline in the section head,
+    // collapsible. A collapsed section stops polling until it is opened.
+    _buildSection(slot) {
+        this._secId = (slot && slot.dataset.secId) || '';
+        this._collapsed = !!(this._secId && _readSections()[this._secId]);
+        this._titleEl = $el('span', { class: 'widget-sec-n', text: this.title });
+        const bodyId = 'wsec-' + (this._secId || Math.random().toString(36).slice(2)).replace(/[^A-Za-z0-9_-]/g, '-');
+        this._secBtn = $el('button', {
+            type: 'button', class: 'widget-sec-h', 'aria-expanded': String(!this._collapsed), 'aria-controls': bodyId,
+            onclick: () => this._setCollapsed(!this._collapsed),
+        }, [this._titleEl]);
+        const head = $el('div', { class: 'widget-sec-head' }, [this._secBtn]);
+        this.body = $el('div', { class: 'widget-body', id: bodyId });
+        this.body.hidden = this._collapsed;
+        this.root = $el('section', { class: 'widget-sec' + (this._collapsed ? ' collapsed' : '') }, [head]);
+        if (slot && slot.dataset.sec) this.root.dataset.section = slot.dataset.sec;
+        this.root._soaWidget = this;
+        if (this.helpKey) {
+            this._infoEl = $el('div', { class: 'widget-info widget-sec-info', text: tr(this.helpKey) });
+            this._infoEl.hidden = true;
+            this._infoBtn = $el('button', {
+                type: 'button', class: 'widget-info-btn', title: tr('widget.info'), 'aria-label': `${tr('widget.info')}: ${this.title}`,
+                text: 'ⓘ', onclick: () => this._toggleInfo(),
+            });
+            head.appendChild(this._infoBtn);
+            this.root.appendChild(this._infoEl);
+        }
+        this.root.appendChild(this.body);
+    }
+
+    _setCollapsed(collapsed) {
+        if (!this.embedded || collapsed === this._collapsed) return;
+        this._collapsed = !!collapsed;
+        this.body.hidden = this._collapsed;
+        this.root.classList.toggle('collapsed', this._collapsed);
+        this._secBtn.setAttribute('aria-expanded', String(!this._collapsed));
+        if (this._secId) _writeSection(this._secId, this._collapsed);
+        if (this._collapsed) this._suspend();
+        else if (_widgetsActive()) this._resume();
+    }
+
+    _buildCard() {
         // The '// ' prefix is applied via CSS ::before (sidebar.css) so the
         // MINIMAL UI language can drop it without touching this text node.
         this._titleEl = $el('span', { class: 'widget-title', text: this.title });
@@ -150,6 +241,7 @@ class Widget {
         const header = $el('header', { class: 'widget-h' }, [this._titleEl, this._headCtl]);
         this.root = $el('section', { class: 'widget' }, [header, $el('div', { class: 'widget-body' })]);
         this.body = this.root.querySelector('.widget-body');
+        this._header = header;
         // ⓘ — a per-widget help toggle. Keeps instructions out of the body
         // (less clutter) until the user asks for them.
         if (this.helpKey) {
@@ -162,20 +254,6 @@ class Widget {
             this._headCtl.insertBefore(this._infoBtn, this._pulseEl);
             header.after(this._infoEl);
         }
-        parent.appendChild(this.root);
-        this._timer = null;
-        this._destroyed = false;
-        this._langOff = null;
-        if (this.titleKey) {
-            const retitle = () => {
-                this.title = tr(this.titleKey);
-                this._titleEl.textContent = this.title;
-                if (this._infoEl) this._infoEl.textContent = tr(this.helpKey);
-                if (typeof this.onLangChange === 'function') this.onLangChange();
-            };
-            window.addEventListener('soa:lang', retitle);
-            this._langOff = () => window.removeEventListener('soa:lang', retitle);
-        }
     }
 
     _toggleInfo() {
@@ -187,6 +265,9 @@ class Widget {
     start() {
         _liveWidgets.add(this);
         _bindWidgetVisibility();
+        // A folded section that polls waits until it is opened; one that
+        // renders once (intervalMs 0) still renders, so opening it is instant.
+        if (this._collapsed && this.intervalMs) return;
         this.tick();
         // Don't arm a polling timer while the page is hidden — _resume starts it
         // when the tab is foregrounded again.
@@ -207,7 +288,7 @@ class Widget {
     }
 
     _resume() {
-        if (this._destroyed || this._timer || !this.intervalMs) return;
+        if (this._destroyed || this._collapsed || this._timer || !this.intervalMs) return;
         this.tick();
         this._timer = setInterval(() => this.tick(), this.intervalMs);
     }
@@ -457,20 +538,66 @@ const _fmtTok = n => {
     if (n >= 1e3) return (n / 1e3).toFixed(n >= 1e5 ? 0 : 1) + 'k';
     return String(Math.round(n));
 };
-const _fmtUsd = n => {
-    n = n || 0;
-    if (n >= 1000) return '$' + (n / 1000).toFixed(1) + 'k';
-    if (n >= 100) return '$' + n.toFixed(0);
-    return '$' + n.toFixed(2);
+// Dollars always carry cents (user directive 2026-11-15): $3,512.40, not $3.5k.
+const _usdFmt = new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+// Burn as shown: the mean of the last BURN_AVG_MIN one-minute buckets. One
+// bucket swings by whole requests (a reply lands 100k+ tokens at once and ages
+// out 60 s later); five minutes reads steadily, and the card and the detail
+// panel show the same figure. The bar chart keeps the 1-minute buckets.
+const BURN_AVG_MIN = 5;
+const _burnAvg = h => {
+    const v = (h || []).slice(-BURN_AVG_MIN).filter(n => n !== null);
+    return v.length ? v.reduce((s, n) => s + n, 0) / v.length : null;
 };
-// Money for the CARD: three figures share ~100px, so cents go once the number
-// is in dollars and thousands collapse to k. Tooltips keep _fmtUsd's precision.
+const _fmtUsd = n => '$' + _usdFmt.format(Number.isFinite(n) ? n : 0);
+// Money for the CARD: same cents as everywhere else; only five-figure sums
+// collapse to k so a cell never outgrows its ~100px track.
 const _fmtUsdTight = n => {
     if (!Number.isFinite(n)) return '—';
-    if (n >= 1000) return '$' + (n / 1000).toFixed(1) + 'k';
-    if (n >= 10) return '$' + Math.round(n).toLocaleString();
-    return '$' + n.toFixed(2);
+    if (n >= 10000) return '$' + (n / 1000).toFixed(1) + 'k';
+    return _fmtUsd(n);
 };
+
+// Live figures count up at display rate instead of jumping once per poll.
+// _roll(el, [numbers], render) tweens each number from what the element shows
+// now to the new value over ROLL_MS (about one poll), on one shared
+// requestAnimationFrame loop. The first value, a hidden page and
+// prefers-reduced-motion all set the text directly. render(values) builds the
+// string, so rounding and units stay with the caller.
+const ROLL_MS = 2400;
+const _rolling = new Set();
+let _rollRaf = 0;
+const _rollReduced = () => { try { return matchMedia('(prefers-reduced-motion: reduce)').matches; } catch (_) { return false; } };
+function _rollFrame(now) {
+    _rollRaf = 0;
+    for (const el of _rolling) {
+        const r = el._roll;
+        const k = Math.min(1, (now - r.start) / ROLL_MS);
+        // Linear: with a poll every ~2.5 s the count runs continuously.
+        r.cur = r.to.map((t, i) => r.from[i] + (t - r.from[i]) * k);
+        el.textContent = r.render(r.cur);
+        if (k >= 1) _rolling.delete(el);
+    }
+    if (_rolling.size) _rollRaf = requestAnimationFrame(_rollFrame);
+}
+function _roll(el, values, render) {
+    if (!el) return;
+    const to = values.map(v => (Number.isFinite(v) ? v : 0));
+    const r = el._roll;
+    const jump = !r || r.to.length !== to.length || document.hidden || _rollReduced();
+    if (jump) {
+        el._roll = { from: to, to, cur: to, start: 0, render };
+        _rolling.delete(el);
+        el.textContent = render(to);
+        return;
+    }
+    if (to.every((t, i) => t === r.to[i])) { r.render = render; if (!_rolling.has(el)) el.textContent = render(r.cur); return; }
+    el._roll = { from: r.cur, to, cur: r.cur, start: performance.now(), render };
+    _rolling.add(el);
+    if (!_rollRaf) _rollRaf = requestAnimationFrame(_rollFrame);
+}
+// Any other write to a rolled element ('—', a translated message) ends its tween.
+function _unroll(el) { if (el) { _rolling.delete(el); el._roll = null; } }
 // Per-session "leaning hard on the model" thresholds (est. USD) — mirror the
 // soa-usage-alert push watchdog's defaults so the dashboard highlight and the
 // phone alert agree. block = the active 5h usage-limit window, today = midnight.
@@ -494,13 +621,9 @@ class ClaudeUsageWidget extends Widget {
         super({ titleKey: 'widget.claude', title: 'TOKEN USAGE', parent, intervalMs: 2500 });
         // Two matching, independently labeled windows per provider.
         // Missing windows remain unknown; reset time is text, never a ring.
-        // Which one is open is remembered: a fleet that is mostly one agent
-        // should not have to re-pick on every load.
+        // Start compact on every load; details open only from a usage circle.
         this._open = null;
-        try {
-            const saved = localStorage.getItem('soa_usage_open');
-            if (saved === 'codex' || saved === 'claude') this._open = saved;
-        } catch (_) {}
+        try { localStorage.removeItem('soa_usage_open'); } catch (_) {}
         this._codexSeen = true;
         this._quota = {};
         this._quotaFresh = false;
@@ -583,24 +706,100 @@ class ClaudeUsageWidget extends Widget {
         this._mountStructure();
         this._paintCodexPresence();
         this._paintOpen();
+        // The shared account view supplies the toolbar and the account list;
+        // every visible account is drawn as one of the usage dials below.
+        this._extraCards = new Map();
+        this._accountPanel = new QuotaAccountsView({ parent: this.body, api, cards: false,
+            externalDetailsId: this._detail.id,
+            onDetails: src => this._toggle(src),
+            onData: data => this._acceptAccounts(data) });
+        this._accountPanel.root.hidden = true;
     }
 
-    _makeCard(src) {
+    _acceptAccounts(data) {
+        if (!Array.isArray(data.accounts)) return;
+        if (this._accountsData && data.revision < this._accountsData.revision) return;
+        this._accountsData = data;
+        this._quota = data.data; this._quotaFresh = true;
+        this._codexCosts = data.costs?.codex || null;
+        this._accountPanel.setData(data);
+        this._accountPanel.root.hidden = false;
+        if (this.body.firstChild !== this._accountPanel.root) this.body.prepend(this._accountPanel.root);
+        this._syncAccountCards();
+        if (this._open && !this._accountShown(this._open)) { this._open = null; this._paintOpen(); }
+        for (const provider of ['claude', 'codex']) this._accountPanel.setActivity(provider, this[`_${provider}`], provider === 'codex' ? this._codexCosts : null);
+    }
+
+    // Card key → account: the two local CLI accounts keep their provider keys
+    // ('claude' / 'codex'); saved accounts are keyed by their account id.
+    _accountFor(key) {
+        return this._accountsData?.accounts.find(a => a.system ? a.provider === key : a.id === key) || null;
+    }
+    _accountShown(key) {
+        const a = this._accountFor(key);
+        return !this._accountsData || (!!a && a.visible && a.enabled && this._accountsData.monitoring);
+    }
+
+    // Saved accounts get the same dial as the local ones. Their quota is their
+    // own; the local token/cost collectors are never attached to them.
+    _syncAccountCards() {
+        const data = this._accountsData;
+        const extras = data.accounts.filter(a => !a.system && a.visible);
+        const ids = new Set(extras.map(a => a.id));
+        for (const [id, card] of this._extraCards) {
+            if (ids.has(id)) continue;
+            card.el.remove(); this._extraCards.delete(id); delete this._cards[id];
+        }
+        for (const a of extras) {
+            let card = this._extraCards.get(a.id);
+            if (!card) {
+                card = this._makeCard(a.id, a.provider);
+                card.el.dataset.account = 'saved';
+                card.el.setAttribute('aria-controls', this._detail.id);
+                this._extraCards.set(a.id, card); this._cards[a.id] = card;
+            }
+            card.name.textContent = a.label;
+            card.name.title = [a.label, a.provider === 'codex' ? 'Codex' : 'Claude', a.quota?.connection?.plan].filter(Boolean).join(' · ');
+            this._quota[a.id] = a.quota || null;
+        }
+        for (const a of data.accounts.filter(a => a.system)) {
+            const card = this._cards[a.provider];
+            if (card) card.el.dataset.accountHidden = a.visible ? '' : 'true';
+        }
+        this._dials.replaceChildren(this._cards.claude.el, this._cards.codex.el, ...[...this._extraCards.values()].map(c => c.el));
+        this._paintCodexPresence();
+    }
+
+    _paintAccountState(key) {
+        const a = this._accountFor(key), card = this._cards[key];
+        if (!a || !card) return;
+        const paused = !this._accountsData.monitoring || !a.enabled;
+        const conn = a.quota?.connection?.state;
+        const note = paused ? 'Paused' : conn === 'sign-in-required' ? 'Connect' : conn === 'reconnect' ? 'Reconnect' : '';
+        card.el.dataset.accountState = paused ? 'paused' : '';
+        if (note) { card.sample.textContent = note; card.sample.hidden = false; }
+    }
+
+    _makeCard(src, provider = src) {
         const NS = 'http://www.w3.org/2000/svg';
         const svg = document.createElementNS(NS, 'svg');
         svg.setAttribute('viewBox', '0 0 100 100');
         svg.setAttribute('class', 'usage-ring');
         svg.setAttribute('aria-hidden', 'true');
         const metrics = {};
-        for (const [key, label, radius] of [['session', '5h', 44], ['weekly', '7d', 31]]) {
+        // Weekly is the PRIMARY window (outer ring, first legend row): Claude
+        // is retiring its 5-hour limit and codex reports weekly only. The
+        // session window, while a provider still reports one, sits inside; once
+        // it is retired the card draws the weekly ring alone (_cardLayout).
+        for (const [key, label, radius] of [['weekly', '7d', 44], ['session', '5h', 31]]) {
             const g = document.createElementNS(NS, 'g');
             g.setAttribute('class', `ring none ${key === 'weekly' ? 'weekly' : ''}`);
             g.setAttribute('data-ring', key);
             const C = 2 * Math.PI * radius;
             let val, proj;
-            // proj: where the session window lands at its reset if the recent
+            // proj: where the primary window lands at its reset if the recent
             // pace holds. Drawn under the value arc so the arc stays the reading.
-            for (const cls of key === 'session' ? ['track', 'proj', 'val'] : ['track', 'val']) {
+            for (const cls of ['track', 'proj', 'val']) {
                 const circle = document.createElementNS(NS, 'circle');
                 for (const [k, v] of Object.entries({ cx: 50, cy: 50, r: radius, class: cls })) circle.setAttribute(k, v);
                 if (cls === 'val') {
@@ -624,11 +823,11 @@ class ClaudeUsageWidget extends Widget {
             metrics[key] = { el, big, period, cap, sample, detail, detailLabel, detailValue, rings: { a: { g, val, proj, C } } };
         }
         const legend = $el('div', { class: 'usage-metrics usage-legend' }, Object.values(metrics).map(m => m.el));
-        const gauge = $el('div', { class: 'usage-gauge usage-gauge-dual' }, [svg, legend]);
+        const gauge = $el('div', { class: 'usage-gauge usage-gauge-dual', 'data-layout': 'dual' }, [svg, legend]);
         const resetValue = $el('span', { text: '—' });
         const resetWindow = $el('span', { class: 'usage-reset-window' });
         const reset = $el('div', { class: 'usage-next-reset' }, [$el('span', { text: '↻', 'aria-hidden': 'true' }), resetWindow, resetValue]);
-        const name = $el('div', { class: 'usage-card-name', text: tr('widget.usage.src_' + src) });
+        const name = $el('div', { class: 'usage-card-name', text: tr('widget.usage.src_' + provider) });
         const sample = $el('span', { class: 'usage-provider-status' });
         const chevron = $el('span', { class: 'usage-chevron', text: '›', 'aria-hidden': 'true' });
         const readout = (key, label) => {
@@ -679,12 +878,32 @@ class ClaudeUsageWidget extends Widget {
         cost.el = $el('div', { class: 'usage-drive-cost' }, [cost.heading, cost.grid, cost.single]);
         const drive = $el('div', { class: 'usage-drive' }, [burn.el, range.el, cost.el]);
         const el = $el('div', {
-            class: 'usage-card', 'data-src': src, role: 'button', tabindex: '0', 'aria-expanded': 'false',
+            class: 'usage-card', 'data-src': src, 'data-provider': provider, role: 'button', tabindex: '0', 'aria-expanded': 'false',
             title: 'Show details', onclick: () => this._toggle(src),
             onkeydown: e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); if (!e.repeat) this._toggle(src); } },
         }, [$el('div', { class: 'usage-card-heading' }, [name, sample, chevron]),
             gauge, reset, drive]);
-        return { el, name, sample, metrics, burn, range, cost, reset, resetValue, resetWindow };
+        return { el, name, sample, metrics, burn, range, cost, reset, resetValue, resetWindow, gauge, layout: 'dual' };
+    }
+
+    // windowStatus.session from the quota feed: 'reported' | 'not-reported' |
+    // 'retired' (the provider no longer has a 5-hour limit at all).
+    _sessionRetired(src) { return this._quota[src]?.windowStatus?.session === 'retired'; }
+    _sessionReported(src) {
+        const d = this._quota[src];
+        return d?.windowStatus?.session === 'reported' || (d?.windowStatus?.session !== 'retired' && !!d?.windows?.session);
+    }
+    // 'single' = the weekly ring alone. A provider whose 5h limit is retired
+    // draws one ring; a provider that merely does not report one (codex)
+    // follows its neighbour, so the two cards side by side stay the same
+    // object — both two-ring while Claude still has a session window, both
+    // one-ring once it is gone.
+    _cardLayout(src) {
+        if (this._sessionRetired(src)) return 'single';
+        if (this._sessionReported(src)) return 'dual';
+        const other = src === 'claude' ? 'codex' : 'claude';
+        const otherShown = other === 'claude' || this._codexSeen;
+        return otherShown && this._sessionRetired(other) ? 'single' : 'dual';
     }
 
     _setRing(metric, pct, weekly = true) {
@@ -701,13 +920,17 @@ class ClaudeUsageWidget extends Widget {
         }
     }
 
-    // The session ring's faint arc runs from the current reading to where the
-    // window lands at its reset if the recent official pace holds. Past 100%
-    // it goes .over: the limit will stop the work before the window resets,
-    // the same fact Range states in time.
+    // The primary (weekly) ring's faint arc runs from the current reading to
+    // where the window lands at its reset if the recent official pace holds.
+    // Past 100% it goes .over: the week would run out before it resets — the
+    // same fact Range states in time, and the fleet's THROTTLE trigger.
     _paintProjection(card, data) {
-        const metric = card.metrics.session, r = metric.rings.a, w = data?.windows?.session;
-        const pace = data?.pace?.session, now = Date.now();
+        const key = 'weekly';
+        const other = card.metrics.session.rings.a;
+        other.proj.style.visibility = 'hidden';
+        other.g.classList.remove('over');
+        const metric = card.metrics[key], r = metric.rings.a, w = data?.windows?.[key];
+        const pace = data?.pace?.[key], now = Date.now();
         const ok = this._quotaFresh && data?.status !== 'unavailable' && this._limitCurrent(w) && Number.isFinite(w.resetsAt) &&
             pace?.updatedAt === w.updatedAt && now - w.updatedAt <= 300000 && Number.isFinite(pace?.percentPerHour) &&
             pace.percentPerHour > 0 && ['estimated', 'reset-first'].includes(pace.state);
@@ -721,15 +944,11 @@ class ClaudeUsageWidget extends Widget {
     }
 
     _mountStructure() {
-        this.body.replaceChildren(this._dials, this._detail);
+        this.body.replaceChildren(...(this._accountPanel ? [this._accountPanel.root] : []), this._dials, this._detail);
     }
 
     _toggle(src) {
         this._open = this._open === src ? null : src;
-        try {
-            if (this._open) localStorage.setItem('soa_usage_open', this._open);
-            else localStorage.removeItem('soa_usage_open');
-        } catch (_) {}
         this._paintOpen();
         // A freshly opened codex panel requests current numbers immediately.
         if (this._open === 'codex') this._codexAt = null;
@@ -741,7 +960,8 @@ class ClaudeUsageWidget extends Widget {
     _paintOpen() {
         const open = !!this._open && (this._open !== 'codex' || this._codexSeen);
         if (!open && this._detail.contains(document.activeElement)) {
-            this._cards[this._detail.dataset.src || 'claude'].el.focus();
+            if (this._accountPanel && !this._accountPanel.root.hidden) this._accountPanel.focusAccount('local-' + (this._detail.dataset.src || 'claude'));
+            else this._cards[this._detail.dataset.src || 'claude'].el.focus();
         }
         for (const [k, c] of Object.entries(this._cards)) {
             const on = open && this._open === k;
@@ -750,11 +970,14 @@ class ClaudeUsageWidget extends Widget {
             c.el.title = on ? 'Hide details' : 'Show details';
         }
         this._detail.classList.toggle('open', open);
+        this._detail.hidden = !open;
+        this._detail.style.display = open ? '' : 'none';
         this._detail.inert = !open;
         this._detail.setAttribute('aria-hidden', String(!open));
         this._more.tabIndex = open ? 0 : -1;
         this._more.hidden = !window.__SOA_WEB__?._shell?._managerEnabled?.();
         this._detail.dataset.src = this._open || '';
+        this._accountPanel?.setExternalOpen(open ? (this._extraCards?.has(this._open) ? this._open : 'local-' + this._open) : null);
         if (open) this._quotaDetails.replaceChildren(...Object.values(this._cards[this._open].metrics).map(m => m.detail));
     }
 
@@ -765,8 +988,11 @@ class ClaudeUsageWidget extends Widget {
             (this._detail.dataset.src === 'codex' && this._detail.contains(document.activeElement)))) {
             this._cards.claude.el.focus();
         }
-        this._cards.codex.el.hidden = !this._codexSeen;
-        this._dials.classList.toggle('solo', !this._codexSeen);
+        for (const card of Object.values(this._cards)) {
+            const local = card === this._cards.claude || card === this._cards.codex;
+            card.el.hidden = card.el.dataset.accountHidden === 'true' || (card === this._cards.codex && !this._codexSeen) || (!local && !this._accountsData);
+        }
+        this._dials.classList.toggle('solo', Object.values(this._cards).filter(c => !c.el.hidden).length < 2);
         if (this._codexChecked && !this._codexSeen && this._open === 'codex') this._open = null;
         this._paintOpen();
     }
@@ -781,6 +1007,12 @@ class ClaudeUsageWidget extends Widget {
     }
 
     async _refreshUsage() {
+        if (this._accountsData) {
+            await this._refreshQuota();
+            if (this._accountsData.monitoring) await Promise.all(this._accountsData.accounts
+                .filter(a => a.system && a.visible && a.enabled).map(a => this._readUsage(a.provider)));
+            return;
+        }
         const now = Date.now();
         // Coalesce per provider: a slow request must not stop the other provider
         // from refreshing. Failures back off; successful sources poll at 2.5s.
@@ -842,6 +1074,7 @@ class ClaudeUsageWidget extends Widget {
                 if (!this._destroyed) {
                     this._quota = body.data; this._quotaFresh = true;
                     this._codexCosts = body.costs?.codex || null;
+                    this._acceptAccounts(body);
                 }
             } catch (_) { if (!this._destroyed) this._quotaFresh = false; }
             finally {
@@ -856,7 +1089,14 @@ class ClaudeUsageWidget extends Widget {
     _paintUsage() {
         if (!this.body.contains(this._dials)) this._mountStructure();
         this._paintCodexPresence();
-        this._paintClaudeCard(); this._paintCodexCard(); this._paintDetail();
+        if (this._accountsData) {
+            if (!this._quotaFresh) this._accountPanel.setOffline();
+            for (const provider of ['claude', 'codex']) this._accountPanel.setActivity(provider, this[`_${provider}`], provider === 'codex' ? this._codexCosts : null);
+        }
+        this._paintClaudeCard(); this._paintCodexCard();
+        for (const key of this._extraCards.keys()) this._paintQuotaCard(key);
+        if (this._accountsData) for (const key of Object.keys(this._cards)) this._paintAccountState(key);
+        this._paintDetail();
         this._health.hidden = this._quotaFresh;
         this._health.textContent = this._quotaAt == null ? 'Connecting' : 'Retrying';
         this._pulseEl.title = 'Claude: latest API response. Codex: checked every 15 seconds. Screen refreshes every 2.5 seconds.';
@@ -866,6 +1106,7 @@ class ClaudeUsageWidget extends Widget {
     destroy() {
         super.destroy();
         for (const controller of this._controllers) controller.abort();
+        this._accountPanel?.destroy();
         window.removeEventListener('online', this._online);
     }
 
@@ -897,8 +1138,23 @@ class ClaudeUsageWidget extends Widget {
         const labels = [];
         const connected = this._quotaFresh;
         const unavailable = !connected || data?.status === 'unavailable';
+        const layout = card.layout = this._cardLayout(src);
+        card.gauge.dataset.layout = layout;
+        card.el.dataset.layout = layout;
         let anyStale = false;
         for (const [key, metric] of Object.entries(card.metrics)) {
+            // A retired session window is not drawn, listed or announced: there
+            // is no 5-hour limit left to report on.
+            const gone = key === 'session' && layout === 'single';
+            metric.detail.hidden = gone;
+            if (gone) {
+                this._setRing(metric, null, false);
+                metric.sample.hidden = true;
+                metric.el.classList.remove('stale');
+                metric.rings.a.g.classList.remove('stale');
+                metric.el.title = '';
+                continue;
+            }
             const w = data?.windows?.[key], known = this._limitCurrent(w);
             const minutes = w?.windowMinutes;
             const label = key === 'weekly' ? (minutes && minutes !== 10080 ? `${minutes / 1440}-day` : 'Weekly') :
@@ -912,22 +1168,24 @@ class ClaudeUsageWidget extends Widget {
             metric.detailLabel.textContent = label;
             metric.detailValue.textContent = metric.big.textContent;
             metric.cap.textContent = known ? this._resetText(w) : unavailable ? 'Unavailable' :
-                data?.status === 'waiting' ? 'Awaiting report' : data?.windowStatus?.[key] === 'expired' ? 'Awaiting update' : 'Not reported';
+                data?.status === 'waiting' ? 'Awaiting report' : data?.windowStatus?.[key] === 'expired' || (Number.isFinite(w?.resetsAt) && w.resetsAt > 0 && w.resetsAt <= Date.now()) ? 'Awaiting update' : 'Not reported';
             metric.sample.textContent = stale ? `Cached · ${age || 'age unknown'}` : '';
             metric.sample.hidden = !stale;
             metric.el.classList.toggle('stale', stale);
             metric.rings.a.g.classList.toggle('stale', stale);
             const via = w?.source === 'claude-oauth-usage' ? 'from Anthropic' : w?.source === 'claude-code-statusline' ? 'from Claude Code' : '';
-            metric.el.title = known ? `${label} (${key === 'session' ? 'outer' : 'inner'} ring): ${w.usedPercent.toFixed(1).replace(/\.0$/, '')}% used${via ? ', ' + via : ''}. Reported ${age || 'at an unknown time'}. ` +
+            const where = layout === 'single' ? 'the ring' : key === 'weekly' ? 'outer ring' : 'inner ring';
+            metric.el.title = known ? `${label} (${where}): ${w.usedPercent.toFixed(1).replace(/\.0$/, '')}% used${via ? ', ' + via : ''}. Reported ${age || 'at an unknown time'}. ` +
                 (w.resetsAt ? `Resets ${new Date(w.resetsAt).toLocaleString()}` : 'Reset time not reported.') :
                 `${src === 'codex' ? 'Codex' : 'Claude'} does not report a current ${key === 'session' ? 'session' : 'weekly'} quota on this plan, ` +
-                `so the ${key === 'session' ? 'outer' : 'inner'} ring is empty. That is not zero usage or unlimited capacity.`;
+                `so ${layout === 'single' ? 'the ring' : `the ${key === 'weekly' ? 'outer' : 'inner'} ring`} is empty. That is not zero usage or unlimited capacity.`;
             this._setRing(metric, known ? w.usedPercent : null, key === 'weekly');
             labels.push(`${label}: ${known ? Math.round(w.usedPercent) + ' percent used, ' + metric.cap.textContent : metric.cap.textContent}${stale ? ', ' + metric.sample.textContent : ''}`);
         }
         card.sample.textContent = !connected ? 'Offline' : data?.status === 'waiting' ? 'Waiting' : anyStale ? 'Cached' : '';
         card.sample.hidden = !card.sample.textContent;
-        const next = Object.entries(data?.windows || {}).filter(([, w]) => this._limitCurrent(w) && Number.isFinite(w.resetsAt))
+        const next = Object.entries(data?.windows || {}).filter(([k, w]) => (k !== 'session' || layout === 'dual') &&
+            card.metrics[k] && this._limitCurrent(w) && Number.isFinite(w.resetsAt))
             .sort((a, b) => a[1].resetsAt - b[1].resetsAt)[0];
         card.resetValue.textContent = next ? _fmtDur(next[1].resetsAt - Date.now()) : '—';
         card.resetWindow.textContent = next ? card.metrics[next[0]].period.textContent : '';
@@ -941,7 +1199,7 @@ class ClaudeUsageWidget extends Widget {
             `${card.burn.chartTitle.textContent} ` +
             `${card.range.heading.textContent}: ${card.range.value.textContent}. ` +
             `${card.cost.heading.textContent}, estimated: ` +
-            Object.entries(card.cost.cells).map(([k, c]) =>
+            Object.entries(card.cost.cells).filter(([, c]) => !c.el.hidden).map(([k, c]) =>
                 `${k === 'block' ? 'five hours' : k === 'today' ? 'today' : 'seven days'} ${c.v.textContent.replace('≈', 'about ')}`).join(', ') + '. ' +
             'Show usage details.');
     }
@@ -997,6 +1255,7 @@ class ClaudeUsageWidget extends Widget {
             heading: 'Cost', mode: 'grid', cells, hot: live && b.cost >= HOT_COST.block,
             title: [
                 'Estimated from the token records on this device at API list prices. This is NOT a bill — a subscription does not charge these amounts, and other devices are not counted.',
+                !this._blockRowShown() ? '' :
                 live ? `This 5-hour block: ≈${_fmtUsd(b.cost)}${Number.isFinite(b.projectedCost) ? `, on track for ≈${_fmtUsd(b.projectedCost)} by its reset` : ''}.`
                      : 'No 5-hour block is active right now, so 5H is blank.',
                 Number.isFinite(today?.cost) ? `Today, since midnight: ≈${_fmtUsd(today.cost)}.` : '',
@@ -1005,16 +1264,20 @@ class ClaudeUsageWidget extends Widget {
         };
     }
 
+    _blockRowShown() {
+        return this._cardLayout('claude') === 'dual' && (!this._codexSeen || this._cardLayout('codex') === 'dual');
+    }
+
     _paintDrive(src) {
         const card = this._cards[src], activity = this[`_${src}`], quota = this._quota[src];
         // Each collector bucket covers one minute. The last bucket is the
         // live sixty-second rate, never a lifetime/block-average fallback.
         const history = this._burnHistory(src);
-        const burn = history?.at(-1) ?? null;
+        const burn = _burnAvg(history);
         card.burn.value.textContent = burn === null ? '—' : `${activity.partialHistory && burn > 0 ? '≈' : ''}${_fmtTok(burn)}`;
         card.burn.unit.textContent = burn === null ? '' : ' tok/min';
         card.burn.el.title = burn === null ? 'Current token activity is unavailable.' :
-            'Burn, 1-minute average: recorded tokens in the last 60 seconds on this device. Includes input, output and cache tokens. Refreshes every 2.5 seconds as usage records arrive.' +
+            'Burn, 5-minute average: recorded tokens per minute over the last 5 minutes on this device. Includes input, output and cache tokens. Refreshes every 2.5 seconds as usage records arrive.' +
             (activity.partialHistory ? ' Some local history is incomplete; this rate is approximate.' : '');
 
         // A shared, zero-based scale makes equal-height bars comparable
@@ -1040,8 +1303,16 @@ class ClaudeUsageWidget extends Widget {
             .map(([key, w]) => ({ key, w, pace: quota.pace?.[key] })) : [];
         const usable = windows.filter(({ w, pace }) => pace?.updatedAt === w.updatedAt && Number.isFinite(pace?.remainingMs) && pace.remainingMs >= 0 &&
             ['limited', 'estimated', 'reset-first'].includes(pace.state));
-        const beforeReset = usable.filter(({ pace }) => pace.state !== 'reset-first');
-        const choice = (beforeReset.length ? beforeReset : usable).sort((a, b) => a.pace.remainingMs - b.pace.remainingMs)[0];
+        // Weekly is the primary guard ("never let the week run out"): Range
+        // reads the weekly pace whenever there is one, and falls back to a
+        // still-reported session window only when the weekly pace is missing.
+        const layout = this._cardLayout(src);
+        const candidates = usable.filter(({ key }) => key !== 'session' || layout === 'dual');
+        const weeklyPace = candidates.find(({ key }) => key === 'weekly');
+        const beforeReset = candidates.filter(({ pace }) => pace.state !== 'reset-first');
+        const choice = weeklyPace || (beforeReset.length ? beforeReset : candidates).sort((a, b) => a.pace.remainingMs - b.pace.remainingMs)[0];
+        const sessionFirst = choice?.key === 'weekly' && candidates.find(({ key, pace }) => key === 'session' &&
+            ['limited', 'estimated'].includes(pace.state) && pace.remainingMs < choice.pace.remainingMs);
         const trend = !windows.length ? 'unknown' : windows.every(({ pace }) => pace?.state === 'steady') ? 'steady' : 'warming';
         card.range.heading.textContent = 'Range';
         card.range.value.textContent = '—';
@@ -1058,28 +1329,46 @@ class ClaudeUsageWidget extends Widget {
             card.range.el.title = pace.state === 'limited' ? `${windowName} quota is at 100% in the latest report.` :
                 `${windowName} quota only. Estimated time to 100% at the recent pace, based on ${Math.round(pace.sampledMs / 60000)} minutes of official account readings. ` +
                 (pace.state === 'reset-first' ? 'This quota resets before the projected limit.' : 'The estimate changes with your usage.') +
-                (Number.isFinite(pace.percentPerHour) ? ` Recent consumption: ${pace.percentPerHour.toFixed(1)} percentage points/hour.` : '');
+                (Number.isFinite(pace.percentPerHour) ? ` Recent consumption: ${pace.percentPerHour.toFixed(1)} percentage points/hour.` : '') +
+                (sessionFirst ? ` The 5-hour session quota is on pace to run out sooner, in about ${_fmtDur(sessionFirst.pace.remainingMs)}.` : '');
         }
 
         const money = this._costFor(src, activity);
+        // The 5-hour cost row exists only while every card on screen still has
+        // a session window; otherwise it goes on BOTH cards, so the two drives
+        // keep the same height side by side and TODAY carries the heading.
+        const blockRow = this._blockRowShown();
+        card.cost.cells.block.el.hidden = !blockRow;
+        card.cost.cells.today.l.textContent = blockRow ? 'Today' : 'Cost today';
         card.cost.heading.textContent = money.heading;
         card.cost.el.title = money.title;
         card.cost.el.dataset.cost = money.mode;
         card.cost.single.textContent = money.single || '—';
         for (const [key, cell] of Object.entries(card.cost.cells)) {
             const n = money.cells[key];
-            cell.v.textContent = n === null || n === undefined ? '—' : `≈${_fmtUsdTight(n)}${money.partial?.[key] ? '*' : ''}`;
+            if (n === null || n === undefined) { _unroll(cell.v); cell.v.textContent = '—'; }
+            else { const star = money.partial?.[key] ? '*' : ''; _roll(cell.v, [n], ([x]) => `≈${_fmtUsdTight(x)}${star}`); }
             cell.el.title = money.details?.[key] || money.title;
             cell.el.classList.toggle('unknown', n === null || n === undefined);
             // Same threshold the push watchdog and the TOP SESSIONS highlight
             // use, so all three agree on "leaning hard on the model".
-            cell.el.dataset.state = key === 'block' && money.hot ? 'hot' : '';
+            // With no 5-hour row the day carries the warning instead, at the
+            // daily threshold ($60) the same alerter and TOP SESSIONS use.
+            cell.el.dataset.state = key === 'block' && money.hot ? 'hot' :
+                key === 'today' && !blockRow && Number.isFinite(n) && n >= HOT_COST.today ? 'hot' : '';
         }
     }
 
     // ── the detail panel (one source at a time) ────────────────────────
     _paintDetail() {
         if (!this._open || this._detail.inert) return;
+        if (this._extraCards.has(this._open)) {
+            const q = this._quota[this._open];
+            this._detail.dataset.scope = 'account';
+            this._status.textContent = !this._quotaFresh ? 'Offline · cached data' : q?.status === 'ready' ? '' : 'Waiting for usage';
+            return;
+        }
+        this._detail.dataset.scope = '';
         const fresh = this._open === 'codex' ? this._codexFresh : this._claudeFresh;
         this._status.textContent = fresh ? '' : 'Offline · cached data';
         if (this._open === 'codex') { this._renderCodex(this._codex); return; }
@@ -1091,29 +1380,39 @@ class ClaudeUsageWidget extends Widget {
         this._legA.l.textContent = 'QUOTA SOURCE';
         this._legB.l.textContent = '7-DAY TOKENS';
         this._legC.l.textContent = 'LOCAL WINDOW';
-        this._legC.row.style.display = '';
+        // No 5-hour limit any more: the local 5h block is no longer a window
+        // anything stops at, so the detail drops it and leads with the day.
+        const noBlock = this._cardLayout('claude') === 'single';
+        this._legC.row.style.display = noBlock ? 'none' : '';
         this._legB.row.style.display = '';
         this._reset.textContent = 'Claude Code · official';
         this._reset.classList.remove('warn');
-        if (b.active) {
+        if (noBlock) {
+            this._legC.v.textContent = '—';
+            const t = d.today || {};
+            if (d.hasData) _roll(this._sub, [t.tokens?.total, t.cost], ([tok, c]) => `Local activity today: ${_fmtTok(tok)} ${tr('widget.claude.tok')} · ≈${_fmtUsd(c)}`);
+            else { _unroll(this._sub); this._sub.textContent = tr('widget.claude.no_data'); }
+            _roll(this._burn.v, [_burnAvg(this._burnHistory('claude')) ?? 0], ([x]) => `${_fmtTok(x)} ${tr('widget.claude.tokmin')}`);
+        } else if (b.active) {
             this._legC.v.textContent = `Ends in ${_fmtDur(b.remainingMs)}`;
-            this._sub.textContent = `Local 5h activity: ${_fmtTok(b.tokens?.total)} ${tr('widget.claude.tok')} · ${b.requests || 0} ${tr('widget.claude.req')} · ≈${_fmtUsd(b.cost)}`;
+            _roll(this._sub, [b.tokens?.total, b.requests || 0, b.cost], ([tok, rq, c]) => `Local 5h activity: ${_fmtTok(tok)} ${tr('widget.claude.tok')} · ${Math.round(rq)} ${tr('widget.claude.req')} · ≈${_fmtUsd(c)}`);
             const recent = Date.now() - (b.lastTs || 0) < 10 * 60000;
-            this._burn.v.textContent = `${_fmtTok(recent ? b.burnRatePerMin : 0)} ${tr('widget.claude.tokmin')}`;
+            _roll(this._burn.v, [_burnAvg(this._burnHistory('claude')) ?? (recent ? b.burnRatePerMin : 0)], ([x]) => `${_fmtTok(x)} ${tr('widget.claude.tokmin')}`);
         } else {
             this._legC.v.textContent = '—';
-            this._sub.textContent = d.hasData ? tr('widget.claude.window_reset') : tr('widget.claude.no_data');
-            this._burn.v.textContent = '0 ' + tr('widget.claude.tokmin');
+            _unroll(this._sub); this._sub.textContent = d.hasData ? tr('widget.claude.window_reset') : tr('widget.claude.no_data');
+            _roll(this._burn.v, [0], () => '0 ' + tr('widget.claude.tokmin'));
         }
         const wk = d.week || {};
         const wkCost = wk.cost || 0;
         const wkTok = wk.tokens?.total;
-        this._weekPct.textContent = Number.isFinite(wkTok) ? wkTok.toLocaleString('en-US') : 'Not reported';
+        if (Number.isFinite(wkTok)) _roll(this._weekPct, [wkTok], ([x]) => Math.round(x).toLocaleString('en-US'));
+        else { _unroll(this._weekPct); this._weekPct.textContent = 'Not reported'; }
         this._weekPct.classList.remove('warn');
-        this._weekSub.textContent = `7-day API estimate: ≈${_fmtUsd(wkCost)}`;
+        _roll(this._weekSub, [wkCost], ([c]) => `7-day API estimate: ≈${_fmtUsd(c)}`);
         this._weekSub.style.display = '';
         const today = d.today || { tokens: { total: 0 }, cost: 0 };
-        this._today.v.textContent = `${_fmtTok(today.tokens?.total)} · ≈${_fmtUsd(today.cost)}`;
+        _roll(this._today.v, [today.tokens?.total, today.cost], ([tok, c]) => `${_fmtTok(tok)} · ≈${_fmtUsd(c)}`);
         const top = (d.models || [])[0];
         if (top && top.tokens > 0) {
             const totAll = (d.models || []).reduce((s, m) => s + m.tokens, 0) || 1;
@@ -1131,7 +1430,8 @@ class ClaudeUsageWidget extends Widget {
     // active, else today. Subagent usage is already folded into its parent
     // session server-side, so an agent-heavy session shows its whole bill.
     _renderSessions(d) {
-        const scope = d.sessionScope === 'block' ? 'block' : 'today';
+        // Weekly-only accounts rank by TODAY: a 5h block is not a limit there.
+        const scope = d.sessionScope === 'block' && this._cardLayout('claude') === 'dual' ? 'block' : 'today';
         const rows = (d.sessions || [])
             .map(s => ({ s, sc: (scope === 'block' ? s.block : s.today) || {} }))
             .filter(x => x.sc.tok > 0)
@@ -1157,12 +1457,12 @@ class ClaudeUsageWidget extends Widget {
             const hot = (sc.cost || 0) >= (scope === 'block' ? HOT_COST.block : HOT_COST.today);
             const tip = [
                 (s.project || '?') + ' — ' + (s.slug || s.shortId || ''),
-                `5h window: ${_fmtTok(b.tok)} tok · ≈${_fmtUsd(b.cost)} · ${b.req || 0} req`,
+                this._cardLayout('claude') === 'single' ? '' : `5h window: ${_fmtTok(b.tok)} tok · ≈${_fmtUsd(b.cost)} · ${b.req || 0} req`,
                 `today: ${_fmtTok(t.tok)} tok · ≈${_fmtUsd(t.cost)} · ${t.req || 0} req`,
             ];
             if (t.subCost > 0.01) tip.push(`of which subagents today: ≈${_fmtUsd(t.subCost)}`);
             if (hot) tip.push(`⚠ heavy this ${scope === 'block' ? '5h block' : 'day'} — the token-usage alerter has flagged this session`);
-            return $el('div', { class: 'claude-sess-row' + (hot ? ' hot' : ''), title: tip.join('\n') }, [
+            return $el('div', { class: 'claude-sess-row' + (hot ? ' hot' : ''), title: tip.filter(Boolean).join('\n') }, [
                 $el('span', { class: 'claude-sess-name', text: (hot ? '⚠ ' : '') + label }),
                 $el('span', { class: 'claude-sess-val', text: `${_fmtTok(sc.tok)} · ≈${_fmtUsd(sc.cost)}` }),
             ]);
@@ -1183,8 +1483,8 @@ class ClaudeUsageWidget extends Widget {
             this._legB.row.style.display = 'none';
             this._legC.row.style.display = 'none';
             this._legC.v.textContent = '—';
-            this._sub.textContent = '—'; this._weekSub.style.display = 'none';
-            this._burn.v.textContent = '—'; this._today.v.textContent = '—'; this._model.v.textContent = '—';
+            _unroll(this._sub); this._sub.textContent = '—'; this._weekSub.style.display = 'none';
+            _unroll(this._burn.v); _unroll(this._today.v); this._burn.v.textContent = '—'; this._today.v.textContent = '—'; this._model.v.textContent = '—';
             this._renderCodexSessions({ sessions: [] });
             this._series = new Array(30).fill(0); this._paintSpark();
             return;
@@ -1195,16 +1495,19 @@ class ClaudeUsageWidget extends Widget {
         this._legB.row.style.display = 'none';
         this._legC.row.style.display = 'none';
         const cq = this._quota.codex;
-        this._sub.textContent = (this._quotaFresh && cq?.available && !cq.windows?.session && cq.windows?.weekly)
+        _unroll(this._sub);
+        this._sub.textContent = this._cardLayout('codex') === 'single'
+            ? 'Codex reports a weekly quota only. It refreshes every 15 seconds; token activity below comes from local logs.'
+            : (this._quotaFresh && cq?.available && !cq.windows?.session && cq.windows?.weekly)
             ? 'Codex has supplied only weekly usage. Its five-hour quota is not currently available. This does not mean zero usage or unlimited capacity.'
             : 'Account quotas refresh every 15 seconds through Codex. Token activity below comes from local logs.';
         this._weekSub.style.display = 'none';
-        this._burn.v.textContent = `${_fmtTok(d.burnRatePerMin)} ${tr('widget.claude.tokmin')}`;
+        _roll(this._burn.v, [_burnAvg(this._burnHistory('codex')) ?? d.burnRatePerMin], ([x]) => `${_fmtTok(x)} ${tr('widget.claude.tokmin')}`);
         // Tokens in, tokens out — both exact, both from the cumulative
         // counters. Not a request count: see requestsSeen in codexUsage.js for
         // why there isn't an honest one to put here.
         const today = (d.today && d.today.tokens) || { total: 0, output: 0 };
-        this._today.v.textContent = `${_fmtTok(today.total)} · ${_fmtTok(today.output)} out`;
+        _roll(this._today.v, [today.total, today.output], ([tot, out]) => `${_fmtTok(tot)} · ${_fmtTok(out)} out`);
         const top = (d.models || [])[0];
         this._model.v.textContent = top ? top.name : '—';
         this._renderCodexSessions(d);
@@ -1510,7 +1813,7 @@ class NetStatWidget extends Widget {
                 onclick: async () => {
                     if (mine) return;
                     try {
-                        const wp = await import('/assets/previewPanel.js?v=3');
+                        const wp = await import('/assets/previewPanel.js?v=preview-panel-sync-20261119');
                         wp.openPreviewModal(null, String(p.port));
                     } catch (_) {}
                 },
@@ -1641,7 +1944,7 @@ class AutoPilotWidget extends Widget {
         }
     }
     _renderActions(paused) {
-        let actions = this.el.querySelector('.autopilot-actions');
+        let actions = this.body.querySelector('.autopilot-actions');
         if (!actions) {
             actions = $el('div', { class: 'autopilot-actions' });
             this.body.appendChild(actions);
@@ -1665,7 +1968,7 @@ class AutoPilotWidget extends Widget {
 // ── DEVICE STATUS ────────────────────────────────────────────────────────
 class DeviceStatusWidget extends Widget {
     constructor({ parent }) {
-        super({ titleKey: 'widget.device', parent, intervalMs: 10_000 });
+        super({ titleKey: 'widget.section.power', parent, intervalMs: 10_000 });
     }
     async tick() {
         if (isSandbox()) { this._renderSandbox(); return; }
@@ -1680,7 +1983,7 @@ class DeviceStatusWidget extends Widget {
             }
             if (data.batteryHealth != null) rows.push(['BAT HEALTH', `${data.batteryHealth}%`, data.batteryHealth < 80 ? 'warn' : '']);
             if (data.batteryCycles != null) rows.push(['CYCLES', data.batteryCycles]);
-            if (data.cpuTemp != null) rows.push(['CPU TEMP', `${data.cpuTemp}°C`, data.cpuTemp > 90 ? 'warn' : '']);
+            // Thermals live in SYSTEM HEALTH, with their trend and history.
             this.setRows(rows);
         } catch (e) { this.setRows([['ERR', e.message]]); }
     }
@@ -1907,6 +2210,25 @@ class MobileQRWidget extends Widget {
         );
     }
 
+    _setPw(data) {
+        const prev = this._pw;
+        this._pw = {
+            enabled: !!data.enabled, updatedAt: data.updatedAt || null, login: !!data.login,
+            local: typeof data.local === 'boolean' ? data.local : (prev ? prev.local : undefined),
+        };
+    }
+
+    // Only the Mac itself may set, change or remove the password (the daemon
+    // refuses the rest). The daemon says which we are; an older daemon does
+    // not, so fall back to "is the backend this machine's loopback".
+    _pwLocal() {
+        if (this._pw && typeof this._pw.local === 'boolean') return this._pw.local;
+        try {
+            const b = (window.__SOA_WEB__ || {})._resolvedBackend || location.origin;
+            return /^(127\.0\.0\.1|localhost|\[::1\])$/.test(new URL(b).hostname);
+        } catch (_) { return false; }
+    }
+
     /**
      * The pairing password, right under the QR that hands out the token.
      *
@@ -1939,15 +2261,15 @@ class MobileQRWidget extends Widget {
             const save = async () => {
                 const value = input.value;
                 try {
-                    const { data } = await jpost('/api/pair/password', { password: value });
-                    this._pw = { enabled: !!data.enabled, updatedAt: data.updatedAt || null, login: !!data.login };
+                    const data = pwBody(await jpost('/api/pair/password', { password: value }));
+                    this._setPw(data);
                     this._pwEditing = false;
                     this._pwError = null;
                     this._render(this._lastState, this._lastSnap);
                 } catch (e) {
                     // 400 = the server's own rule (too short). Anything else is
                     // a transport problem, and saying "wrong" would be a lie.
-                    err(/^400/.test(e.message) ? 'Too short — use at least 4 characters.' : 'Could not reach the daemon.');
+                    err(/^400/.test(e.message) ? 'Too short — use at least 4 characters.' : /^403/.test(e.message) ? 'Only the Mac itself can change the password.' : 'Could not reach the daemon.');
                 }
             };
             // The widget re-renders every 6s; that would wipe what is being
@@ -1970,14 +2292,34 @@ class MobileQRWidget extends Widget {
 
         const remove = async () => {
             try {
-                const { data } = await jpost('/api/pair/password', { clear: true });
-                this._pw = { enabled: !!data.enabled, updatedAt: data.updatedAt || null, login: !!data.login };
+                const data = pwBody(await jpost('/api/pair/password', { clear: true }));
+                this._setPw(data);
                 this._render(this._lastState, this._lastSnap);
             } catch (_) { err('Could not reach the daemon.'); }
         };
 
-        return $el('div', { class: `mqr-pw ${pw.enabled ? 'mqr-pw-on' : 'mqr-pw-off'}` }, [
-            $el('span', { class: 'mqr-pw-state', text: pw.enabled ? 'PASSWORD ON' : 'PASSWORD OFF' }),
+        const stateText = pw.enabled ? 'PASSWORD ON' : 'PASSWORD OFF';
+        // A remote session sees the state, never the controls.
+        if (!this._pwLocal()) {
+            return $el('div', { class: `mqr-pw ${pw.enabled ? 'mqr-pw-on' : 'mqr-pw-off'}` }, [
+                $el('span', { class: 'mqr-pw-state', text: stateText }),
+                $el('div', { class: 'mqr-note mqr-pw-remote', text: 'Set or change it on the Mac itself.' }),
+            ]);
+        }
+        // On the Mac: one quiet line under the QR; the controls open on click.
+        const reveal = $el('button', {
+            class: 'mqr-pw-reveal', type: 'button',
+            'aria-expanded': this._pwOpen ? 'true' : 'false',
+            title: this._pwOpen ? 'Hide password settings' : 'Show password settings',
+            onclick: () => { this._pwOpen = !this._pwOpen; this._render(this._lastState, this._lastSnap); },
+        }, [
+            $el('span', { class: 'mqr-pw-state', text: stateText }),
+            $el('span', { class: 'mqr-pw-chev', 'aria-hidden': 'true', text: this._pwOpen ? '\u25BE' : '\u25B8' }),
+        ]);
+        if (!this._pwOpen) return $el('div', { class: `mqr-pw ${pw.enabled ? 'mqr-pw-on' : 'mqr-pw-off'}` }, [reveal]);
+
+        return $el('div', { class: `mqr-pw mqr-pw-open ${pw.enabled ? 'mqr-pw-on' : 'mqr-pw-off'}` }, [
+            reveal,
             // Carried here too, not just in the editor: a REMOVE that fails to
             // reach the daemon must say so rather than look like it worked.
             $el('div', { class: 'mqr-pw-err', text: '', hidden: '' }),
@@ -2000,8 +2342,8 @@ class MobileQRWidget extends Widget {
                         : 'Let a phone or tablet reconnect with this desktop\'s link + the password alone — no QR re-scan after a dropped link.',
                     onclick: async () => {
                         try {
-                            const { data } = await jpost('/api/pair/password', { login: !pw.login });
-                            this._pw = { enabled: !!data.enabled, updatedAt: data.updatedAt || null, login: !!data.login };
+                            const data = pwBody(await jpost('/api/pair/password', { login: !pw.login }));
+                            this._setPw(data);
                             this._render(this._lastState, this._lastSnap);
                         } catch (_) { err('Could not reach the daemon.'); }
                     },
@@ -2019,7 +2361,7 @@ class MobileQRWidget extends Widget {
                 jget('/api/pair/status'),
                 jget('/api/pair/password').catch(() => null),   // older backend: just hide the row
             ]);
-            if (pw && pw.data) this._pw = { enabled: !!pw.data.enabled, updatedAt: pw.data.updatedAt || null, login: !!pw.data.login };
+            if (pw) this._setPw(pwBody(pw));
             this._render(status.data.state, status.data);
         } catch (e) { /* ignore polling failures */ }
     }
@@ -2029,13 +2371,13 @@ class MobileQRWidget extends Widget {
         const scan = $el('button', {
             class: 'widget-btn',
             text: MQR_SCAN_LABEL[_mqrLang()] || MQR_SCAN_LABEL.en,
-            onclick: () => import('/assets/pairScan.js?v=pair-scan-20260930').then(m => m.openPairSheet()).catch(() => {}),
+            onclick: () => import('/assets/pairScan.js?v=pair-scan-sync-20261119').then(m => m.openPairSheet()).catch(() => {}),
         });
         this.body.replaceChildren(
             $el('div', { class: 'widget-note', text: tr('mqr.sandbox_hint') }),
             scan,
         );
-        import('/assets/pairScan.js?v=pair-scan-20260930')
+        import('/assets/pairScan.js?v=pair-scan-sync-20261119')
             .then((m) => { if (!m.cameraLikely()) scan.remove(); })
             .catch(() => scan.remove());
     }
@@ -2997,6 +3339,9 @@ class VoiceControlWidget extends Widget {
 
     _wire() {
         this._startBtn.addEventListener('click', () => {
+            // Commands and dictation share one microphone: a dictated "stop"
+            // must never reach the command parser as a Ctrl-C.
+            if (this.ctx.onVoiceStart) this.ctx.onVoiceStart();
             if (this.voice.start()) {
                 this._log(this.voice.settings.wakeMode === 'wake'
                     ? 'Say “' + this.voice.settings.wakeWord + ', next tab” or open “What can I say”.'
@@ -3227,6 +3572,17 @@ export function mountVoiceToolbar(ctx = {}) {
     });
     panel.appendChild(closeBtn);
     const host = $el('div', { class: 'voice-panel-body' });
+    // Dictation sits above the command widget and apart from it: it needs no
+    // SpeechRecognition when the Mac's Whisper answers, so it stays usable in
+    // browsers where the command widget cannot run.
+    let returnFocus = null;
+    const dictate = isSandbox() ? null : _mountDictation(button, () => widget, () => {
+        // Turning dictation on hands focus back to the field it was opened
+        // from, so the next words land there without another click.
+        const back = returnFocus;
+        if (back && back.isConnected && (isEditable(back) || back.closest('.xterm'))) { close(); back.focus(); }
+    });
+    if (dictate) panel.appendChild(dictate.row);
     panel.appendChild(host);
     panel.appendChild($el('p', { class: 'voice-hint voice-panel-hint',
         text: 'Closing this panel keeps the mic on. Choose Stop to end listening.' }));
@@ -3243,9 +3599,17 @@ export function mountVoiceToolbar(ctx = {}) {
         activity();
         if (restoreFocus) button.focus();
     };
+    // Clicking the mic moves focus onto it, so read the field it was opened
+    // from a moment earlier, on pointerdown.
+    let preFocus = null;
+    const notePreFocus = () => { preFocus = document.activeElement; };
     const open = () => {
+        const active = preFocus || document.activeElement;
+        preFocus = null;
+        returnFocus = active && active !== document.body && !panel.contains(active) && !button.contains(active) ? active : null;
         if (!widget && !isSandbox()) {
             widget = new VoiceControlWidget({ parent: host, ctx: { ...ctx,
+                onVoiceStart: () => dictate?.dictation.stop(),
                 onVoiceStatus: (st, status) => {
                     button.dataset.state = st.enabled ? 'on' : 'off';
                     const label = 'Voice controls — ' + (st.enabled ? status : 'microphone off');
@@ -3277,6 +3641,7 @@ export function mountVoiceToolbar(ctx = {}) {
     const focusout = e => {
         if (e.relatedTarget && !panel.contains(e.relatedTarget) && !button.contains(e.relatedTarget)) close();
     };
+    button.addEventListener('pointerdown', notePreFocus);
     button.addEventListener('click', toggle);
     closeBtn.addEventListener('click', () => close(true));
     panel.addEventListener('focusout', focusout);
@@ -3285,9 +3650,11 @@ export function mountVoiceToolbar(ctx = {}) {
     document.addEventListener('visibilitychange', activity);
     _voiceToolbar = { open, close, destroy() {
         close();
+        dictate?.destroy();
         widget?.destroy();
         panel.remove();
         button.removeEventListener('click', toggle);
+        button.removeEventListener('pointerdown', notePreFocus);
         document.removeEventListener('pointerdown', outside, true);
         document.removeEventListener('keydown', keydown, true);
         document.removeEventListener('visibilitychange', activity);
@@ -3296,77 +3663,341 @@ export function mountVoiceToolbar(ctx = {}) {
     return _voiceToolbar;
 }
 
-class VoiceLauncherWidget extends Widget {
-    constructor({ parent, ctx }) {
-        super({ titleKey: 'widget.voice', parent, intervalMs: 0 });
-        this.body.appendChild($el('button', { type: 'button', class: 'voice-btn',
-            text: 'Open voice controls', onclick: () => ctx.voiceToolbar?.open() }));
-        this.body.appendChild($el('div', { class: 'voice-hint',
-            text: 'Also available from the microphone button at the top right.' }));
+// Dictation: the panel row (toggle + status) and the light on the mic button.
+// The engine (m/dictation.js) owns the mic and the typing; this only paints it
+// and says how to reach Whisper and the terminal.
+const DICTATE_STATE_TEXT = { idle: 'Off', listening: 'Listening', transcribing: 'Transcribing…', error: 'Problem' };
+function _mountDictation(button, getWidget, afterStart) {
+    const light = $el('span', { class: 'dictate-light', 'data-state': 'idle', 'aria-hidden': 'true' });
+    light.hidden = true;
+    button.appendChild(light);
+    const rowLight = $el('span', { class: 'dictate-light', 'data-state': 'idle', 'aria-hidden': 'true' });
+    const status = $el('span', { class: 'dictate-status', text: 'Off' });
+    const toggle = $el('button', { type: 'button', class: 'voice-btn dictate-toggle', 'aria-pressed': 'false', text: 'Start dictation' });
+    const DEFAULT_NOTE = 'Speech is typed into the focused text field or terminal. Enter is never pressed.';
+    const note = $el('div', { class: 'voice-hint dictate-note', text: DEFAULT_NOTE });
+    const row = $el('div', { class: 'dictate', role: 'group', 'aria-label': 'Dictation' }, [
+        $el('div', { class: 'dictate-head', role: 'status', 'aria-live': 'polite' }, [rowLight, $el('b', { text: 'Dictation' }), status]),
+        toggle, note,
+    ]);
+
+    const dictation = new Dictation({
+        // Mac Whisper lives behind the paired daemon's /preview/6082. This page
+        // may be served by another origin (the public site): the daemon answers
+        // its allowlisted origins with CORS, so the same URL works from there.
+        // With no daemon behind the page (its own origin, which has no
+        // /preview), there is nothing to ask: the browser engines start at once.
+        whisperUrl: p => {
+            const u = api('/preview/6082' + p);
+            try { if (new URL(u).origin === location.origin && !_daemonServesPage()) return null; } catch (_) { return null; }
+            return u;
+        },
+        // The terminal: xterm's own helper textarea has focus, so route through
+        // the tab's onData — the exact path a keystroke takes to the PTY.
+        terminalSink: el => {
+            const sh = (window.__SOA_WEB__ || {})._shell;
+            if (!sh || !el.closest || !el.closest('.xterm')) return null;
+            for (const [id, rt] of sh.tabs) {
+                if (rt.container && rt.container.contains(el) && rt._onData) return { key: id, write: t => rt._onData(t) };
+            }
+            return null;
+        },
+        onState: st => {
+            for (const l of [light, rowLight]) l.dataset.state = st.on ? st.state : 'idle';
+            light.hidden = !st.on;
+            const text = st.on ? st.label + ' · ' + (st.detail || DICTATE_STATE_TEXT[st.state]) : 'Off';
+            status.textContent = text;
+            light.title = 'Dictation: ' + text;
+            toggle.textContent = st.on ? 'Stop dictation' : 'Start dictation';
+            toggle.setAttribute('aria-pressed', String(st.on));
+            if (!st.on && st.state === 'idle') note.textContent = DEFAULT_NOTE;
+        },
+        onNotice: text => { note.textContent = text; },
+    });
+
+    toggle.addEventListener('click', () => {
+        if (dictation.on) { dictation.stop(); return; }
+        const w = getWidget();
+        if (w && w.voice && w.voice.isEnabled) w.voice.stop();
+        dictation.start();
+        afterStart();
+    });
+
+    return { row, dictation, destroy() { dictation.destroy(); light.remove(); } };
+}
+
+// True when the page itself was served by a SoA daemon (the install), false
+// on a static host. The static host is the only place this build ships, but
+// a same-origin backend is still honoured if one is configured explicitly.
+function _daemonServesPage() {
+    const c = window.__SOA_WEB__ || {};
+    const b = (c._resolvedBackend || c.backend || '').replace(/\/+$/, '');
+    return !!b && b === location.origin;
+}
+
+// ── SYSTEM HEALTH ─────────────────────────────────────────────────────
+// Temperature, CPU/memory and runaway processes from the Mac's soa-health
+// service, a loopback service reached through the daemon's /preview/6084/
+// proxy. The panel itself (m/health.js) is shared with the phone's ⋯ → Health
+// sheet; this only gives it a widget frame and a polling cadence. Its switch
+// carries .minimal-switch so the desktop packs paint it as their own.
+//
+// The service refuses cross-site requests and its replies carry no CORS, so a
+// page on another origin than the daemon (the public site, paired over the
+// tunnel) cannot use it: the widget then says so briefly and links to the
+// daemon's own dashboard (the ?backend=&t= deep link). In sandbox mode it
+// says a desktop backend is needed; on a same-origin page with no daemon
+// behind it, it stays hidden.
+class HealthWidget extends Widget {
+    constructor({ parent }) {
+        super({ titleKey: 'widget.health', parent, intervalMs: 15000 });
+        this.root.classList.add('health-widget');
+        this._panel = null;
+        if (isSandbox()) {
+            this.body.appendChild($el('div', { class: 'widget-note', text: 'Install the desktop backend to watch this Mac’s health.' }));
+            return;
+        }
+        let away = null;
+        const statusUrl = api(HEALTH_PREFIX + '/status');
+        if (!sameOrigin(statusUrl)) away = { href: _daemonDashboardUrl() };
+        else if (!_daemonServesPage()) { this.root.hidden = true; return; }
+        if (away && !away.href) { this.root.hidden = true; return; }
+        this._panel = new HealthPanel({
+            client: new HealthClient(p => api(HEALTH_PREFIX + p)),
+            root: $el('div', { class: 'health-panel' }),
+            switchClass: 'minimal-switch',
+            variant: 'desk',
+            away,
+        });
+        this.body.appendChild(this._panel.root);
     }
+    tick() { if (this._panel) return this._panel.refresh(); }
+    destroy() { if (this._panel) this._panel.destroy(); super.destroy(); }
+}
+
+// The paired daemon's own dashboard, as the desktop deep link (?backend=&t=)
+// that boots it straight into server mode. Null without a remote backend.
+function _daemonDashboardUrl() {
+    const b = currentBackend();
+    if (!b || b === location.origin) return null;
+    try {
+        const u = new URL(b + '/');
+        u.searchParams.set('backend', b);
+        const t = currentToken();
+        if (t) u.searchParams.set('t', t);
+        return u.toString();
+    } catch (_) { return null; }
+}
+
+// ── MERGED CARDS ─────────────────────────────────────────────────────
+// One card, several sections. Every section is an ordinary widget built into
+// a slot (so it keeps its own body, polling cadence and background pause) and
+// fails alone: a section that throws says so instead of taking the card down.
+class CompositeWidget extends Widget {
+    constructor({ id, titleKey, helpKey, parent, parts }) {
+        super({ titleKey, helpKey, parent, intervalMs: 0 });
+        this.root.classList.add('widget-composite');
+        this.parts = [];
+        for (const part of parts) {
+            if (!part) continue;
+            const slot = $el('div', {
+                class: 'widget-sec-slot', 'data-sec': part.key, 'data-sec-id': `${id}/${part.key}`, 'data-title-key': part.titleKey,
+            });
+            this.body.appendChild(slot);
+            try { this.parts.push(part.make(slot)); }
+            catch (err) {
+                console.warn('[soa-web] section failed to mount:', `${id}/${part.key}`, err);
+                slot.replaceChildren($el('div', { class: 'widget-note widget-note-warn', text: `${tr(part.titleKey)} · ${tr('widget.section_failed')}` }));
+            }
+        }
+    }
+    start() {
+        super.start();
+        for (const w of this.parts) {
+            try { w.start(); } catch (err) { console.warn('[soa-web] section failed to start:', err); }
+        }
+    }
+    destroy() {
+        for (const w of this.parts) { try { w.destroy(); } catch (_) {} }
+        this.parts = [];
+        super.destroy();
+    }
+}
+
+// ── PERMISSIONS ──────────────────────────────────────────────────────────
+// What can reach this Mac, what runs without asking, what this browser allows
+// and what data leaves the machine (m/permissions.js, shared with the phone's
+// ⋯ → Permissions sheet). Its own switches carry .minimal-switch so the packs
+// paint them; a control another widget owns is a "Go to" that lands on it.
+const _JUMPS = {
+    'connect.pair': { widget: 'mobile', section: 'pair', sel: '.mqr-actions' },
+    'connect.password': { widget: 'mobile', section: 'pair', sel: '.mqr-pw' },
+    'connect.account': { widget: 'mobile', section: 'account' },
+    manager: { widget: 'manager' },
+    autopilot: { widget: 'autopilot' },
+    health: { widget: 'health' },
+};
+function _sidebarJump(target, ctx) {
+    if (target === 'voice') {
+        if (ctx && ctx.voiceToolbar && typeof ctx.voiceToolbar.open === 'function') { ctx.voiceToolbar.open(); return true; }
+        return false;
+    }
+    const j = _JUMPS[target];
+    if (!j) return false;
+    const card = document.querySelector(`.sidebar-widgets > [data-widget="${j.widget}"]`);
+    if (!card) return false;
+    let el = card;
+    if (j.section) {
+        const sec = card.querySelector(`.widget-sec[data-section="${j.section}"]`);
+        if (!sec) return false;
+        if (sec._soaWidget) sec._soaWidget._setCollapsed(false);
+        el = sec;
+    }
+    if (j.sel) el = el.querySelector(j.sel) || el;
+    let smooth = true;
+    try { smooth = !matchMedia('(prefers-reduced-motion: reduce)').matches; } catch (_) {}
+    el.scrollIntoView({ block: 'center', behavior: smooth ? 'smooth' : 'auto' });
+    permFlash(el);
+    const first = el.querySelector('button, [href], input');
+    if (first) { try { first.focus({ preventScroll: true }); } catch (_) {} }
+    return true;
+}
+const _loopbackHost = h => /^(localhost|127(?:\.\d+){3}|\[::1\]|::1)$/i.test(h || '');
+
+// v2 (2026-11-24): every device starts folded once more, whatever it saved before.
+const PERM_OPEN_KEY = 'card:permissions:open:v2';
+class PermissionsWidget extends Widget {
+    constructor({ parent, ctx }) {
+        super({ titleKey: 'widget.permissions', helpKey: 'widget.permissions.help', parent, intervalMs: 20000 });
+        this.root.classList.add('perm-widget');
+        // The card folds to its header (the attention chip stays live), and
+        // the full list also lives in Settings → PERMISSIONS. Folded by
+        // default; the choice is remembered on this device.
+        this._fold = $el('button', {
+            type: 'button', class: 'widget-fold', 'aria-controls': 'perm-widget-body',
+            onclick: () => this._setFolded(!this._folded),
+        });
+        this._titleEl.replaceWith(this._fold);
+        this._fold.appendChild(this._titleEl);
+        this.body.id = 'perm-widget-body';
+        this._setFolded(!_readSections()[PERM_OPEN_KEY], false);
+        // The header's summary: how many rows want a look, when any do.
+        this._chip = $el('span', { class: 'perm-chip perm-head-chip', 'data-state': 'attention' });
+        this._chip.hidden = true;
+        this._headCtl.insertBefore(this._chip, this._headCtl.firstChild);
+        const sandbox = isSandbox();
+        let host = '';
+        try { host = new URL(currentBackend()).hostname === location.hostname ? location.hostname : 'remote'; } catch (_) {}
+        this._panel = new PermissionsPanel({
+            client: new PermissionsClient({
+                svc: p => api(PERMS_PREFIX + p), api: p => api(p), post: jpost, sandbox,
+                // Until the service says how this page arrived, a dashboard
+                // that is not on this Mac's loopback is treated as remote.
+                modelOpts: { assumeProxied: !_loopbackHost(host) },
+            }),
+            root: $el('div', { class: 'perm-panel' }),
+            switchClass: 'minimal-switch', variant: 'desk', t: tr,
+            onJump: target => _sidebarJump(target, ctx),
+            onSummary: m => {
+                const n = m && m.attention;
+                this._chip.hidden = !n;
+                this._chip.textContent = n ? String(n) : '';
+                this._chip.setAttribute('aria-label', n ? tr('perm.attention_n', { n }) : '');
+                this._chip.title = n ? tr('perm.attention_n', { n }) : '';
+            },
+        });
+        this.body.appendChild(this._panel.root);
+    }
+    _setFolded(folded, save = true) {
+        this._folded = !!folded;
+        this.body.hidden = this._folded;
+        if (this._infoEl && this._folded) this._infoEl.hidden = true;
+        this.root.classList.toggle('folded', this._folded);
+        this._fold.setAttribute('aria-expanded', String(!this._folded));
+        if (save) _writeSection(PERM_OPEN_KEY, !this._folded);
+    }
+    onLangChange() { this._panel.render(); }
+    tick() { return this._panel.refresh(); }
+    destroy() { this._panel.destroy(); super.destroy(); }
+}
+
+// Settings → PERMISSIONS: the same panel as the sidebar card, mounted into a
+// settings pane. A "Go to" closes Settings first so the target is visible.
+let _sidebarCtx = null;
+export function mountPermissionsPane(root, { close } = {}) {
+    let host = '';
+    try { host = new URL(currentBackend()).hostname === location.hostname ? location.hostname : 'remote'; } catch (_) {}
+    const panel = new PermissionsPanel({
+        client: new PermissionsClient({
+            svc: p => api(PERMS_PREFIX + p), api: p => api(p), post: jpost, sandbox: isSandbox(),
+            modelOpts: { assumeProxied: !_loopbackHost(host) },
+        }),
+        root: $el('div', { class: 'perm-panel' }),
+        switchClass: 'minimal-switch', variant: 'desk', t: tr,
+        onJump: target => {
+            if (typeof close === 'function') close();
+            return _sidebarJump(target, _sidebarCtx);
+        },
+    });
+    root.appendChild(panel.root);
+    panel.refresh();
+    const timer = setInterval(() => { if (!document.hidden) panel.refresh(); }, 20000);
+    const onLang = () => panel.render();
+    window.addEventListener('soa:lang', onLang);
+    return () => { clearInterval(timer); window.removeEventListener('soa:lang', onLang); panel.destroy(); };
 }
 
 function _widgetRegistry() {
     return [
         { id: 'clock',     titleKey: 'widget.clock',       make: p => new ClockWidget({ parent: p }) },
         { id: 'claude',    titleKey: 'widget.claude',      make: p => new ClaudeUsageWidget({ parent: p }) },
+        { id: 'health',    titleKey: 'widget.health',      make: p => new HealthWidget({ parent: p }) },
+        { id: 'mobile',    titleKey: 'widget.connect',     make: (p, c) => new CompositeWidget({ id: 'mobile', titleKey: 'widget.connect', parent: p, parts: [
+            { key: 'pair',    titleKey: 'widget.mobile_link', make: s => new MobileQRWidget({ parent: s, audio: c.audio }) },
+            { key: 'account', titleKey: 'widget.account',     make: s => new CloudAccountWidget({ parent: s }) },
+        ] }) },
         { id: 'globe',     titleKey: 'widget.globe',       make: p => new LocationGlobeWidget({ parent: p }) },
-        { id: 'mobile',    titleKey: 'widget.mobile_link', make: (p, c) => new MobileQRWidget({ parent: p, audio: c.audio }) },
-        { id: 'account',  titleKey: 'widget.account',     make: p => new CloudAccountWidget({ parent: p }) },
-        { id: 'sysinfo',   titleKey: 'widget.system',      make: p => new SysInfoWidget({ parent: p }) },
-        { id: 'device',    titleKey: 'widget.device',      make: p => new DeviceStatusWidget({ parent: p }) },
-        { id: 'cpu',       titleKey: 'widget.cpu',         make: p => new CpuInfoWidget({ parent: p }) },
-        { id: 'memory',    titleKey: 'widget.memory',      make: p => new RamWatcherWidget({ parent: p }) },
+        { id: 'sysinfo',   titleKey: 'widget.system',      make: p => _systemCard(p) },
+        { id: 'network',   titleKey: 'widget.network',     make: p => _networkCard(p) },
         { id: 'autopilot', titleKey: 'widget.autopilot',   make: p => new AutoPilotWidget({ parent: p }) },
         { id: 'manager',   titleKey: 'widget.manager',     make: p => new ManagerPanelWidget({ parent: p }) },
         { id: 'console',   titleKey: 'widget.console',     make: p => new ConsoleLogWidget({ parent: p }) },
-        { id: 'network',   titleKey: 'widget.network',     make: p => new NetStatWidget({ parent: p }) },
-        { id: 'netchart',  titleKey: 'widget.net_chart',   make: p => new NetChartWidget({ parent: p }) },
         { id: 'commits',   titleKey: 'widget.commits',     make: p => new GitCommitsWidget({ parent: p }) },
-        { id: 'contribute', titleKey: 'widget.contribute', make: p => new ContributeWidget({ parent: p }) },
         { id: 'perf',      titleKey: 'widget.perf',        make: p => new PerfWidget({ parent: p }) },
-        { id: 'voice',     titleKey: 'widget.voice',       make: (p, c) => new VoiceLauncherWidget({ parent: p, ctx: c }) },
-        // Last by default (2026-09-29): a setup tool, not something watched.
-        { id: 'installer', titleKey: 'widget.installer',   make: p => new InstallerWidget({ parent: p }) },
+        // Low in the list: looked at now and then, not watched.
+        { id: 'permissions', titleKey: 'widget.permissions', make: (p, c) => new PermissionsWidget({ parent: p, ctx: c }) },
+        // Last by default: setup and the project, not something watched.
+        { id: 'about',     titleKey: 'widget.about',       make: p => new CompositeWidget({ id: 'about', titleKey: 'widget.about', parent: p, parts: [
+            { key: 'update',     titleKey: 'widget.installer',  make: s => new InstallerWidget({ parent: s }) },
+            { key: 'contribute', titleKey: 'widget.contribute', make: s => new ContributeWidget({ parent: s }) },
+        ] }) },
     ];
+}
+
+// SYSTEM and NETWORK are the same cards in both sidebars; each section takes
+// its browser-only path in sandbox mode.
+function _systemCard(p) {
+    return new CompositeWidget({ id: 'sysinfo', titleKey: 'widget.system', parent: p, parts: [
+        { key: 'machine', titleKey: 'widget.section.machine', make: s => new SysInfoWidget({ parent: s }) },
+        { key: 'cpu',     titleKey: 'widget.cpu',             make: s => new CpuInfoWidget({ parent: s }) },
+        { key: 'memory',  titleKey: 'widget.memory',          make: s => new RamWatcherWidget({ parent: s }) },
+        { key: 'power',   titleKey: 'widget.section.power',   make: s => new DeviceStatusWidget({ parent: s }) },
+    ] });
+}
+function _networkCard(p) {
+    return new CompositeWidget({ id: 'network', titleKey: 'widget.network', parent: p, parts: [
+        { key: 'pulse',     titleKey: 'widget.net_chart',         make: s => new NetChartWidget({ parent: s }) },
+        { key: 'addresses', titleKey: 'widget.section.addresses', make: s => new NetStatWidget({ parent: s }) },
+    ] });
 }
 
 const SIDEBAR_LAYOUT_KEY = 'soa-web:sidebar-layout';
 const SANDBOX_LAYOUT_KEY = 'soa-web:sidebar-layout-sandbox';   // sandbox keeps its own arrangement
-// Merge the saved layout with the registry: keep saved order + on/off, drop
-// unknown ids, and append any NEW widgets (on by default) at the end — so a
-// new release's widget shows up without wiping the user's arrangement.
-function _loadLayout(key, ids) {
-    let saved = [];
-    try { saved = JSON.parse(localStorage.getItem(key)) || []; } catch (_) {}
-    const known = new Set(ids), seen = new Set(), out = [];
-    for (const e of Array.isArray(saved) ? saved : []) {
-        if (e && known.has(e.id) && !seen.has(e.id)) { out.push({ id: e.id, on: e.on !== false }); seen.add(e.id); }
-    }
-    for (const id of ids) if (!seen.has(id)) out.push({ id, on: true });
-    return _migrateLayout(key, out);
-}
-// Default-order changes reach saved layouts once, then the user's own
-// arrangement is respected again. Each migration runs a single time per key.
-const LAYOUT_MIGRATIONS = [
-    { id: 'installer-last-20260929', apply: (l) => { const i = l.findIndex(e => e.id === 'installer'); if (i !== -1) l.push(...l.splice(i, 1)); } },
-];
-function _migrateLayout(key, layout) {
-    let done = [];
-    try { done = JSON.parse(localStorage.getItem(key + ':migrations')) || []; } catch (_) {}
-    let changed = false;
-    for (const m of LAYOUT_MIGRATIONS) {
-        if (done.includes(m.id)) continue;
-        try { m.apply(layout); } catch (_) {}
-        done.push(m.id); changed = true;
-    }
-    if (changed) {
-        try { localStorage.setItem(key + ':migrations', JSON.stringify(done)); } catch (_) {}
-        _saveLayout(key, layout);
-    }
-    return layout;
-}
-function _saveLayout(key, layout) { try { localStorage.setItem(key, JSON.stringify(layout)); } catch (_) {} }
+// The saved order + on/off, migrated and reconciled with the registry
+// (assets/sidebarLayout.js — pure, so the merges are unit-tested).
+const _storage = (() => { try { return window.localStorage; } catch (_) { return null; } })();
+function _loadLayout(key, ids) { return loadLayout(_storage, key, ids); }
+function _saveLayout(key, layout) { saveLayout(_storage, key, layout); }
 
 // Shared composition for both sidebars: a persistent tools row (CUSTOMIZE
 // button) + a host the widgets rebuild into whenever the layout changes.
@@ -3400,7 +4031,12 @@ function _composeSidebar(parent, reg, layoutKey, ctx) {
         for (const e of layout.filter(x => x.on)) {
             const def = byId[e.id];
             if (!def) continue;              // a widget that no longer exists
-            try { widgets.push(def.make(host, ctx)); }
+            try {
+                const w = def.make(host, ctx);
+                // The card's id, for "Go to" jumps (Permissions) and tests.
+                if (w && w.root) w.root.dataset.widget = e.id;
+                widgets.push(w);
+            }
             catch (err) { console.warn('[soa-web] widget failed to mount:', e.id, err); }
         }
         for (const w of widgets) {
@@ -3418,6 +4054,7 @@ function _composeSidebar(parent, reg, layoutKey, ctx) {
 }
 
 export function mountSidebar(parent, ctx = {}) {
+    _sidebarCtx = ctx;
     const voiceToolbar = mountVoiceToolbar(ctx);
     const sidebar = _composeSidebar(parent, _widgetRegistry(), SIDEBAR_LAYOUT_KEY, { ...ctx, voiceToolbar });
     return { ...sidebar, destroy() { sidebar.destroy(); voiceToolbar?.destroy(); } };
@@ -3448,7 +4085,7 @@ function _openSidebarManager(reg, layout, apply) {
             const w = byId[e.id]; if (!w) return null;
             const row = $el('div', { class: 'smgr-row' + (e.on ? '' : ' off'), draggable: 'true' }, [
                 $el('span', { class: 'smgr-grip', title: tr('sidebar.drag'), text: '⠿' }),
-                $el('span', { class: 'smgr-name', text: tr(w.titleKey) }),
+                $el('span', { class: 'smgr-name', text: w.titleKey ? tr(w.titleKey) : w.title }),
                 $el('span', { class: 'smgr-btns' }, [
                     $el('button', { class: 'smgr-mv', text: '↑', title: tr('sidebar.up'), disabled: i === 0 ? '' : null, onclick: () => move(i, -1) }),
                     $el('button', { class: 'smgr-mv', text: '↓', title: tr('sidebar.down'), disabled: i === work.length - 1 ? '' : null, onclick: () => move(i, 1) }),
@@ -3550,27 +4187,32 @@ class LocalSetupWidget extends Widget {
 function _sandboxRegistry() {
     return [
         { id: 'clock',    titleKey: 'widget.clock',       make: p => new ClockWidget({ parent: p }) },
-        { id: 'local',    titleKey: 'widget.local',       make: (p, c) => new LocalSetupWidget({ parent: p, onInstall: c.onInstall, onConnect: c.onConnect }) },
+        { id: 'local',    titleKey: 'widget.local',       make: (p, c) => new CompositeWidget({ id: 'local', titleKey: 'widget.local', parent: p, parts: [
+            { key: 'setup',   titleKey: 'widget.section.setup', make: s => new LocalSetupWidget({ parent: s, onInstall: c.onInstall, onConnect: c.onConnect }) },
+            { key: 'sandbox', titleKey: 'widget.sandbox', make: s => new SandboxInfoWidget({ parent: s }) },
+        ] }) },
+        { id: 'mobile',   titleKey: 'widget.connect',     make: (p, c) => new CompositeWidget({ id: 'mobile', titleKey: 'widget.connect', parent: p, parts: [
+            { key: 'pair',    titleKey: 'widget.mobile_link', make: s => new MobileQRWidget({ parent: s, audio: c.audio }) },
+            { key: 'account', titleKey: 'widget.account',     make: s => new CloudAccountWidget({ parent: s }) },
+        ] }) },
         { id: 'globe',    titleKey: 'widget.globe',       make: p => new LocationGlobeWidget({ parent: p }) },
-        { id: 'mobile',   titleKey: 'widget.mobile_link', make: (p, c) => new MobileQRWidget({ parent: p, audio: c.audio }) },
-        { id: 'account',  titleKey: 'widget.account',     make: p => new CloudAccountWidget({ parent: p }) },
-        { id: 'sysinfo',  titleKey: 'widget.system',      make: p => new SysInfoWidget({ parent: p }) },
-        { id: 'device',   titleKey: 'widget.device',      make: p => new DeviceStatusWidget({ parent: p }) },
-        { id: 'cpu',      titleKey: 'widget.cpu',         make: p => new CpuInfoWidget({ parent: p }) },
-        { id: 'memory',   titleKey: 'widget.memory',      make: p => new RamWatcherWidget({ parent: p }) },
-        { id: 'network',  titleKey: 'widget.network',     make: p => new NetStatWidget({ parent: p }) },
-        { id: 'netchart', titleKey: 'widget.net_chart',   make: p => new NetChartWidget({ parent: p }) },
-        { id: 'sandbox',  titleKey: 'widget.sandbox',     make: p => new SandboxInfoWidget({ parent: p }) },
-        { id: 'contribute', titleKey: 'widget.contribute', make: p => new ContributeWidget({ parent: p }) },
+        { id: 'sysinfo',  titleKey: 'widget.system',      make: p => _systemCard(p) },
+        { id: 'network',  titleKey: 'widget.network',     make: p => _networkCard(p) },
+        { id: 'permissions', titleKey: 'widget.permissions', make: (p, c) => new PermissionsWidget({ parent: p, ctx: c }) },
+        // No installer here: LOCAL SETUP already offers the install.
+        { id: 'about',    titleKey: 'widget.about',       make: p => new CompositeWidget({ id: 'about', titleKey: 'widget.about', parent: p, parts: [
+            { key: 'contribute', titleKey: 'widget.contribute', make: s => new ContributeWidget({ parent: s }) },
+        ] }) },
     ];
 }
 
 export function mountSandboxSidebar(parent, ctx = {}) {
+    _sidebarCtx = ctx;
     // Flag the page as sandbox so every widget's tick() takes its browser-only
     // path and never pokes /api/*. Same customize/reorder/hide + ⓘ machinery as
     // server mode, under its own layout key.
     (window.__SOA_WEB__ = window.__SOA_WEB__ || {})._sandbox = true;
     const voiceToolbar = mountVoiceToolbar(ctx);
-    const sidebar = _composeSidebar(parent, _sandboxRegistry(), SANDBOX_LAYOUT_KEY, ctx);
+    const sidebar = _composeSidebar(parent, _sandboxRegistry(), SANDBOX_LAYOUT_KEY, { ...ctx, voiceToolbar });
     return { ...sidebar, destroy() { sidebar.destroy(); voiceToolbar?.destroy(); } };
 }

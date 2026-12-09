@@ -1,3 +1,6 @@
+// Raw-ring semantics: these tests assert exact bytes, so the rendered history
+// (tabHistory.js) is disabled here; tabHistory.test.js covers that path.
+process.env.SOA_WEB_HISTORY_LINES = '0';
 const test = require('node:test');
 const assert = require('node:assert/strict');
 

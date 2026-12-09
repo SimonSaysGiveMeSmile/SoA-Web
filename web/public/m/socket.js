@@ -58,7 +58,7 @@ export const Diagnosis = Object.freeze({
 });
 
 export class BridgeSocket extends EventTarget {
-    constructor({ url, token, altUrls }) {
+    constructor({ url, token, altUrls, unlock }) {
         super();
         // Ordered list of ws base URLs (scheme+host+port) we can try. The first
         // entry is the endpoint we were paired via (LAN if the QR came from a
@@ -74,6 +74,10 @@ export class BridgeSocket extends EventTarget {
         this._endpointIdx = 0;
         this.baseUrl = this._endpoints[0] || url;
         this.token = token;
+        // Pairing-password unlock (empty unless the instance has one set). A WS
+        // handshake can't carry a custom header, so it rides on the query
+        // string next to the pairing token.
+        this.unlock = unlock || '';
         blog('init — endpoints:', this._endpoints, 'token:', token ? '(present)' : '(none)', 'pageProto:', location.protocol);
         if (this._endpoints.length === 0) {
             blog('WARNING: no eligible ws endpoints. On an https page, ws:// LAN URLs are dropped (mixed content) — only a wss:// tunnel works.');
@@ -208,6 +212,36 @@ export class BridgeSocket extends EventTarget {
         }
     }
 
+    /**
+     * Move to `url` (a ws base) now and connect through it: a backup door the
+     * app has already proved answers (see doors.js). Refused while connected,
+     * so a working link is never abandoned. The door joins the pool, so the
+     * ordinary rotation can come back to it later.
+     */
+    switchEndpoint(url) {
+        if (this._stop || !url || !_isEligibleWsScheme(url)) return false;
+        if (this.state === SocketState.CONNECTED && this.ws && this.ws.readyState === 1) return false;
+        if (!this._endpoints.includes(url)) {
+            this._endpoints.push(url);
+            this.dispatchEvent(new CustomEvent('endpoints-changed', { detail: { endpoints: this._endpoints.slice() } }));
+        }
+        this._endpointIdx = this._endpoints.indexOf(url);
+        this.baseUrl = url;
+        this._failuresOnCurrent = 0;
+        this._attempt = 0;
+        if (this._probeController) { try { this._probeController.abort(); } catch (_) {} }
+        if (this.ws) {
+            const old = this.ws;
+            this.ws = null;
+            old._superseded = true;
+            try { old.close(4002, 'switching door'); } catch (_) {}
+        }
+        blog('switch → backup door', url);
+        this.dispatchEvent(new CustomEvent('endpoint-switched', { detail: { url, index: this._endpointIdx, door: true } }));
+        this._scheduleReconnect(0);
+        return true;
+    }
+
     /** Jump to the next endpoint in the pool immediately, if one exists. */
     _rotateEndpoint() {
         if (this._endpoints.length < 2) return false;
@@ -235,14 +269,17 @@ export class BridgeSocket extends EventTarget {
 
     _open() {
         this._clearTimers();
-        const url = this.token
-            ? `${this.baseUrl}/ws?t=${encodeURIComponent(this.token)}`
-            : `${this.baseUrl}/ws`;
+        // A newer _open (or a door switch) makes this attempt's late results moot.
+        const gen = this._openGen = (this._openGen || 0) + 1;
+        const q = [];
+        if (this.token) q.push('t=' + encodeURIComponent(this.token));
+        if (this.unlock) q.push('u=' + encodeURIComponent(this.unlock));
+        const url = `${this.baseUrl}/ws${q.length ? '?' + q.join('&') : ''}`;
         this._setState(SocketState.CONNECTING, { attempt: this._attempt + 1 });
         blog('open → probing', this.baseUrl, '(attempt', this._attempt + 1 + ')');
 
         this._probeConnectivity().then(diag => {
-            if (this._stop) return;
+            if (this._stop || gen !== this._openGen) return;
             blog('probe result:', diag, 'for', this.baseUrl);
             this._setDiagnosis(diag);
 
@@ -278,6 +315,7 @@ export class BridgeSocket extends EventTarget {
             this.ws = ws;
 
             ws.addEventListener('open', () => {
+                if (ws._superseded) { try { ws.close(1000); } catch (_) {} return; }
                 blog('WS OPEN ✓', this.baseUrl);
                 this._attempt = 0;
                 this._failuresOnCurrent = 0;
@@ -291,6 +329,7 @@ export class BridgeSocket extends EventTarget {
             });
 
             ws.addEventListener('message', (ev) => {
+                if (ws._superseded) return;
                 this._lastRecvAt = Date.now();
                 let msg;
                 try { msg = JSON.parse(ev.data); }
@@ -311,6 +350,7 @@ export class BridgeSocket extends EventTarget {
             ws.addEventListener('error', () => { blog('WS error event (close will follow)'); });
 
             ws.addEventListener('close', (ev) => {
+                if (ws._superseded) return;   // left behind by switchEndpoint()
                 blog('WS CLOSE code=' + ev.code, 'reason=' + (ev.reason || '(none)'), 'wasConnected=' + (this.state === SocketState.CONNECTED));
                 this._stopHeartbeat();
                 this.ws = null;

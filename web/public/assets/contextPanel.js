@@ -12,7 +12,10 @@
  *
  * ARTIFACTS updates itself: the daemon reads published claude.ai artifact URLs
  * out of the session's own transcript, and an agent can register one explicitly
- * (`soa-ctx artifact <url>`). Same for NEXT STEPS — the canvas is a surface the
+ * (`soa-ctx artifact <url>`). When the soa-artifacts library is running the
+ * band lists EVERY artifact the session recorded, and ALL opens the library: a
+ * searchable index of every artifact on this machine, in the same column.
+ * Same for NEXT STEPS — the canvas is a surface the
  * session's agent writes to and reads back, not just a view of chat history.
  *
  * Every edge is draggable. The panel's left border sets its width; the divider
@@ -57,7 +60,14 @@ function ago(ms) {
 // never dragged out of existence.
 const WIDTH_MIN = 190, WIDTH_MAX = 720;
 const BAND_MIN = 42;
-const LS_WIDTH = 'soa_ctx_w', LS_BANDS = 'soa_ctx_bands';
+const LS_WIDTH = 'soa_ctx_w', LS_BANDS = 'soa_ctx_bands', LS_TAB = 'soa_ctx_tab';
+// The panel's top-level view (Context canvas | Code editor) and the code view's
+// Widen state. Per device, like every other panel preference.
+const LS_VIEW = 'soa_ctx_view', LS_CODE_WIDE = 'soa_code_wide';
+// Widen gives the code view about this much of the window.
+const WIDE_FRAC = 0.6;
+const CODE_PANEL_URL = '/assets/codePanel.js?v=code-20261106b';
+const IS_MAC = /Mac|iPhone|iPad|iPod/.test(navigator.platform || navigator.userAgent || '');
 const KEY_STEP = 8;
 
 function lsGet(k, fallback) {
@@ -66,6 +76,77 @@ function lsGet(k, fallback) {
 function lsSet(k, v) { try { localStorage.setItem(k, v); } catch (_) {} }
 function lsDel(k) { try { localStorage.removeItem(k); } catch (_) {} }
 const clamp = (n, lo, hi) => Math.min(hi, Math.max(lo, n));
+// <html data-sides="swapped"> (panel left, sidebar right) and "left" (panel
+// beside the sidebar) both put this panel on the LEFT of the terminal.
+const panelOnLeft = () => {
+    const s = document.documentElement.dataset.sides;
+    return s === 'swapped' || s === 'left';
+};
+
+// The artifact library is scripts/soa-artifacts, a loopback service reached
+// through the daemon's /preview/6085/ proxy (the same door soa-health uses on
+// 6084). It indexes every transcript, so it sees what /api/context cannot: every
+// artifact a session ever published, opened or registered, not just the newest
+// twenty. It is optional — when it is not running the band falls back to the
+// daemon's own list without saying anything.
+const ARTS_PREFIX = '/preview/6085';
+const ARTS_POLL_MS = 20000;
+const ARTS_TIMEOUT_MS = 6000;
+// Not running is the normal state of an install that never started it, and
+// every failed fetch is a red line in the console: after one, the band leaves
+// the library alone this long (opening the library still asks at once).
+const ARTS_DOWN_MS = 300000;
+const LIB_LIMIT = 500;
+
+function sameOrigin(url) {
+    try { return new URL(url, location.href).origin === location.origin; } catch (_) { return true; }
+}
+
+const DAY_MS = 86400000;
+function dayLabel(ms) {
+    const d = new Date(ms);
+    const start = new Date(); start.setHours(0, 0, 0, 0);
+    const t = start.getTime();
+    if (ms >= t) return 'Today';
+    if (ms >= t - DAY_MS) return 'Yesterday';
+    const opts = { weekday: 'short', month: 'short', day: 'numeric' };
+    if (d.getFullYear() !== start.getFullYear()) opts.year = 'numeric';
+    return d.toLocaleDateString(undefined, opts);
+}
+
+// Only a claude.ai link is ever an artifact. Both lists come from outside this
+// page (a transcript, a loopback service), so anything else — javascript:,
+// data:, another host — is dropped before it can become an href or a copy.
+function artUrl(u) {
+    if (typeof u !== 'string' || u.length > 2048) return null;
+    try {
+        const x = new URL(u);
+        return x.protocol === 'https:' && x.hostname === 'claude.ai' && !x.username && !x.password ? x.href : null;
+    } catch (_) { return null; }
+}
+
+// The two real id shapes (a v4 UUID, or a 21–22 character base58 id) — the same
+// test scripts/soa-artifacts applies.
+const REAL_ART_ID = /^(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|[1-9A-HJ-NP-Za-km-z]{21,22})$/;
+
+function artTitle(a) {
+    return a.title || a.description || `artifact ${String(a.id || '').slice(0, 8)}`;
+}
+
+async function copyText(text) {
+    try { await navigator.clipboard.writeText(text); return true; } catch (_) {}
+    // The clipboard API needs a secure context and focus; the paired desktop on
+    // a LAN http:// origin has neither, so fall back to the old selection copy.
+    const ta = el('textarea', { readonly: '', 'aria-hidden': 'true' });
+    ta.value = text;
+    Object.assign(ta.style, { position: 'fixed', top: '-1000px', opacity: '0' });
+    document.body.appendChild(ta);
+    ta.select();
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch (_) {}
+    ta.remove();
+    return ok;
+}
 
 const STATUS_CYCLE = { pending: 'in_progress', in_progress: 'completed', completed: 'pending' };
 const STATUS_MARK = { pending: '○', in_progress: '◐', completed: '●' };
@@ -74,6 +155,13 @@ class ContextCanvas {
     constructor(root, ctx) {
         this.root = root;
         this.backend = ctx.backend || '';
+        this.token = ctx.token || '';
+        this.unlock = ctx.unlock || '';
+        this.shell = ctx.shell || null;   // RECALL drives the Time Machine with it
+        // Opens the panel when it is tucked away (the Code shortcut needs it).
+        this.showPanel = ctx.showPanel || (() => {});
+        this._view = lsGet(LS_VIEW, 'context') === 'code' ? 'code' : 'context';
+        this._codeWide = lsGet(LS_CODE_WIDE, '0') === '1';
         this.getCwd = ctx.getCwd || (() => null);
         this.getTabId = ctx.getTabId || (() => null);
         this.queue = [];
@@ -85,9 +173,10 @@ class ContextCanvas {
         // width the panel just gave back (or took).
         this.onResize = ctx.onResize || (() => {});
         this._bands = {};
-        this._applySavedWidth();
+        this._applyWidth({ fit: false });
         this._build();
         this._applySavedBands();
+        this._wireCodeKeys();
         this._timer = setInterval(() => this.tick(), 2500);
         this.tick();
     }
@@ -95,8 +184,21 @@ class ContextCanvas {
     _build() {
         this._sub = el('span', { class: 'ctx-sub', text: 'no session' });
         this._turns = el('span', { class: 'ctx-turns', text: '' });
+        // The rail is one surface with three modes. The header IS the switch:
+        // CANVAS (the session bands below), NOTES (the notepad), RECALL (the
+        // Time Machine's history). Text, not icons — this panel speaks in
+        // letter-spaced micro-labels everywhere else, so the switch does too.
+        this._railBtns = {};
+        const railBtn = (key, label) => {
+            const b = el('button', { class: 'ctx-rail-tab', type: 'button', text: label, onclick: () => this.setRailTab(key) });
+            this._railBtns[key] = b;
+            return b;
+        };
+        this._notesBadge = el('span', { class: 'ctx-rail-n', text: '' });
+        const notesBtn = railBtn('notes', 'NOTES');
+        notesBtn.appendChild(this._notesBadge);
         const head = el('header', { class: 'ctx-head' }, [
-            el('span', { class: 'ctx-brand', text: 'CONTEXT' }),
+            el('span', { class: 'ctx-rail' }, [railBtn('canvas', 'CANVAS'), notesBtn, railBtn('recall', 'RECALL')]),
             this._turns,
         ]);
 
@@ -128,11 +230,25 @@ class ContextCanvas {
             el('div', { class: 'ctx-band-h' }, [el('span', { text: 'WORKSPACE' })]),
             this._facts,
         ]);
+        this._artsCount = el('span', { class: 'ctx-sub ctx-arts-n', text: '' });
+        this._artsAll = el('button', {
+            class: 'ctx-arts-all', type: 'button', text: 'ALL ›',
+            title: 'All artifacts', 'aria-label': 'All artifacts: open the artifact library',
+            onclick: () => this.openLibrary(),
+        });
         this._artsBand = el('div', { class: 'ctx-band ctx-band-arts' }, [
             this._bandGrip('arts', 'ARTIFACTS'),
-            el('div', { class: 'ctx-band-h' }, [el('span', { text: 'ARTIFACTS' })]),
+            el('div', { class: 'ctx-band-h' }, [
+                el('span', { text: 'ARTIFACTS' }),
+                el('span', { class: 'ctx-arts-hr' }, [this._artsCount, this._artsAll]),
+            ]),
             this._arts,
         ]);
+        this._ctxArts = [];       // the daemon's list, from /api/context
+        this._svcArts = null;     // the library's list for this session; null = unreachable
+        this._artsKey = null;     // which session/cwd _svcArts belongs to
+        this._artsAt = 0;
+        this._artsSig = '';
         // QUEUE — what you have lined up for THIS agent's next turn.
         //
         // The terminal takes your typing immediately, which is the problem: mid
@@ -187,16 +303,213 @@ class ContextCanvas {
             el('div', { class: 'ctx-band-h' }, [el('span', { text: 'PROMPTS' }), this._sub]),
             this._thread,
         ]);
+        // HANDOFF: the tab's context as a provider-neutral document, and the
+        // switch between Claude Code and Codex CLI when one runs out of usage.
+        // The daemon saves one automatically at the limit banner; the buttons
+        // save on demand and hand the SAME tab to the other agent.
+        this._handoffLine = el('span', { class: 'ctx-handoff-line', text: '—' });
+        this._handoffSave = el('button', { class: 'ctx-handoff-btn', type: 'button', text: 'SAVE NOW', onclick: () => this._handoffSaveNow() });
+        this._handoffSwitch = el('button', { class: 'ctx-handoff-btn ctx-handoff-switch', type: 'button', text: 'SWITCH', onclick: () => this._handoffSwitchNow() });
+        this._handoffBand = el('div', { class: 'ctx-band ctx-band-handoff' }, [
+            el('div', { class: 'ctx-band-h' }, [el('span', { text: 'HANDOFF' })]),
+            el('div', { class: 'ctx-handoff' }, [
+                this._handoffLine,
+                el('div', { class: 'ctx-handoff-row' }, [this._handoffSave, this._handoffSwitch]),
+            ]),
+        ]);
+        this._handoff = null;
+        this._handoffAgent = null;
+        this._handoffTick = 0;
+        ensureHandoffStyle();
 
-        this.root.replaceChildren(
-            this._widthGrip(),
-            head,
+        // The bands live in a wrapper so NOTES/RECALL can take the column
+        // without touching the band machinery — same flex column, same scroll.
+        this._canvasWrap = el('div', { class: 'ctx-mode ctx-mode-canvas' }, [
             this._threadBand,
             this._queueBand,
             this._factsBand,
             this._artsBand,
             this._stepsBand,
+            this._handoffBand,
+        ]);
+        this._notesRoot = el('div', { class: 'ctx-mode ctx-mode-notes', hidden: '' });
+        this._recallRoot = el('div', { class: 'ctx-mode ctx-mode-recall', hidden: '' });
+        // LIBRARY is a drill-in of CANVAS, not a fourth rail mode: it is reached
+        // from the ARTIFACTS band and its Back returns there.
+        this._libRoot = this._buildLibrary();
+        this._libOpen = false;
+
+        // The panel's top-level switch: the session canvas, or the code editor.
+        // A segmented pair above the rail, so the rail keeps its own three modes
+        // untouched underneath Context.
+        this._viewBtns = {};
+        const viewBtn = (key, label, hint) => {
+            const b = el('button', {
+                class: 'ctx-view-btn', type: 'button', role: 'tab', text: label,
+                'aria-selected': 'false', title: hint,
+                onclick: () => this.setView(key, { focus: key === 'code' }),
+            });
+            this._viewBtns[key] = b;
+            return b;
+        };
+        const views = el('div', { class: 'ctx-views', role: 'tablist', 'aria-label': 'Side panel view' }, [
+            viewBtn('context', 'Context', 'Session context'),
+            viewBtn('code', 'Code', `View and edit files (${IS_MAC ? '⌘⇧E' : 'Ctrl+Shift+E'})`),
+        ]);
+        views.addEventListener('keydown', (e) => {
+            if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+            e.preventDefault();
+            // Bare arrows also switch terminal tabs at the window level.
+            e.stopPropagation();
+            const next = this._view === 'code' ? 'context' : 'code';
+            this.setView(next);
+            this._viewBtns[next].focus();
+        });
+        this._head = head;
+        this._codeRoot = el('div', { class: 'ctx-mode ctx-mode-code', hidden: '' });
+        ensureViewStyle();
+
+        this.root.replaceChildren(
+            this._widthGrip(),
+            views,
+            head,
+            this._canvasWrap,
+            this._libRoot,
+            this._notesRoot,
+            this._recallRoot,
+            this._codeRoot,
         );
+        this.setRailTab(lsGet(LS_TAB, 'canvas'), { save: false });
+        this.setView(this._view, { save: false });
+    }
+
+    // ── Context | Code ──────────────────────────────────────────────────────
+    // Code hides the rail and every canvas mode by class (CSS), so nothing the
+    // canvas does while parked — a rail click, the library — can leak through.
+    setView(key, { save = true, focus = false } = {}) {
+        if (key !== 'code') key = 'context';
+        const prev = this._view;
+        this._view = key;
+        const code = key === 'code';
+        for (const [k, b] of Object.entries(this._viewBtns)) {
+            b.classList.toggle('active', k === key);
+            b.setAttribute('aria-selected', String(k === key));
+            b.tabIndex = k === key ? 0 : -1;
+        }
+        this.root.classList.toggle('ctx-code', code);
+        this._codeRoot.hidden = !code;
+        if (save) lsSet(LS_VIEW, key);
+        if (code) {
+            this._mountCode().then((p) => {
+                if (!p || this._view !== 'code') return;
+                p.show();
+                if (focus) setTimeout(() => p.focus(), 0);
+            });
+        } else {
+            if (this._code) this._code.hide();
+            if (prev === 'code') this.tick();
+        }
+        if (prev !== key) this._applyWidth();
+    }
+
+    openCode() {
+        this.showPanel();
+        this.setView('code', { focus: true });
+    }
+
+    _mountCode() {
+        if (this._codeP) return this._codeP;
+        this._codeP = import(CODE_PANEL_URL).then((m) => {
+            this._code = m.mountCodePanel(this._codeRoot, {
+                backend: this.backend,
+                token: this.token,
+                unlock: this.unlock,
+                getCwd: () => this.getCwd(),
+                layout: 'side',
+                isWide: () => this._codeWide,
+                onRequestWide: (on) => this.setCodeWide(on),
+            });
+            return this._code;
+        }).catch((err) => {
+            console.warn('[code] panel failed to load', err);
+            this._codeP = null;
+            this._codeRoot.replaceChildren(el('p', { class: 'ctx-muted', text: 'The code view failed to load. Reload the page to try again.' }));
+            return null;
+        });
+        return this._codeP;
+    }
+
+    // Mod-Shift-E from anywhere, the terminal included. Capture phase on
+    // window, so xterm never sees it as input.
+    _wireCodeKeys() {
+        window.addEventListener('keydown', (e) => {
+            const mod = IS_MAC ? e.metaKey : e.ctrlKey;
+            if (!mod || !e.shiftKey || e.altKey) return;
+            if ((e.key || '').toLowerCase() !== 'e' && e.code !== 'KeyE') return;
+            e.preventDefault();
+            e.stopPropagation();
+            this.openCode();
+        }, true);
+        // A widened panel tracks the window, so 60% stays 60%.
+        let raf = 0;
+        const rewiden = () => {
+            if (this._view !== 'code' || !this._codeWide || raf) return;
+            raf = requestAnimationFrame(() => { raf = 0; this._applyWidth({ fit: false }); });
+        };
+        window.addEventListener('resize', rewiden);
+        // Beside the sidebar the room Widen measures changes with the layout
+        // and with the sidebar, so it follows both.
+        if (typeof MutationObserver === 'function') {
+            new MutationObserver(rewiden).observe(document.documentElement, { attributes: true, attributeFilter: ['data-sides'] });
+            const stage = this.root.closest('.stage');
+            if (stage) new MutationObserver(rewiden).observe(stage, { attributes: true, attributeFilter: ['class'] });
+        }
+    }
+
+    setCodeWide(on) {
+        this._codeWide = !!on;
+        lsSet(LS_CODE_WIDE, this._codeWide ? '1' : '0');
+        this._applyWidth();
+        if (this._code) this._code.syncWide();
+    }
+
+    // ── Rail modes ──────────────────────────────────────────────────────────
+    // NOTES and RECALL are lazy: the module loads the first time either is
+    // opened, so the default canvas costs nothing new.
+    setRailTab(key, { save = true } = {}) {
+        if (!['canvas', 'notes', 'recall'].includes(key)) key = 'canvas';
+        const leaving = this._railTab;
+        this._railTab = key;
+        for (const [k, b] of Object.entries(this._railBtns)) b.classList.toggle('active', k === key);
+        // Picking any rail mode (CANVAS included) leaves the library.
+        this._libOpen = false;
+        this._libRoot.hidden = true;
+        this._canvasWrap.hidden = key !== 'canvas';
+        this._notesRoot.hidden = key !== 'notes';
+        this._recallRoot.hidden = key !== 'recall';
+        if (save) lsSet(LS_TAB, key);
+        if (leaving === 'notes' && this._notesView) this._notesView.onHide();
+        if (key !== 'canvas') this._mountViews().then(() => {
+            if (key === 'notes' && this._notesView) this._notesView.onShow();
+            if (key === 'recall' && this._recallView) this._recallView.onShow();
+        });
+    }
+
+    async _mountViews() {
+        if (this._viewsP) return this._viewsP;
+        this._viewsP = import('/assets/notesPanel.js?v=kbd-20261029b').then(m => {
+            this._notesView = new m.NotesView(this._notesRoot, {
+                backend: this.backend,
+                onCount: (n) => { this._notesBadge.textContent = n ? String(n) : ''; },
+            });
+            this._recallView = new m.RecallView(this._recallRoot, {
+                getShell: () => this.shell || null,
+            });
+        }).catch(err => {
+            console.warn('[notes] view failed to load', err);
+            this._viewsP = null;
+        });
+        return this._viewsP;
     }
 
     // ── Drag machinery ──────────────────────────────────────────────────────
@@ -244,18 +557,25 @@ class ContextCanvas {
         });
         const width = () => this.root.getBoundingClientRect().width;
         const setW = (w) => {
-            const px = clamp(Math.round(w), WIDTH_MIN, Math.min(WIDTH_MAX, Math.round(window.innerWidth * 0.6)));
+            const px = clamp(Math.round(w), WIDTH_MIN, this._maxW());
             document.documentElement.style.setProperty('--soa-ctx-w', px + 'px');
             lsSet(LS_WIDTH, String(px));
+            // A hand-set width replaces Widen; the button follows.
+            if (this._codeWide && this._view === 'code') this._dropWide();
         };
         this._drag(grip,
             (e) => ({ x: e.clientX, w: width() }),
-            // The panel is on the RIGHT, so dragging left (negative dx) grows it.
-            (ev, s) => { setW(s.w + (s.x - ev.clientX)); this.onResize(); },
-            () => { document.documentElement.style.removeProperty('--soa-ctx-w'); lsDel(LS_WIDTH); },
+            // On the RIGHT (standard) dragging left grows the panel; in the
+            // swapped and both-left layouts it sits on the LEFT, so dragging
+            // right, toward the terminal, grows it.
+            (ev, s) => { setW(s.w + (panelOnLeft() ? ev.clientX - s.x : s.x - ev.clientX)); this.onResize(); },
+            () => { this._dropWide(); document.documentElement.style.removeProperty('--soa-ctx-w'); lsDel(LS_WIDTH); },
         );
         grip.addEventListener('keydown', (e) => {
-            const d = e.key === 'ArrowLeft' ? KEY_STEP : e.key === 'ArrowRight' ? -KEY_STEP : 0;
+            // The arrow pointing the way the drag widens it widens the panel.
+            const grow = panelOnLeft() ? 'ArrowRight' : 'ArrowLeft';
+            const shrink = panelOnLeft() ? 'ArrowLeft' : 'ArrowRight';
+            const d = e.key === grow ? KEY_STEP : e.key === shrink ? -KEY_STEP : 0;
             if (!d) return;
             e.preventDefault();
             setW(width() + d);
@@ -301,12 +621,42 @@ class ContextCanvas {
         return grip;
     }
 
-    _applySavedWidth() {
-        const w = parseInt(lsGet(LS_WIDTH, ''), 10);
-        if (Number.isFinite(w) && w >= WIDTH_MIN) {
-            document.documentElement.style.setProperty(
-                '--soa-ctx-w', clamp(w, WIDTH_MIN, WIDTH_MAX) + 'px');
+    // The canvas tops out at WIDTH_MAX; the code view may take up to WIDE_FRAC
+    // of the window, by drag or by Widen.
+    _maxW() {
+        // Measured from the panel's own position: beside the sidebar (both
+        // left) it shares the window with the sidebar column, so the fraction
+        // is of what is left past it. A slide-over sidebar (phone widths) or a
+        // hidden one takes no room.
+        let room = window.innerWidth;
+        if (document.documentElement.dataset.sides === 'left' && window.innerWidth > 768) {
+            const stage = this.root.closest('.stage');
+            const side = stage && !stage.classList.contains('no-sidebar') ? stage.querySelector('.sidebar') : null;
+            if (side) room -= side.getBoundingClientRect().width;
         }
+        const frac = Math.round(room * WIDE_FRAC);
+        return this._view === 'code' ? Math.max(WIDTH_MIN, frac) : Math.max(WIDTH_MIN, Math.min(WIDTH_MAX, frac));
+    }
+
+    // One place decides the panel width: Widen (code view only, never saved as
+    // the hand-set width) or the saved drag width clamped to the current view.
+    _applyWidth({ fit = true } = {}) {
+        const rs = document.documentElement.style;
+        if (this._view === 'code' && this._codeWide) {
+            rs.setProperty('--soa-ctx-w', this._maxW() + 'px');
+        } else {
+            const w = parseInt(lsGet(LS_WIDTH, ''), 10);
+            if (Number.isFinite(w) && w >= WIDTH_MIN) rs.setProperty('--soa-ctx-w', clamp(w, WIDTH_MIN, this._maxW()) + 'px');
+            else rs.removeProperty('--soa-ctx-w');
+        }
+        if (fit) this.onResize();
+    }
+
+    _dropWide() {
+        if (!this._codeWide) return;
+        this._codeWide = false;
+        lsSet(LS_CODE_WIDE, '0');
+        if (this._code) this._code.syncWide();
     }
 
     _applySavedBands() {
@@ -324,6 +674,18 @@ class ContextCanvas {
     async tick() {
         if (this.root.closest('.stage')?.classList.contains('no-context')) return;
         if (document.hidden) return;
+        // The poll feeds the canvas bands; parked behind NOTES/RECALL it would
+        // paint into hidden nodes every 2.5s for nothing. Switching back
+        // repaints within one tick.
+        if (this._railTab && this._railTab !== 'canvas') return;
+        if (this._view === 'code') return;
+        if (this._libOpen) {
+            // A tab switch moves "This project" with it; otherwise a light poll.
+            const cwd = this.getCwd();
+            if (cwd !== this._libCwd) { this._libSyncChips(); this._libFetch(); }
+            else if (Date.now() - this._libAt >= ARTS_POLL_MS) this._libFetch({ quiet: true });
+            return;
+        }
         // Task delivery is shared by both CLIs; it must not depend on the
         // Claude context endpoint being available for this workspace.
         this._queueFetch();
@@ -354,8 +716,100 @@ class ContextCanvas {
         this._turns.textContent = d.prompts.length ? `${d.prompts.length} turns · ${ago(d.lastActivity)}` : '';
         this._renderThread(d.prompts || []);
         this._renderFacts(d.workspace || {}, d);
-        this._renderArtifacts(d.artifacts || []);
+        this._ctxArts = d.artifacts || [];
+        this._artsMaybeFetch(d.sessionId, (d.workspace && d.workspace.cwd) || this.getCwd());
+        this._renderArtifacts();
         this._renderSteps();
+        // The handoff changes rarely (a save, a limit); every 4th poll is plenty.
+        if ((this._handoffTick++ % 4) === 0) this._handoffFetch();
+    }
+
+    // ── HANDOFF band ──────────────────────────────────────────────────────
+    async _handoffFetch() {
+        const id = this.getTabId();
+        if (id == null) { this._renderHandoff(null); return; }
+        try {
+            const r = await fetch(api(this.backend, `/api/tabs/${encodeURIComponent(id)}/handoff`), {
+                credentials: 'include', cache: 'no-store',
+            });
+            if (!r.ok) throw new Error(`${r.status}`);
+            const d = await r.json();
+            if (this.getTabId() !== id) return;   // the user moved on mid-flight
+            this._renderHandoff(d);
+        } catch (_) {
+            this._renderHandoff(null);
+        }
+    }
+
+    _renderHandoff(d) {
+        this._handoff = d;
+        const agent = d && d.agent ? d.agent : null;
+        const other = agent === 'codex' ? 'claude' : 'codex';
+        this._handoffAgent = agent;
+        const NAME = { claude: 'CLAUDE', codex: 'CODEX' };
+        let line = '—';
+        if (d) {
+            const s = d.saved;
+            line = s ? `Saved · ${ago(s.savedAt)} ago · from ${s.fromAgent}${/^limited/.test(s.reason || '') ? ' · at limit' : ''}` : 'Not saved yet';
+            if (d.limited) line += ` · ${NAME[agent] || 'agent'} is LIMITED`;
+        }
+        this._handoffLine.textContent = line;
+        this._handoffBand.classList.toggle('limited', !!(d && d.limited));
+        this._handoffSwitch.textContent = `SWITCH TO ${NAME[other]}`;
+        this._handoffSwitch.title = agent
+            ? `Save the context, quit ${NAME[agent]} in this tab and launch ${NAME[other]} on it`
+            : `Launch ${NAME[other]} in this tab with the saved context`;
+        const dead = !d || d.exited;
+        this._handoffSave.disabled = dead;
+        this._handoffSwitch.disabled = dead;
+    }
+
+    async _handoffSaveNow() {
+        const id = this.getTabId();
+        if (id == null) return;
+        this._handoffSave.disabled = true;
+        this._handoffLine.textContent = 'Saving…';
+        try {
+            const r = await fetch(api(this.backend, `/api/tabs/${encodeURIComponent(id)}/handoff`), {
+                method: 'POST', credentials: 'include', headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ reason: 'manual' }),
+            });
+            const d = await r.json();
+            if (!r.ok || !d.ok) throw new Error(d.error || `${r.status}`);
+            this._renderHandoff(d);
+        } catch (e) {
+            this._handoffLine.textContent = `save failed (${e.message})`;
+            this._handoffSave.disabled = false;
+        }
+    }
+
+    async _handoffSwitchNow() {
+        const id = this.getTabId();
+        if (id == null) return;
+        const agent = this._handoffAgent;
+        const other = agent === 'codex' ? 'claude' : 'codex';
+        const ok = window.confirm(
+            `Switch tab #${id} to ${other.toUpperCase()}?\n\n` +
+            `This saves the context, quits ${agent ? agent.toUpperCase() : 'the running agent'} in this tab ` +
+            `(its current turn ends) and launches ${other.toUpperCase()} with the handoff as its first prompt.`);
+        if (!ok) return;
+        this._handoffSwitch.disabled = true;
+        this._handoffSave.disabled = true;
+        this._handoffLine.textContent = `Switching to ${other}…`;
+        try {
+            const r = await fetch(api(this.backend, `/api/tabs/${encodeURIComponent(id)}/handoff/switch`), {
+                method: 'POST', credentials: 'include', headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ to: other }),
+            });
+            const d = await r.json();
+            if (!r.ok || !d.ok) throw new Error(d.error || `${r.status}`);
+            this._handoffLine.textContent = `Switched ${d.from} → ${d.to}${d.submitted ? '' : ' (launch not submitted)'}`;
+            setTimeout(() => this._handoffFetch(), 3000);
+        } catch (e) {
+            this._handoffLine.textContent = `switch failed (${e.message})`;
+            this._handoffSwitch.disabled = false;
+            this._handoffSave.disabled = false;
+        }
     }
 
     // A turn is keyed by when it was sent, not by its position: the thread grows
@@ -431,19 +885,309 @@ class ContextCanvas {
         ])));
     }
 
-    _renderArtifacts(list) {
+    // ── ARTIFACTS ─────────────────────────────────────────────────────────
+    _artsUrl(path) { return api(this.backend, ARTS_PREFIX + path); }
+
+    // One GET against the library. Anything that is not its JSON — the proxy's
+    // 502 page when nothing listens, a pairing 401, a timeout — is a throw, and
+    // every caller treats a throw as "the library is not here".
+    async _artsGet(path) {
+        const url = this._artsUrl(path);
+        const headers = {};
+        // Cross-origin (a paired desktop on another origin → the Mac's tunnel):
+        // ngrok's free tier answers a browser request with an HTML warning page
+        // unless this header is present; the daemon's CORS preflight allows it.
+        if (!sameOrigin(url)) headers['ngrok-skip-browser-warning'] = '1';
+        const ac = new AbortController();
+        const timer = setTimeout(() => ac.abort(), ARTS_TIMEOUT_MS);
+        try {
+            const r = await fetch(url, { credentials: 'include', cache: 'no-store', headers, signal: ac.signal });
+            if (!/json/i.test(r.headers.get('content-type') || '')) throw new Error(r.ok ? 'unexpected reply' : String(r.status));
+            const j = await r.json();
+            if (!r.ok || !j || !j.ok) throw new Error((j && j.error) || String(r.status));
+            return j;
+        } finally { clearTimeout(timer); }
+    }
+
+    // The band follows the session: a new session (or tab) fetches at once,
+    // otherwise every ARTS_POLL_MS. tick() already stands down while the panel
+    // is closed, behind another rail mode, or the page is hidden.
+    _artsMaybeFetch(sessionId, cwd) {
+        const key = sessionId ? 's:' + sessionId : (cwd ? 'c:' + cwd : null);
+        const tab = this.getTabId();
+        const changed = key !== this._artsKey || tab !== this._artsTab;
+        if (!changed && (this._artsBusy || Date.now() - this._artsAt < ARTS_POLL_MS)) return;
+        if (key !== this._artsKey) { this._svcArts = null; this._artsSig = ''; }
+        this._artsKey = key;
+        this._artsTab = tab;
+        this._artsAt = Date.now();
+        if (!key) return;
+        if (Date.now() < (this._artsDownUntil || 0)) { this._svcArts = null; return; }
+        const q = sessionId ? `session=${encodeURIComponent(sessionId)}` : `cwd=${encodeURIComponent(cwd)}`;
+        this._artsBusy = true;
+        this._artsGet(`/artifacts?${q}&limit=${LIB_LIMIT}`).then(j => {
+            if (this._artsKey !== key) return;   // the user moved on mid-flight
+            this._artsDownUntil = 0;
+            this._svcArts = Array.isArray(j.artifacts) ? j.artifacts : [];
+            this._renderArtifacts();
+        }).catch(() => {
+            this._artsDownUntil = Date.now() + ARTS_DOWN_MS;
+            if (this._artsKey !== key) return;
+            this._svcArts = null;               // silent: the daemon's list stands
+            this._renderArtifacts();
+        }).finally(() => { this._artsBusy = false; });
+    }
+
+    // The library's list merged with the daemon's, one row per id, newest
+    // first: the thing you just made is the thing you want to open.
+    _artsMerged() {
+        const byId = new Map();
+        for (const a of this._svcArts || []) {
+            if (!a || !a.id || a.deleted || !artUrl(a.url)) continue;
+            byId.set(a.id, { id: a.id, url: artUrl(a.url), title: a.title, description: a.description, kind: a.kind || 'published', at: a.lastAt || 0 });
+        }
+        for (const a of this._ctxArts || []) {
+            if (!a || !a.id || !artUrl(a.url)) continue;
+            // With the library up, its parser is the stricter one: the daemon's
+            // scan also catches ids a truncated tool output cut short
+            // (…/artifact/4f3a9b1), which the library rightly ignores.
+            if (this._svcArts && !REAL_ART_ID.test(a.id)) continue;
+            const id = a.id.includes('-') ? a.id.toLowerCase() : a.id;   // the library lowercases UUIDs
+            const have = byId.get(id);
+            // A deleted one the library knows about stays gone.
+            if ((this._svcArts || []).some(s => s && s.id === id && s.deleted)) continue;
+            if (have) {
+                if (!have.title && a.title) have.title = a.title;
+                if (a.at && a.at > have.at) have.at = a.at;
+            } else {
+                byId.set(id, { id, url: artUrl(a.url), title: a.title, kind: 'published', at: a.at || 0 });
+            }
+        }
+        return [...byId.values()].sort((x, y) => (y.at || 0) - (x.at || 0));
+    }
+
+    _copyBtn(url, cls) {
+        const label = 'Copy link';
+        const b = el('button', { class: cls, type: 'button', text: 'COPY', title: url, 'aria-label': label });
+        b.addEventListener('click', async (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            const ok = await copyText(url);
+            b.textContent = ok ? 'COPIED' : 'FAILED';
+            b.setAttribute('aria-label', ok ? 'Link copied' : 'Copy failed');
+            clearTimeout(b._t);
+            b._t = setTimeout(() => { b.textContent = 'COPY'; b.setAttribute('aria-label', label); }, 1400);
+        });
+        return b;
+    }
+
+    _renderArtifacts() {
+        const list = this._artsMerged();
+        this._artsCount.textContent = list.length ? String(list.length) : '';
+        // The poll runs every 2.5 s; repainting identical rows would steal focus
+        // from a keyboard user sitting on a Copy button and reset "COPIED".
+        const sig = list.map(a => `${a.id}|${a.at}|${a.title || ''}|${a.kind}`).join('\n');
+        if (sig === this._artsSig && this._arts.childElementCount) return;
+        this._artsSig = sig;
         if (!list.length) {
             this._arts.replaceChildren(el('p', { class: 'ctx-muted', text: 'nothing published yet' }));
             return;
         }
-        // Newest first: the thing you just made is the thing you want to open.
-        this._arts.replaceChildren(...[...list].reverse().map(a => el('a', {
-            class: 'ctx-art', href: a.url, target: '_blank', rel: 'noopener noreferrer',
-            title: a.url,
-        }, [
-            el('span', { class: 'ctx-art-x', text: a.title || a.id.slice(0, 8) }),
+        this._arts.replaceChildren(...list.map(a => el('div', { class: 'ctx-art' }, [
+            el('a', {
+                class: 'ctx-art-a', href: a.url, target: '_blank', rel: 'noopener noreferrer',
+                title: a.url, 'aria-label': `Open ${artTitle(a)} in a new tab`,
+            }, [
+                el('span', { class: 'ctx-art-x', text: artTitle(a) }),
+                a.kind && a.kind !== 'published' ? el('span', { class: 'ctx-art-k', text: a.kind }) : null,
+            ]),
             el('span', { class: 'ctx-art-t', text: a.at ? ago(a.at) : '' }),
+            this._copyBtn(a.url, 'ctx-art-copy'),
         ])));
+    }
+
+    // ── LIBRARY ───────────────────────────────────────────────────────────
+    // Every artifact on this machine, searchable, in the same column. The
+    // server does the matching (q=) so a search covers the whole index, not
+    // just what happens to be loaded.
+    _buildLibrary() {
+        this._libScope = 'project';
+        this._libDeleted = false;
+        this._libAt = 0;
+        this._libSeq = 0;
+        this._libSig = '';
+        this._libBack = el('button', {
+            class: 'np-tool np-back', type: 'button', text: '‹ CANVAS',
+            'aria-label': 'Back to the canvas', onclick: () => this.closeLibrary(),
+        });
+        this._libN = el('span', { class: 'ctx-sub', text: '' });
+        this._libQ = el('input', {
+            class: 'np-search ctx-lib-q', type: 'search', placeholder: 'search title, project, link',
+            'aria-label': 'Search artifacts', autocomplete: 'off', spellcheck: 'false',
+        });
+        this._libQ.addEventListener('input', () => {
+            clearTimeout(this._libDebounce);
+            this._libDebounce = setTimeout(() => this._libFetch(), 250);
+        });
+        const chip = (key, text) => {
+            const b = el('button', { class: 'ctx-lib-chip', type: 'button', text, 'aria-pressed': 'false' });
+            b.addEventListener('click', () => {
+                if (key === 'deleted') this._libDeleted = !this._libDeleted;
+                else this._libScope = key;
+                this._libSyncChips();
+                this._libFetch();
+            });
+            return b;
+        };
+        this._libChips = {
+            project: chip('project', 'This project'),
+            all: chip('all', 'All sessions'),
+            deleted: chip('deleted', 'Show deleted'),
+        };
+        this._libStatus = el('p', { class: 'ctx-lib-status', role: 'status', 'aria-live': 'polite' });
+        this._libList = el('div', { class: 'np-list ctx-lib-list', role: 'list', 'aria-label': 'Artifacts' });
+        const root = el('div', {
+            class: 'ctx-mode ctx-mode-lib', hidden: '', role: 'region', 'aria-label': 'Artifact library',
+        }, [
+            el('div', { class: 'np-bar ctx-lib-bar' }, [
+                this._libBack,
+                el('span', { class: 'ctx-lib-h', text: 'ARTIFACTS' }),
+                this._libN,
+            ]),
+            el('div', { class: 'ctx-lib-tools' }, [
+                this._libQ,
+                el('div', { class: 'ctx-lib-chips', role: 'group', 'aria-label': 'Which artifacts' }, [
+                    this._libChips.project, this._libChips.all, this._libChips.deleted,
+                ]),
+            ]),
+            this._libStatus,
+            this._libList,
+        ]);
+        // Include the view switch: returning from Code leaves focus there.
+        this.root.addEventListener('keydown', (e) => {
+            if (e.key !== 'Escape' || !this._libOpen || this._view === 'code' || this._railTab !== 'canvas') return;
+            e.preventDefault();
+            e.stopPropagation();
+            this.closeLibrary();
+        });
+        return root;
+    }
+
+    _libSyncChips() {
+        const hasCwd = !!this.getCwd();
+        if (!hasCwd && this._libScope === 'project') this._libScope = 'all';
+        this._libChips.project.disabled = !hasCwd;
+        this._libChips.project.setAttribute('aria-pressed', String(this._libScope === 'project'));
+        this._libChips.all.setAttribute('aria-pressed', String(this._libScope === 'all'));
+        this._libChips.deleted.setAttribute('aria-pressed', String(this._libDeleted));
+    }
+
+    openLibrary() {
+        if (this._railTab !== 'canvas') this.setRailTab('canvas');
+        this._libOpen = true;
+        this._canvasWrap.hidden = true;
+        this._libRoot.hidden = false;
+        this._libSyncChips();
+        this._libSig = '';
+        this._libFetch();
+        this._libQ.focus();
+    }
+
+    closeLibrary() {
+        if (!this._libOpen) return;
+        this._libOpen = false;
+        this._libRoot.hidden = true;
+        this._canvasWrap.hidden = false;
+        clearTimeout(this._libDebounce);
+        this._artsAll.focus();
+        this.tick();
+    }
+
+    async _libFetch({ quiet = false } = {}) {
+        const seq = ++this._libSeq;
+        this._libAt = Date.now();
+        const params = new URLSearchParams({ limit: String(LIB_LIMIT) });
+        const q = this._libQ.value.trim();
+        if (q) params.set('q', q);
+        const cwd = this.getCwd();
+        this._libCwd = cwd;
+        if (this._libScope === 'project' && cwd) params.set('cwd', cwd);
+        if (!quiet && !this._libList.childElementCount) this._libStatus.textContent = 'Loading…';
+        try {
+            const j = await this._artsGet(`/artifacts?${params}`);
+            if (seq !== this._libSeq) return;      // a newer query won
+            if (this._artsDownUntil) { this._artsDownUntil = 0; this._artsAt = 0; }
+            this._renderLibrary(j, q);
+        } catch (_) {
+            if (seq !== this._libSeq) return;
+            this._libSig = '';
+            this._libN.textContent = '';
+            this._libStatus.textContent = '';
+            this._libList.replaceChildren(el('p', { class: 'ctx-muted ctx-lib-empty', text:
+                'The artifact library is not running on this computer, so only this session’s artifacts are listed on the canvas. Start it with: soa-artifacts serve' }));
+        }
+    }
+
+    _renderLibrary(j, q) {
+        const all = (Array.isArray(j.artifacts) ? j.artifacts : [])
+            .filter(a => a && a.id && artUrl(a.url))
+            .map(a => ({ ...a, url: artUrl(a.url) }));
+        const list = (this._libDeleted ? all : all.filter(a => !a.deleted))
+            .slice().sort((x, y) => (y.lastAt || 0) - (x.lastAt || 0));
+        const hidden = all.length - list.length;
+        this._libN.textContent = list.length ? String(list.length) : '';
+        let status = '';
+        if (j.scanning) status = 'Still reading transcripts — more may appear.';
+        else if (hidden) status = `${hidden} deleted hidden.`;
+        // Same-data repaint guard as the band: the 20 s poll must not drop focus.
+        // Scope and query lead it so an empty list still paints its message.
+        const sig = `${this._libScope}|${q}|${j.scanning ? 'S' : ''}\n` + list.map(a => `${a.id}|${a.lastAt}|${a.title || ''}|${a.deleted ? 1 : 0}|${(a.tabs || []).map(t => t.title).join(',')}`).join('\n');
+        this._libStatus.textContent = status;
+        if (sig === this._libSig) return;
+        this._libSig = sig;
+        if (!list.length) {
+            const where = this._libScope === 'project' ? 'this project' : 'any session';
+            const text = q ? `No artifacts match “${q}” in ${where}.`
+                : j.scanning ? 'Still reading transcripts — the first scan can take a minute.'
+                : `No artifacts recorded for ${where} yet.`;
+            this._libList.replaceChildren(el('p', { class: 'ctx-muted ctx-lib-empty', text }));
+            return;
+        }
+        const out = [];
+        let day = null;
+        for (const a of list) {
+            const label = dayLabel(a.lastAt || 0);
+            if (label !== day) {
+                day = label;
+                out.push(el('h3', { class: 'ctx-lib-day', text: label }));
+            }
+            out.push(this._libRow(a));
+        }
+        this._libList.replaceChildren(...out);
+    }
+
+    _libRow(a) {
+        const title = artTitle(a);
+        const tab = (a.tabs || [])[0];
+        const meta = [
+            a.project || null,
+            tab ? `tab ${tab.title || '#' + tab.id}` : null,
+            a.lastAt ? `${ago(a.lastAt)} ago` : null,
+        ].filter(Boolean);
+        return el('div', { class: 'ctx-lib-row' + (a.deleted ? ' deleted' : ''), role: 'listitem' }, [
+            el('a', {
+                class: 'ctx-lib-a', href: a.url, target: '_blank', rel: 'noopener noreferrer',
+                title: a.url, 'aria-label': `Open ${title} in a new tab`,
+            }, [
+                el('span', { class: 'ctx-lib-t' }, [
+                    el('span', { class: 'ctx-lib-x', text: title }),
+                    a.deleted ? el('span', { class: 'ctx-art-k', text: 'deleted' })
+                        : a.kind && a.kind !== 'published' ? el('span', { class: 'ctx-art-k', text: a.kind }) : null,
+                ]),
+                el('span', { class: 'ctx-lib-m', text: meta.join(' · ') }),
+            ]),
+            this._copyBtn(a.url, 'ctx-art-copy ctx-lib-copy'),
+        ]);
     }
 
     // ── Queue ───────────────────────────────────────────────────────────
@@ -632,7 +1376,77 @@ class ContextCanvas {
         // Say something in every band, or a canvas with no session reads as a
         // rendering bug rather than an empty state.
         this._arts.replaceChildren(el('p', { class: 'ctx-muted', text: '—' }));
+        this._artsCount.textContent = '';
+        this._artsSig = '';
     }
+}
+
+// The HANDOFF band's few rules ride with the module (existing tokens only) so
+// the band cannot ship without its styling, whichever stylesheet build serves it.
+function ensureHandoffStyle() {
+    if (document.getElementById('ctx-handoff-style')) return;
+    const style = document.createElement('style');
+    style.id = 'ctx-handoff-style';
+    style.textContent = `
+.ctx-band-handoff { flex: 0 0 auto; }
+.ctx-handoff { padding: 2px 12px 10px; display: flex; flex-direction: column; gap: 6px; }
+.ctx-handoff-line { font-family: var(--font-mono); font-size: 10px; color: var(--soa-accent-dim); overflow-wrap: anywhere; }
+.ctx-band-handoff.limited .ctx-handoff-line { color: var(--soa-orange, var(--soa-yellow)); }
+.ctx-handoff-row { display: flex; gap: 6px; flex-wrap: wrap; }
+.ctx-handoff-btn {
+    flex: 1 1 auto; padding: 4px 8px; cursor: pointer;
+    font-family: var(--font-mono); font-size: 9.5px; letter-spacing: 0.12em;
+    color: var(--soa-accent); background: rgba(var(--soa-accent-rgb), 0.06);
+    border: 1px solid rgba(var(--soa-accent-rgb), 0.26); border-radius: 2px;
+    transition: background 120ms ease, border-color 120ms ease;
+}
+.ctx-handoff-btn:hover:not(:disabled) { background: rgba(var(--soa-accent-rgb), 0.14); border-color: var(--soa-accent); }
+.ctx-handoff-btn:focus-visible { outline: 1px solid var(--soa-accent); outline-offset: 1px; }
+.ctx-handoff-btn:disabled { opacity: 0.45; cursor: default; }
+.ctx-band-handoff.limited .ctx-handoff-switch { border-color: var(--soa-orange, var(--soa-yellow)); color: var(--soa-orange, var(--soa-yellow)); }
+`;
+    document.head.appendChild(style);
+}
+
+// The Context | Code switch. Injected like the handoff band's rules, so the
+// switch ships with this module and needs no stylesheet cache-bust of its own.
+function ensureViewStyle() {
+    if (document.getElementById('ctx-view-style')) return;
+    const style = document.createElement('style');
+    style.id = 'ctx-view-style';
+    style.textContent = `
+.ctx-views {
+    display: flex; align-items: center; gap: 8px; flex: 0 0 auto;
+    padding: 6px 10px; border-bottom: 1px solid var(--soa-line-soft);
+}
+.ctx-view-btn {
+    appearance: none; flex: 1 1 0; min-width: 0; height: 22px; padding: 0 10px;
+    background: transparent; color: var(--soa-accent-dim);
+    border: 1px solid var(--soa-line); border-radius: 0;
+    font-family: var(--font-display); font-size: 10.5px; letter-spacing: 0.12em;
+    cursor: pointer; transition: color 140ms ease, background-color 140ms ease, border-color 140ms ease;
+}
+.ctx-view-btn:first-child { border-radius: var(--desk-control-radius, 4px) 0 0 var(--desk-control-radius, 4px); }
+.ctx-view-btn:last-child { border-radius: 0 var(--desk-control-radius, 4px) var(--desk-control-radius, 4px) 0; margin-left: -1px; }
+.ctx-view-btn:hover { color: var(--soa-accent); }
+.ctx-view-btn.active {
+    color: var(--soa-accent); border-color: var(--soa-accent-dim);
+    background: rgba(var(--soa-accent-rgb), 0.12); position: relative; z-index: 1;
+}
+.ctx-view-btn:focus-visible { outline: 2px solid var(--soa-accent); outline-offset: 1px; position: relative; z-index: 2; }
+.context-panel.ctx-code > :is(.ctx-head, .ctx-mode:not(.ctx-mode-code)) { display: none !important; }
+.ctx-mode-code { overflow: hidden; }
+:root[data-ui="neumorphism"] .ctx-views { border-color: transparent; }
+:root[data-ui="neumorphism"] .ctx-view-btn { border: 0; margin: 0; border-radius: 50px; }
+:root[data-ui="neumorphism"] .ctx-view-btn.active { background: var(--soa-bg); box-shadow: var(--desk-inset-sm); }
+@media (pointer: coarse) { .ctx-view-btn { height: 34px; } }
+@media (prefers-reduced-motion: reduce) { .ctx-view-btn { transition: none; } }
+@media (forced-colors: active) {
+    .ctx-view-btn { border-color: ButtonText; }
+    .ctx-view-btn.active { outline: 2px solid Highlight; outline-offset: -3px; }
+}
+`;
+    document.head.appendChild(style);
 }
 
 // Module-level singleton enforces the one-canvas rule even if a caller mounts twice.

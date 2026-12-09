@@ -15,16 +15,17 @@
  * broadcast a `soa:settings` window event so widgets/tabs can re-render.
  */
 
-import { t as tr, LANGS, getLang, setLang } from '/assets/i18n.js?v=32';
+import { t as tr, LANGS, getLang, setLang } from '/assets/i18n.js?v=36';
 
-import { DESIGN_PACKS, designPackPicker } from '/assets/design-packs.js?v=desktop-packs-20260930';
+import { DESIGN_PACKS, designPackPicker } from '/assets/design-packs.js?v=default-w11-20261102';
+import { getAutoFocusPref, setAutoFocusPref, AUTOFOCUS_PREFS } from '/m/focusPolicy.js?v=kbd-20261029b';
 
 const STORAGE_KEY = 'soa-web:settings';
 const LS_BACKEND_KEY = 'soa_web_backend';
 
 export const DEFAULTS = Object.freeze({
     theme: 'dark',   // default to dark regardless of system preference
-    uiLang: 'tron',  // Design pack ID; choices are defined in DESIGN_PACKS.
+    uiLang: 'windows11',  // Design pack ID (default: Windows 11); choices are defined in DESIGN_PACKS.
     termFontSize: 13,
     cursorBlink: true,
     nocursor: false,
@@ -223,6 +224,7 @@ const SET_LABELS = {
     clockHours: 'Clock format',
     clockZones: 'Clock cities',
     clockFace: 'Clock face',
+    kbdFocus: 'Open keyboard automatically',
 };
 
 // A few controls are lists, not single inputs — a row of view checkboxes, a
@@ -380,6 +382,38 @@ function buildAudioPane(s) {
     ]);
 }
 
+// "Open keyboard automatically": when the app may put the caret in a field by
+// itself (after a tab switch, opening chat, ...). Stored by focusPolicy.js
+// under its own key, shared with the phone companion, and applied at once —
+// it is a property of this device, not of the settings blob the Save button
+// writes. Strings follow CONN_PAIR_LABEL's per-language shape.
+const KBD_FOCUS_TEXT = {
+    en: { auto: 'Auto', always: 'Always', tap: 'Only when I tap',
+          desc: 'Auto opens it on its own on a computer, or on a touch screen once a hardware keyboard is in use.' },
+    zh: { auto: '自动', always: '始终', tap: '仅在我点按时',
+          desc: '自动：在电脑上，或在已使用实体键盘的触屏设备上自行打开。' },
+    fr: { auto: 'Auto', always: 'Toujours', tap: 'Seulement quand je touche',
+          desc: 'Auto l’ouvre seul sur un ordinateur, ou sur un écran tactile dès qu’un clavier physique est utilisé.' },
+    de: { auto: 'Automatisch', always: 'Immer', tap: 'Nur wenn ich tippe',
+          desc: 'Automatisch öffnet sie selbst am Computer oder am Touchscreen, sobald eine Hardware-Tastatur genutzt wird.' },
+    es: { auto: 'Automático', always: 'Siempre', tap: 'Solo cuando toco',
+          desc: 'Automático lo abre solo en un ordenador, o en una pantalla táctil cuando se usa un teclado físico.' },
+};
+function kbdFocusText() { return KBD_FOCUS_TEXT[_connLang()] || KBD_FOCUS_TEXT.en; }
+
+function kbdFocusSelect(id) {
+    const txt = kbdFocusText();
+    const sel = el('select', { id });
+    const cur = getAutoFocusPref();
+    for (const v of AUTOFOCUS_PREFS) {
+        const o = el('option', { value: v, text: txt[v] });
+        if (v === cur) o.selected = true;
+        sel.appendChild(o);
+    }
+    sel.addEventListener('change', () => setAutoFocusPref(sel.value));
+    return sel;
+}
+
 function buildMiscPane(s) {
     return el('div', { class: 'settings-list' }, [
             kvRow('clockHours', '', hoursSelect('set-clockHours', s.clockHours)),
@@ -389,6 +423,7 @@ function buildMiscPane(s) {
                 el('input', { id: 'set-clockZones', type: 'text', value: s.clockZones.join(', '),
                               placeholder: 'America/New_York, Europe/London' })),
             kvRow('lang',       '', langSelect('set-lang')),
+            setRow('kbdFocus', kbdFocusText().desc, kbdFocusSelect('set-kbdFocus')),
     ]);
 }
 
@@ -409,7 +444,7 @@ function buildConnPane() {
     // link has a camera and nowhere to use it.
     const pair = el('button', { class: 'soa-modal-copy', text: CONN_PAIR_LABEL[_connLang()] || CONN_PAIR_LABEL.en });
     pair.addEventListener('click', () => {
-        import('/assets/pairScan.js?v=pair-scan-20260930')
+        import('/assets/pairScan.js?v=pair-scan-sync-20261119')
             .then(m => m.openPairSheet())
             .catch(() => {});
     });
@@ -971,6 +1006,23 @@ function collectFromDOM(prev) {
     };
 }
 
+// PERMISSIONS: the sidebar's permissions panel, mounted on first open of the
+// tab. Same module URL as app.js imports, so it shares the live instance.
+const WIDGETS_URL = '/assets/widgets.js?v=perms-low-20261124';
+function buildPermissionsPane(close, onDispose) {
+    const pane = el('div', { class: 'settings-perms' });
+    const hint = el('p', { class: 'settings-hint', text: tr('widget.permissions.help') });
+    const host = el('div', { class: 'settings-perms-host' });
+    pane.append(hint, host);
+    pane._mount = () => {
+        if (pane._mounted) return;
+        pane._mounted = true;
+        import(WIDGETS_URL).then(m => onDispose(m.mountPermissionsPane(host, { close })))
+            .catch(() => { host.textContent = 'Permissions could not load. Reload and try again.'; });
+    };
+    return pane;
+}
+
 export function openSettingsModal({ tab: openTab } = {}) {
     if (document.getElementById('settings-modal')) return;
 
@@ -979,7 +1031,11 @@ export function openSettingsModal({ tab: openTab } = {}) {
     // transparent click-catcher that still closes on an outside click / Escape.
     const backdrop = el('div', { class: 'soa-modal-backdrop soa-settings-drop', id: 'settings-modal' });
     const card = el('div', { class: 'soa-modal soa-settings' });
-    const close = () => { backdrop.remove(); document.removeEventListener('keydown', escHandler); };
+    let disposePerms = null;
+    const close = () => {
+        backdrop.remove(); document.removeEventListener('keydown', escHandler);
+        if (disposePerms) { try { disposePerms(); } catch (_) {} disposePerms = null; }
+    };
     const escHandler = e => { if (e.key === 'Escape') close(); };
     document.addEventListener('keydown', escHandler);
     backdrop.addEventListener('click', e => { if (e.target === backdrop) close(); });
@@ -994,9 +1050,11 @@ export function openSettingsModal({ tab: openTab } = {}) {
         connection: buildConnPane(),
         env:        buildEnvPane(),
         automation: buildAutomationPane(),
+        permissions: buildPermissionsPane(() => close(), d => { if (backdrop.isConnected) disposePerms = d; else d(); }),
     };
     Object.values(panes).forEach(p => p.classList.add('settings-pane'));
     (panes[defaultTab] || panes.appearance).classList.add('settings-pane--active');
+    if (defaultTab === 'permissions') panes.permissions._mount();
 
     const tabDefs = [
         ['profile',    'Profile'],
@@ -1006,6 +1064,7 @@ export function openSettingsModal({ tab: openTab } = {}) {
         ['connection', tr('settings.tab.connection')],
         ['env',        tr('settings.tab.env')],
         ['automation', tr('settings.tab.automation')],
+        ['permissions', tr('widget.permissions')],
     ];
     const tabs = tabDefs.map(([k, label]) => {
         const isActive = k === defaultTab;
@@ -1015,6 +1074,7 @@ export function openSettingsModal({ tab: openTab } = {}) {
             card.querySelectorAll('.settings-pane').forEach(x => x.classList.remove('settings-pane--active'));
             t.classList.add('settings-tab--active');
             panes[k].classList.add('settings-pane--active');
+            if (panes[k]._mount) panes[k]._mount();
         });
         return t;
     });

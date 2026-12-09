@@ -25,6 +25,8 @@ const MSG = Object.freeze({
     BYE:        'bye',
     TTS:        'tts',
     BROWSER_FRAME: 'browser-frame',
+    DESKTOP_FRAME: 'desktop-frame',
+    DESKTOP_STATUS: 'desktop-status',
     MANAGER:    'manager',
     TAB_MEM:    'tab-mem',   // {mem:{[id]:bytes}} — per-tab process-tree RSS, pushed every ~10s
     TAB_AGENTS: 'tab-agents', // {agents:{[id]:n}} — running background subagents per tab, ~4s (see agentTasks.js)
@@ -52,6 +54,12 @@ const INPUT_KIND = Object.freeze({
     BROWSER_SUBSCRIBE:   'browser-subscribe',
     BROWSER_UNSUBSCRIBE: 'browser-unsubscribe',
     BROWSER_CLICK:       'browser-click',
+    DESKTOP_START:       'desktop-start',
+    DESKTOP_STOP:        'desktop-stop',
+    DESKTOP_SUBSCRIBE:   'desktop-subscribe',
+    DESKTOP_UNSUBSCRIBE: 'desktop-unsubscribe',
+    DESKTOP_STATUS:      'desktop-status',
+    DESKTOP_RESTART:     'desktop-restart',
     WINDOW_CONTROL:      'window-control',
     CLIENT_CAPS:         'client-caps',   // {caps:{termBatch:true}} — what this socket can decode
 });

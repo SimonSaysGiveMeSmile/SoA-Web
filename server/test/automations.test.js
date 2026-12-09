@@ -1,3 +1,6 @@
+// Raw-ring semantics: these tests assert exact bytes, so the rendered history
+// (tabHistory.js) is disabled here; tabHistory.test.js covers that path.
+process.env.SOA_WEB_HISTORY_LINES = '0';
 // The automations switchboard (MANAGER widget backend) + attribution divider.
 // 2026-08-27: automated/remote input rendered exactly like local typing and the
 // only controls were env vars scattered across the launchd plist — these tests

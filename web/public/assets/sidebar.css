@@ -6,7 +6,7 @@
 .stage.no-context { grid-template-columns: var(--soa-sidebar-w, 256px) 1fr; grid-template-areas: 'sidebar terms' 'status status'; }
 .stage.no-sidebar.no-context { grid-template-columns: 1fr; grid-template-areas: 'terms' 'status'; }
 .terms { grid-area: terms; }
-.sidebar { grid-area: sidebar; border-right: 1px solid var(--soa-line); border-left: none; background: var(--soa-bg-panel); padding: 10px; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; }
+.sidebar { grid-area: sidebar; border: 0 solid var(--soa-line); border-right-width: 1px; background: var(--soa-bg-panel); padding: 10px; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; }
 .stage.no-sidebar .sidebar { display: none; }
 .status-bar { grid-area: status; }
 
@@ -27,7 +27,8 @@
 .bar { height: 4px; background: var(--soa-line-soft); margin-top: 6px; overflow: hidden; }
 .bar-fill { display: block; height: 100%; background: var(--soa-accent); transition: width 0.5s ease; }
 
-/* Usage summary: session outside, weekly inside; one shared gauge per provider. */
+/* Usage summary: weekly outside (the primary window), session inside while a
+   provider still reports one; one shared gauge per provider. */
 .usage-dials { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
 .usage-card {
   min-width: 0; position: relative; padding: 12px 10px;
@@ -78,7 +79,17 @@
 .usage-ring .ring.none .proj { visibility: hidden; }
 /* Both arcs sweep up from empty on first paint. Landing the inner one a beat
    later makes the pair resolve as a single gauge instead of two racing bars. */
-.usage-ring .ring.weekly .val { transition-delay: .14s; }
+.usage-ring .ring[data-ring="session"] .val { transition-delay: .14s; }
+/* Session window retired (no 5-hour limit): the card is the weekly ring alone —
+   no empty inner track, no 5h row — and the reading sits larger in the middle.
+   The outer ring's clear radius (44 - 3) leaves ~82% of the gauge free. */
+.usage-gauge[data-layout="single"] .ring[data-ring="session"],
+.usage-gauge[data-layout="single"] .usage-metric[data-window="session"],
+.usage-quota-row[hidden], .usage-cost-cell[hidden] { display: none; }
+.usage-gauge[data-layout="single"] .usage-legend { inset: 24%; }
+.usage-gauge[data-layout="single"] .usage-metric { flex-direction: column; align-items: center; justify-content: center; gap: 3px; text-align: center; }
+:root .usage-gauge[data-layout="single"] .usage-card-big { font-size: 17px; }
+:root[data-ui] .usage-gauge[data-layout="single"] .usage-card-big { font-size: clamp(11px, 17cqi, 17px); }
 /* At 95% the quota is about to stop the work. Colour alone carries that only
    for people who can separate this red from the yellow below it. */
 @keyframes soa-ring-crit { 0%, 100% { opacity: 1; } 50% { opacity: .58; } }
@@ -121,7 +132,7 @@
 .usage-drive-cost:not([data-cost="single"]) .usage-cost-single { display: none; }
 
 /* Compact quota overview. Keep the providers side by side in every pack;
-   color-linked readings identify the outer session and inner weekly rings. */
+   color-linked readings identify the outer weekly and inner session rings. */
 :root[data-ui] .usage-dials { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0; align-items: stretch; }
 :root[data-ui] .usage-dials.solo { grid-template-columns: minmax(0, 1fr); }
 :root[data-ui] .usage-card:not([hidden]) {
@@ -184,7 +195,7 @@
 [data-ui="minimal"] .usage-card.open::after { background: var(--soa-bg-panel); }
 @media (prefers-reduced-motion: reduce) {
   .usage-ring .val, .usage-burn-chart rect, .usage-detail, .usage-card, .usage-chevron { transition: none; }
-  .usage-ring .ring.weekly .val { transition-delay: 0s; }
+  .usage-ring .ring[data-ring="session"] .val { transition-delay: 0s; }
   .usage-ring .proj { transition: none; }
   .usage-ring .ring.crit .val { animation: none; }
   .usage-live { animation: none; }
@@ -275,6 +286,10 @@
 .mqr-pw-actions { display: flex; gap: 6px; margin-top: 6px; }
 .mqr-pw-err { flex: 1 0 100%; color: var(--soa-red); font-size: 9px; letter-spacing: 0.06em; padding-top: 6px; }
 .mqr-pw-err[hidden] { display: none; }
+.mqr-pw-reveal { flex: 1 1 100%; display: flex; align-items: center; gap: 6px; padding: 2px 0; background: none; border: 0; color: inherit; font: inherit; letter-spacing: inherit; text-align: left; cursor: pointer; }
+.mqr-pw-reveal:focus-visible { outline: 1px solid var(--soa-accent); outline-offset: 2px; }
+.mqr-pw-chev { flex: 0 0 auto; color: var(--soa-accent-dim); }
+.mqr-pw-remote { flex: 1 0 100%; margin: 0; }
 
 /* ── Listening ports, inside the NETWORK widget ──────────────────────
    The count used to be the headline, in display type, above a cloud of every
@@ -442,6 +457,28 @@
     color: var(--soa-accent);
     background: rgba(var(--soa-accent-rgb), 0.05);
 }
+
+/* ── Merged cards (CompositeWidget): one card, collapsible sections ──── */
+.widget-composite > .widget-body { padding: 0; gap: 0; }
+.widget-sec-slot { min-width: 0; }
+.widget-sec-slot + .widget-sec-slot { border-top: 1px solid var(--soa-line-soft); }
+.widget-sec { display: flex; flex-direction: column; min-width: 0; }
+.widget-sec-head { display: flex; align-items: center; gap: 6px; padding-right: 10px; }
+.widget-sec-h { flex: 1 1 auto; display: flex; align-items: center; gap: 6px; min-width: 0; min-height: 26px; padding: 4px 0 4px 10px; border: 0; background: transparent; color: var(--soa-accent-dim); font-family: var(--font-mono); font-size: 9px; letter-spacing: .22em; text-transform: uppercase; text-align: left; cursor: pointer; }
+.widget-sec-h::before { content: '\25be'; flex: none; width: 9px; font-size: 9px; letter-spacing: 0; transition: transform .15s; }
+.widget-sec-h[aria-expanded="false"]::before { transform: rotate(-90deg); }
+.widget-sec-h:hover { color: var(--soa-accent); }
+.widget-sec-h:focus-visible { outline: 1px solid var(--soa-accent); outline-offset: -1px; }
+.widget-sec-n { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.widget-sec > .widget-body { padding-top: 2px; }
+.widget-sec-info { border-top: 1px solid var(--soa-line-soft); }
+@media (prefers-reduced-motion: reduce) { .widget-sec-h::before { transition: none; } }
+
+/* ── PERMISSIONS (m/permissions.js; base styles in m/permissions.css) ──── */
+.perm-widget .widget-body { gap: 0; }
+.perm-head-chip { font-size: 9px; padding: 0 6px; line-height: 1.5; letter-spacing: 0; }
+.perm-widget .perm-group-t { font-size: 9px; letter-spacing: .2em; }
+.perm-widget .perm-group-t::before { width: 9px; }
 
 /* ── CONTRIBUTE (public repo) ──────────────────────────────────────────── */
 .contrib-link {
@@ -645,7 +682,9 @@
     grid-area: context;
     /* Anchor for the width grip that rides the panel's left border. */
     position: relative;
-    border-left: 1px solid var(--soa-line);
+    /* Widths, not shorthands, carry the side: swapping panels moves the 1px to
+       the other edge without overriding a pack's border colour or its border: 0. */
+    border: 0 solid var(--soa-line); border-left-width: 1px;
     background: var(--soa-bg-panel);
     display: flex; flex-direction: column;
     /* With every band holding a floor, the column can exceed the panel — so the
@@ -859,17 +898,102 @@
 .ctx-fact-v { color: var(--soa-fg); min-width: 0; overflow: hidden;
     text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; }
 
-/* ARTIFACTS: one line per published thing, newest first. The row is the link —
-   a whole-row target beats a small anchor at this type size. */
+/* ARTIFACTS: one line per artifact the session recorded, newest first. The
+   title is the link — a wide target beats a small anchor at this type size —
+   and COPY sits at the end, shown on hover/focus so the column stays a list. */
+.ctx-arts-hr { display: inline-flex; align-items: baseline; gap: 8px; }
+.ctx-arts-n { font-variant-numeric: tabular-nums; }
+.ctx-arts-all {
+    appearance: none; background: none; border: 0; padding: 0 0 0 2px; cursor: pointer;
+    font: inherit; letter-spacing: 0.16em; color: var(--soa-accent-dim);
+    transition: color 120ms ease;
+}
+.ctx-arts-all:hover { color: var(--soa-accent); }
+.ctx-arts-all:focus-visible { outline: 1px solid var(--soa-accent); outline-offset: 2px; color: var(--soa-accent); }
 .ctx-arts { padding: 2px 6px 8px 12px; display: flex; flex-direction: column; gap: 1px;
     min-height: 52px; max-height: min(24vh, 200px); overflow-y: auto; }
-.ctx-art { display: grid; grid-template-columns: 1fr auto; gap: 8px; align-items: baseline;
-    padding: 2px 6px 2px 0; font-family: var(--font-mono); font-size: 10.5px;
-    color: var(--soa-fg); text-decoration: none; border-left: 2px solid transparent; }
-.ctx-art:hover { color: var(--soa-accent); border-left-color: var(--soa-accent); }
-.ctx-art:focus-visible { outline: 1px solid var(--soa-accent); outline-offset: 1px; }
+/* A band the user dragged taller keeps the list filling it. */
+.ctx-band-arts[style*="flex"] .ctx-arts { max-height: none; flex: 1 1 auto; }
+.ctx-art { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 6px; align-items: baseline;
+    padding: 2px 0 2px 0; font-family: var(--font-mono); font-size: 10.5px;
+    color: var(--soa-fg); border-left: 2px solid transparent; }
+.ctx-art:hover { border-left-color: var(--soa-accent); }
+.ctx-art-a { display: flex; align-items: baseline; gap: 6px; min-width: 0; padding-left: 2px;
+    color: inherit; text-decoration: none; }
+.ctx-art-a:hover { color: var(--soa-accent); }
+.ctx-art-a:focus-visible { outline: 1px solid var(--soa-accent); outline-offset: 1px; color: var(--soa-accent); }
 .ctx-art-x { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ctx-art-t { font-size: 8.5px; color: var(--soa-accent-dim); opacity: 0.7; }
+.ctx-art-t { font-size: 8.5px; color: var(--soa-accent-dim); opacity: 0.7; font-variant-numeric: tabular-nums; }
+/* Only for something other than "published": an opened, registered or merely
+   mentioned artifact says so; the common case carries no badge at all. */
+.ctx-art-k {
+    flex: 0 0 auto; font-family: var(--font-mono); font-size: 8px; letter-spacing: 0.08em;
+    padding: 0 4px; border-radius: 2px; line-height: 1.5;
+    color: var(--soa-accent-dim); background: rgba(var(--soa-accent-rgb), 0.1);
+}
+.ctx-art-copy {
+    appearance: none; background: transparent; cursor: pointer;
+    border: 1px solid var(--soa-line-soft); border-radius: 2px;
+    padding: 0 5px; font-family: var(--font-mono); font-size: 8px; line-height: 1.6;
+    letter-spacing: 0.12em; color: var(--soa-accent-dim);
+    opacity: 0; transition: opacity 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+.ctx-art:hover .ctx-art-copy, .ctx-lib-row:hover .ctx-art-copy, .ctx-art-copy:focus-visible,
+.ctx-art:focus-within .ctx-art-copy, .ctx-lib-row:focus-within .ctx-art-copy { opacity: 1; }
+.ctx-art-copy:hover { color: var(--soa-accent); border-color: var(--soa-accent-dim); }
+.ctx-art-copy:focus-visible { outline: 1px solid var(--soa-accent); outline-offset: 1px; color: var(--soa-accent); }
+/* Nothing hovers on a touch screen: the button is always there. */
+@media (hover: none) { .ctx-art-copy { opacity: 1; } }
+
+/* ── LIBRARY — every artifact on this machine ───────────────────────────
+   A drill-in of CANVAS, built from the NOTES list's parts: the bar with its
+   Back, a search field, scope chips, then a list grouped by day. */
+.ctx-mode-lib { overflow: hidden; }
+.ctx-lib-bar { padding: 8px 12px 6px; }
+.ctx-lib-h { font-family: var(--font-mono); font-size: 9px; letter-spacing: 0.22em;
+    color: var(--soa-accent-dim); margin-left: auto; }
+.ctx-lib-tools { display: flex; flex-direction: column; gap: 6px; padding: 8px 12px;
+    border-bottom: 1px solid var(--soa-line-soft); flex: 0 0 auto; }
+.ctx-lib-q { width: 100%; box-sizing: border-box; padding: 5px 7px; font-size: 10.5px; }
+.ctx-lib-q:focus-visible { box-shadow: 0 0 0 1px var(--soa-accent); }
+.ctx-lib-chips { display: flex; flex-wrap: wrap; gap: 5px; }
+.ctx-lib-chip {
+    appearance: none; background: transparent; cursor: pointer;
+    border: 1px solid var(--soa-line-soft); border-radius: 99px;
+    padding: 2px 9px; font-family: var(--font-mono); font-size: 9px; letter-spacing: 0.06em;
+    color: var(--soa-accent-dim); transition: color 120ms ease, border-color 120ms ease, background-color 120ms ease;
+}
+.ctx-lib-chip:hover:not(:disabled) { color: var(--soa-accent); border-color: var(--soa-accent-dim); }
+.ctx-lib-chip[aria-pressed="true"] { color: var(--soa-accent); border-color: var(--soa-accent);
+    background: rgba(var(--soa-accent-rgb), 0.1); }
+.ctx-lib-chip:focus-visible { outline: 1px solid var(--soa-accent); outline-offset: 2px; }
+.ctx-lib-chip:disabled { opacity: 0.45; cursor: default; }
+.ctx-lib-status { margin: 0; padding: 4px 12px 0; font-family: var(--font-mono); font-size: 9px;
+    color: var(--soa-accent-dim); opacity: 0.8; }
+.ctx-lib-status:empty { display: none; }
+.ctx-lib-empty { padding: 12px; line-height: 1.6; overflow-wrap: anywhere; }
+.ctx-lib-day {
+    margin: 0; padding: 9px 12px 3px; font-family: var(--font-mono); font-size: 8.5px;
+    font-weight: normal; letter-spacing: 0.2em; text-transform: uppercase;
+    color: var(--soa-accent-dim); background: var(--soa-bg-panel);
+    position: sticky; top: 0; z-index: 1;
+}
+.ctx-lib-row {
+    display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: center;
+    padding: 5px 12px 5px 10px; border-left: 2px solid transparent;
+    border-bottom: 1px solid var(--soa-line-soft); transition: background-color 120ms ease;
+}
+.ctx-lib-row:hover { background: rgba(var(--soa-accent-rgb), 0.05); border-left-color: var(--soa-accent-dim); }
+.ctx-lib-row.deleted { opacity: 0.55; }
+.ctx-lib-a { display: flex; flex-direction: column; gap: 2px; min-width: 0; color: var(--soa-fg); text-decoration: none; }
+.ctx-lib-a:hover .ctx-lib-x { color: var(--soa-accent); }
+.ctx-lib-a:focus-visible { outline: 1px solid var(--soa-accent); outline-offset: 2px; }
+.ctx-lib-t { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+.ctx-lib-x { font-family: var(--font-display); font-size: 11px; min-width: 0;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ctx-lib-row.deleted .ctx-lib-x { text-decoration: line-through; }
+.ctx-lib-m { font-family: var(--font-mono); font-size: 8.5px; color: var(--soa-accent-dim);
+    opacity: 0.75; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .ctx-steps { padding: 2px 12px 4px; display: flex; flex-direction: column; gap: 1px;
     min-height: 56px; max-height: min(30vh, 260px); overflow-y: auto; }
@@ -935,8 +1059,34 @@ body.ctx-resizing * { cursor: inherit !important; }
         box-shadow: -8px 0 24px rgba(0, 0, 0, 0.28); }
     .ctx-pull { right: min(var(--soa-ctx-w, 256px), 86vw); }
     .stage.no-context .ctx-pull { right: 0; }
+    /* Windows 11 leaves its panes transparent over the Mica painted on .stage.
+       As an overlay the canvas sits on the TERMINAL instead, whose text showed
+       through every row, so here it takes the pack's layer fill. */
+    :root[data-ui="windows11"] .context-panel { background: var(--soa-bg-panel); }
+    /* Liquid's panel fill is a 4% glass meant for a quiet backdrop; over the
+       terminal it is the same see-through problem, so the overlay frosts. */
+    :root[data-ui="liquid"] .context-panel {
+        background: color-mix(in srgb, var(--soa-bg) 88%, transparent);
+        -webkit-backdrop-filter: blur(18px) saturate(1.3); backdrop-filter: blur(18px) saturate(1.3);
+    }
     .stage { grid-template-columns: var(--soa-sidebar-w, 256px) 1fr; grid-template-areas: 'sidebar terms' 'status status'; }
     .stage.no-sidebar { grid-template-columns: 1fr; grid-template-areas: 'terms' 'status'; }
+}
+
+/* The block above re-adds the sidebar column and comes after the phone rules,
+   so at phone width the open sidebar left a 256px empty column beside its own
+   slide-over. Below 768px the stage is one terminal column in every state. */
+@media (max-width: 768px) {
+    .stage, .stage.no-sidebar, .stage.no-context, .stage.no-sidebar.no-context { grid-template-columns: 1fr; grid-template-areas: 'terms' 'status'; }
+    /* Liquid paints its sidebar transparent (a column over a quiet ground). As
+       the slide-over it sits on the terminal and the scrim, which showed through
+       it, so it read as lying under the dim. Phones get no per-surface filters
+       in this pack, so the slide-over takes a solid fill instead of frost. */
+    :root[data-ui="liquid"] .stage .sidebar { background: var(--soa-bg); }
+    /* Windows 11 leaves the sidebar transparent over the Mica on .stage: the
+       same see-through slide-over, so it takes the layer fill as the context
+       overlay does above. */
+    :root[data-ui="windows11"] .stage .sidebar { background: var(--soa-bg-panel); }
 }
 
 /* The pull handle is the ONLY control for the canvas (the topbar CTX button was
@@ -1338,3 +1488,185 @@ body.ctx-resizing * { cursor: inherit !important; }
 .acct-toggle { margin-top: 6px; }
 .acct-note { color: var(--soa-accent-dim); white-space: normal; line-height: 1.4; margin-top: 6px; }
 .acct-err { flex-basis: auto; }
+
+/* ── Usage accounts (2026-11-03): the classic dials, one per visible account.
+   The shared account view only contributes the toolbar and the account list
+   here; it keeps its own cards for the phone sheet. */
+[data-usage-status] .quota-accounts { margin: 0 0 8px; }
+[data-usage-status] .quota-accounts .qa-toolbar { margin: 0; gap: 6px; font-size: 10px; letter-spacing: .06em; }
+[data-usage-status] .quota-accounts .qa-toolbar > button {
+  min-height: 22px; padding: 2px 8px; border-radius: 4px; font-size: 10px;
+  color: var(--soa-accent-dim); border-color: var(--soa-line-soft);
+}
+[data-usage-status] .quota-accounts .qa-toolbar > button:hover:not(:disabled) { color: var(--soa-fg); }
+[data-usage-status] .quota-accounts .qa-manager { margin: 8px 0 0; }
+[data-usage-status] .quota-accounts .qa-empty { margin-top: 8px; width: 100%; }
+.usage-dials > .usage-card[hidden] { display: none; }
+/* Two per row, like the local pair; a lone card on the last row stays half width. */
+:root[data-ui] .usage-dials > .usage-card:nth-child(n+3) { border-top: 1px solid var(--soa-line-soft); }
+.usage-card .usage-card-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.usage-card[data-account-state="paused"] .usage-gauge,
+.usage-card[data-account-state="paused"] .usage-drive { opacity: .45; }
+/* A saved account's details are its own quota rows only — the local token
+   and cost collectors describe this Mac's CLI accounts, not that login. */
+.usage-detail[data-scope="account"] .usage-detail-in > :not(.usage-status):not(.usage-quota-details) { display: none !important; }
+/* Burn and cost come from this Mac's CLI records, so a saved account shows
+   only what its own login reports: the rings, the reset and Range. */
+.usage-card[data-account="saved"] .usage-drive-burn,
+.usage-card[data-account="saved"] .usage-drive-cost { display: none !important; }
+
+/* Hover hint (2026-11-03): a usage card expands on click, so on a real
+   pointer it answers the hover — the gauge lifts a touch, the rings brighten
+   and the chevron nudges toward the details twice. Touch screens never see
+   it (no hover), and reduced motion keeps only the colour change. */
+@media (hover: hover) and (pointer: fine) {
+  .usage-card .usage-gauge { transition: transform .24s cubic-bezier(.2, .8, .2, 1); }
+  .usage-card .usage-ring { transition: filter .24s ease; }
+  .usage-card:is(:hover, :focus-visible) .usage-gauge { transform: scale(1.035); }
+  .usage-card:is(:hover, :focus-visible) .usage-ring { filter: brightness(1.15) drop-shadow(0 0 4px rgba(var(--soa-accent-rgb), .35)); }
+  .usage-card:is(:hover, :focus-visible) .usage-chevron { color: var(--soa-accent); }
+  .usage-card:not(.open):is(:hover, :focus-visible) .usage-chevron { animation: usage-chevron-hint .9s ease-in-out 2; }
+  .usage-card:active .usage-gauge { transform: scale(.985); transition-duration: .08s; }
+}
+@keyframes usage-chevron-hint { 0%, 100% { transform: translateX(0); } 50% { transform: translateX(3px); } }
+@media (prefers-reduced-motion: reduce) {
+  .usage-card .usage-gauge { transition: none; transform: none !important; }
+  .usage-card .usage-chevron { animation: none !important; }
+}
+@media (forced-colors: active) { .usage-card .usage-ring { filter: none !important; } }
+
+/* ── Swapped side panels ────────────────────────────────────────────────
+   <html data-sides="swapped"> (⋯ MORE → Swap side panels, Ctrl+Shift+\) mirrors
+   the stage: the context and code panel on the left, the sidebar on the right.
+   Set pre-paint from localStorage, so a reload never flashes the default.
+   Every state is spelled out because the prefix raises specificity above the
+   unprefixed state rules, including the media-query ones further up. */
+:root[data-sides="swapped"] .stage { grid-template-columns: var(--soa-ctx-w, 256px) 1fr var(--soa-sidebar-w, 256px); grid-template-areas: 'context terms sidebar' 'status status status'; }
+:root[data-sides="swapped"] .stage.no-sidebar { grid-template-columns: var(--soa-ctx-w, 256px) 1fr; grid-template-areas: 'context terms' 'status status'; }
+:root[data-sides="swapped"] .stage.no-context { grid-template-columns: 1fr var(--soa-sidebar-w, 256px); grid-template-areas: 'terms sidebar' 'status status'; }
+:root[data-sides="swapped"] .stage.no-sidebar.no-context { grid-template-columns: 1fr; grid-template-areas: 'terms' 'status'; }
+/* Widths only: packs keep their border colours (classic, dos) and their
+   border: 0 (neumorphism); liquid's and minimal's border-right is outranked. */
+:root[data-sides="swapped"] .sidebar { border-right-width: 0; border-left-width: 1px; }
+:root[data-sides="swapped"] .context-panel { border-left-width: 0; border-right-width: 1px; }
+/* The width grip rides the panel's inner edge, now its right one. */
+:root[data-sides="swapped"] .ctx-grip-w { left: auto; right: -4px; }
+/* The pull tab rides the panel's outer edge and parks at the LEFT viewport
+   edge when the panel is closed; its rail, corners and glow flip with it. */
+:root[data-sides="swapped"] .ctx-pull {
+    right: auto; left: var(--soa-ctx-w, 256px);
+    border-right: 1px solid var(--soa-line); border-left: none;
+    border-radius: 0 4px 4px 0;
+    transition: left 160ms ease, color 160ms ease, background-color 160ms ease,
+                border-color 160ms ease, box-shadow 160ms ease;
+}
+:root[data-sides="swapped"] .stage.no-context .ctx-pull { left: 0; }
+:root[data-sides="swapped"] .ctx-pull::before { right: auto; left: 0; border-radius: 0 2px 2px 0; }
+:root[data-sides="swapped"] .ctx-pull:hover,
+:root[data-sides="swapped"] .ctx-pull:focus-visible,
+:root[data-sides="swapped"] .ctx-pull:active { border-color: var(--soa-accent-dim); }
+/* :where keeps this at the base rule's weight, so packs that restyle the hover
+   glow (liquid's rim, minimal's none) still win. */
+:where(:root[data-sides="swapped"]) .ctx-pull:hover,
+:where(:root[data-sides="swapped"]) .ctx-pull:focus-visible { box-shadow: 5px 0 16px rgba(var(--soa-accent-rgb), 0.14); }
+/* The chevron still points the way the panel will travel: left to close. */
+:root[data-sides="swapped"] .ctx-pull-chev::before { content: '\2039'; }
+:root[data-sides="swapped"] .stage.no-context .ctx-pull-chev::before { content: '\203A'; }
+
+@media (max-width: 1100px) {
+    :root[data-sides="swapped"] .stage,
+    :root[data-sides="swapped"] .stage.no-context { grid-template-columns: 1fr var(--soa-sidebar-w, 256px); grid-template-areas: 'terms sidebar' 'status status'; }
+    :root[data-sides="swapped"] .stage.no-sidebar,
+    :root[data-sides="swapped"] .stage.no-sidebar.no-context { grid-template-columns: 1fr; grid-template-areas: 'terms' 'status'; }
+    :root[data-sides="swapped"] .context-panel { right: auto; left: 0; box-shadow: 8px 0 24px rgba(0, 0, 0, 0.28); }
+    :root[data-sides="swapped"] .ctx-pull { left: min(var(--soa-ctx-w, 256px), 86vw); }
+    :root[data-sides="swapped"] .stage.no-context .ctx-pull { left: 0; }
+}
+
+@media (max-width: 768px) {
+    :root[data-sides="swapped"] .stage,
+    :root[data-sides="swapped"] .stage.no-sidebar,
+    :root[data-sides="swapped"] .stage.no-context,
+    :root[data-sides="swapped"] .stage.no-sidebar.no-context { grid-template-columns: 1fr; grid-template-areas: 'terms' 'status'; }
+    /* The slide-over comes in from the right edge instead. */
+    :root[data-sides="swapped"] .stage .sidebar { left: auto; right: 0; transform: translateX(100%); }
+    :root[data-sides="swapped"] .stage:not(.no-sidebar) .sidebar { transform: translateX(0); }
+}
+
+/* ── Both panels on the left ────────────────────────────────────────────
+   <html data-sides="left"> (⋯ MORE → Panel layout) keeps the sidebar as the
+   outermost panel and seats the context and code panel beside it, between the
+   sidebar and the terminal. The panel opens, closes, resizes and overlays
+   exactly as it does on the right, mirrored: its inner edge (grip, pull tab,
+   shadow) faces the terminal. --soa-ctx-left is where the panel starts — the
+   sidebar's width, or 0 with the sidebar hidden — so the pull tab can follow it.
+   Every state is spelled out for the same specificity reason as above. */
+:root[data-sides="left"] .stage { --soa-ctx-left: var(--soa-sidebar-w, 256px); grid-template-columns: var(--soa-sidebar-w, 256px) var(--soa-ctx-w, 256px) 1fr; grid-template-areas: 'sidebar context terms' 'status status status'; }
+:root[data-sides="left"] .stage.no-sidebar { --soa-ctx-left: 0px; grid-template-columns: var(--soa-ctx-w, 256px) 1fr; grid-template-areas: 'context terms' 'status status'; }
+:root[data-sides="left"] .stage.no-context { grid-template-columns: var(--soa-sidebar-w, 256px) 1fr; grid-template-areas: 'sidebar terms' 'status status'; }
+:root[data-sides="left"] .stage.no-sidebar.no-context { grid-template-columns: 1fr; grid-template-areas: 'terms' 'status'; }
+/* The sidebar keeps its own border-right; the panel moves its 1px to the
+   terminal side, so the sidebar/panel seam stays a single line. */
+:root[data-sides="left"] .context-panel { border-left-width: 0; border-right-width: 1px; }
+:root[data-sides="left"] .ctx-grip-w { left: auto; right: -4px; }
+/* The pull tab rides the panel's terminal-side edge and, closed, parks on the
+   sidebar's edge (or the viewport's, with the sidebar hidden). */
+:root[data-sides="left"] .ctx-pull {
+    right: auto; left: calc(var(--soa-ctx-left, 0px) + var(--soa-ctx-w, 256px));
+    border-right: 1px solid var(--soa-line); border-left: none;
+    border-radius: 0 4px 4px 0;
+    transition: left 160ms ease, color 160ms ease, background-color 160ms ease,
+                border-color 160ms ease, box-shadow 160ms ease;
+}
+:root[data-sides="left"] .stage.no-context .ctx-pull { left: var(--soa-ctx-left, 0px); }
+:root[data-sides="left"] .ctx-pull::before { right: auto; left: 0; border-radius: 0 2px 2px 0; }
+:root[data-sides="left"] .ctx-pull:hover,
+:root[data-sides="left"] .ctx-pull:focus-visible,
+:root[data-sides="left"] .ctx-pull:active { border-color: var(--soa-accent-dim); }
+:where(:root[data-sides="left"]) .ctx-pull:hover,
+:where(:root[data-sides="left"]) .ctx-pull:focus-visible { box-shadow: 5px 0 16px rgba(var(--soa-accent-rgb), 0.14); }
+:root[data-sides="left"] .ctx-pull-chev::before { content: '\2039'; }
+:root[data-sides="left"] .stage.no-context .ctx-pull-chev::before { content: '\203A'; }
+
+@media (max-width: 1100px) {
+    /* The panel overlays the terminal from the sidebar's edge; --soa-ctx-span
+       is its overlay width, capped so the terminal always shows past it. */
+    :root[data-sides="left"] .stage { --soa-ctx-span: min(var(--soa-ctx-w, 256px), calc(86vw - var(--soa-sidebar-w, 256px))); }
+    :root[data-sides="left"] .stage.no-sidebar { --soa-ctx-span: min(var(--soa-ctx-w, 256px), 86vw); }
+    :root[data-sides="left"] .stage,
+    :root[data-sides="left"] .stage.no-context { grid-template-columns: var(--soa-sidebar-w, 256px) 1fr; grid-template-areas: 'sidebar terms' 'status status'; }
+    :root[data-sides="left"] .stage.no-sidebar,
+    :root[data-sides="left"] .stage.no-sidebar.no-context { grid-template-columns: 1fr; grid-template-areas: 'terms' 'status'; }
+    :root[data-sides="left"] .context-panel { right: auto; left: var(--soa-ctx-left, 0px); width: var(--soa-ctx-span); box-shadow: 8px 0 24px rgba(0, 0, 0, 0.28); }
+    :root[data-sides="left"] .ctx-pull { left: calc(var(--soa-ctx-left, 0px) + var(--soa-ctx-span)); }
+    :root[data-sides="left"] .stage.no-context .ctx-pull { left: var(--soa-ctx-left, 0px); }
+}
+
+@media (max-width: 768px) {
+    /* The sidebar is the standard slide-over from the left; the panel overlays
+       from the viewport edge, above it, and the closed tab waits on the
+       slide-over's edge while that is open. */
+    :root[data-sides="left"] .stage,
+    :root[data-sides="left"] .stage.no-sidebar,
+    :root[data-sides="left"] .stage.no-context,
+    :root[data-sides="left"] .stage.no-sidebar.no-context { grid-template-columns: 1fr; grid-template-areas: 'terms' 'status'; --soa-ctx-span: min(var(--soa-ctx-w, 256px), 86vw); }
+    :root[data-sides="left"] .stage { --soa-ctx-left: min(256px, 86vw); }
+    :root[data-sides="left"] .stage.no-sidebar { --soa-ctx-left: 0px; }
+    :root[data-sides="left"] .context-panel { left: 0; z-index: 6; }
+    :root[data-sides="left"] .ctx-pull { left: var(--soa-ctx-span); }
+}
+
+/* PERMISSIONS card folds to its header (perms-settings-20261121). The title
+   becomes the fold button; the attention chip stays in the header. */
+.widget-fold { flex: 1 1 auto; display: flex; align-items: center; gap: 6px; min-width: 0; padding: 0; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.widget-fold::before { content: '\25be'; flex: none; width: 9px; font-size: 9px; letter-spacing: 0; color: var(--soa-accent-dim); transition: transform .15s; }
+.widget-fold[aria-expanded="false"]::before { transform: rotate(-90deg); }
+.widget-fold:hover .widget-title { color: var(--soa-accent); }
+.widget-fold:focus-visible { outline: 2px solid var(--soa-accent); outline-offset: 2px; border-radius: 3px; }
+.widget.folded > .widget-h { border-bottom-color: transparent; }
+.widget.folded > .widget-body, .widget.folded > .widget-info { display: none !important; }
+@media (prefers-reduced-motion: reduce) { .widget-fold::before { transition: none; } }
+
+/* Settings → PERMISSIONS: the same panel, given room to breathe. */
+.settings-perms .settings-hint { margin: 0 0 10px; font-size: 12px; line-height: 1.45; opacity: .8; }
+.settings-perms-host { max-height: 60vh; overflow: auto; }

@@ -50,6 +50,11 @@ function _norm(list) {
             cwd: t.cwd,
             title: (t.userRenamed || t.renamed) && t.title ? String(t.title).slice(0, 64) : (t.title ? String(t.title).slice(0, 64) : null),
             userRenamed: !!(t.userRenamed || t.renamed),
+            // Identity, when the source recorded it (tabs.json, lastgood, the
+            // fleet snapshots since 2026-11-16). With it a restore reopens the
+            // tab's OWN conversation in the RIGHT agent instead of guessing.
+            agent: t.agent === 'codex' || t.agent === 'claude' ? t.agent : null,
+            sessionId: typeof t.sessionId === 'string' && SAFE_ID.test(t.sessionId) ? t.sessionId : null,
         });
         if (out.length >= MAX_TABS) break;
     }
@@ -149,29 +154,67 @@ function restoreFleet(session, opts = {}) {
 
     // Multiset of live cwds: each live tab consumes one saved entry, so a project
     // with three tabs still restores the two that are missing.
-    const live = new Map();
+    // Identity first: a saved entry whose conversation a live tab already holds
+    // is open, whatever its cwd. Live tabs with no known id fall back to the
+    // cwd multiset, so a not-yet-stamped tab is never opened twice.
+    const liveIds = new Set();
+    const live = new Map();      // cwd -> live tabs not accounted for by id
     for (const id of session.tabMgr.order) {
         const t = session.tabMgr.tabs.get(id);
-        if (t && t.cwd) live.set(t.cwd, (live.get(t.cwd) || 0) + 1);
+        if (!t || !t.cwd) continue;
+        if (t.sessionId) liveIds.add(t.sessionId);
+        live.set(t.cwd, (live.get(t.cwd) || 0) + 1);
+    }
+    const savedIds = new Set(src.tabs.map(e => e.sessionId).filter(Boolean));
+    // A live tab whose id matches some saved entry is consumed by THAT entry,
+    // not by an anonymous sibling on the same cwd.
+    for (const id of session.tabMgr.order) {
+        const t = session.tabMgr.tabs.get(id);
+        if (t && t.cwd && t.sessionId && savedIds.has(t.sessionId)) live.set(t.cwd, live.get(t.cwd) - 1);
+    }
+    // ...and a live tab with a DIFFERENT known id is some other conversation:
+    // it must not swallow a saved entry that has an id of its own.
+    const liveUnknown = new Map();
+    for (const id of session.tabMgr.order) {
+        const t = session.tabMgr.tabs.get(id);
+        if (t && t.cwd && !t.sessionId) liveUnknown.set(t.cwd, (liveUnknown.get(t.cwd) || 0) + 1);
     }
 
     const plan = [];
     const skipped = [];
+    const seenIds = new Set();
     for (const entry of src.tabs) {
         if (!fs.existsSync(entry.cwd)) { skipped.push({ ...entry, why: 'missing dir' }); continue; }
+        if (entry.sessionId) {
+            if (liveIds.has(entry.sessionId)) { skipped.push({ ...entry, why: 'already open' }); continue; }
+            if (seenIds.has(entry.sessionId)) { entry.sessionId = null; }   // duplicate in the source: identity unknown
+            else {
+                const unk = liveUnknown.get(entry.cwd) || 0;
+                if (unk > 0) {
+                    liveUnknown.set(entry.cwd, unk - 1);
+                    live.set(entry.cwd, Math.max(0, (live.get(entry.cwd) || 0) - 1));
+                    skipped.push({ ...entry, why: 'already open (unidentified live tab)' });
+                    continue;
+                }
+                seenIds.add(entry.sessionId);
+                plan.push(entry);
+                continue;
+            }
+        }
         const have = live.get(entry.cwd) || 0;
         if (have > 0) { live.set(entry.cwd, have - 1); skipped.push({ ...entry, why: 'already open' }); continue; }
         plan.push(entry);
     }
 
-    // Hand out distinct transcripts to tabs sharing a cwd, newest first.
-    const sessions = resume ? recentSessionsByCwd(plan.map(t => t.cwd)) : new Map();
-    const taken = new Map();
-    for (const entry of plan) {
-        const list = sessions.get(entry.cwd) || [];
-        const i = taken.get(entry.cwd) || 0;
-        taken.set(entry.cwd, i + 1);
-        entry.sessionId = list[i] ? list[i].sessionId : null;
+    // Entries without a recorded id get distinct transcripts, newest first,
+    // never one a live tab or another planned entry already owns.
+    const owned = new Set([...liveIds, ...plan.map(e => e.sessionId).filter(Boolean)]);
+    const needs = plan.filter(e => !e.sessionId);
+    const sessions = resume && needs.length ? recentSessionsByCwd(needs.map(t => t.cwd)) : new Map();
+    for (const entry of needs) {
+        const list = (sessions.get(entry.cwd) || []).filter(x => !owned.has(x.sessionId));
+        entry.sessionId = list.length ? list[0].sessionId : null;
+        if (entry.sessionId) owned.add(entry.sessionId);
     }
 
     if (dryRun) return { ok: true, from: src.from, dryRun: true, opened: plan, skipped };
@@ -192,17 +235,17 @@ function restoreFleet(session, opts = {}) {
             continue;
         }
         if (!tab) { skipped.push({ ...entry, why: 'open returned nothing' }); continue; }
-        opened.push({ id: tab.id, title: tab.title, cwd: entry.cwd, sessionId: entry.sessionId || null });
+        opened.push({ id: tab.id, title: tab.title, cwd: entry.cwd, agent: entry.agent || null, sessionId: entry.sessionId || null });
     }
 
     if (resume) {
-        opened.forEach(({ id, cwd, sessionId }, n) => {
+        opened.forEach(({ id, cwd, agent, sessionId }, n) => {
             setTimeout(() => {
                 const tab = session.tabMgr.get(id);
                 if (!tab) return;   // closed while we waited — nothing to launch into
                 try {
                     sessionManager.launchClaude(tab, cwd, {
-                        resume: true, sessionId: sessionId || null, coldFallback: false,
+                        resume: true, sessionId: sessionId || null, coldFallback: false, agent,
                     });
                 } catch (_) { /* a failed launch leaves a usable shell — never fatal */ }
             }, n * LAUNCH_STAGGER_MS);

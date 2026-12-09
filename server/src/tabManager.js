@@ -13,7 +13,7 @@
 
 const path = require('path');
 const fs = require('fs');
-const { execFileSync } = require('child_process');
+const { execFileSync, execFile } = require('child_process');
 const tts = require('./tts');
 
 // Our bundled CLIs (soa-msg, soa-browser) live alongside the server. Prepend
@@ -44,6 +44,8 @@ const DEFAULT_ROWS = 32;
 const DEFAULT_SCROLLBACK_BYTES = parseInt(
     process.env.SOA_WEB_SCROLLBACK_BYTES || String(256 * 1024), 10,
 );
+
+const { TabHistory } = require('./tabHistory');
 
 class RingBuffer {
     constructor(cap) {
@@ -99,6 +101,34 @@ function resolveCwdByPid(pid) {
     return null;
 }
 
+// Batched, NON-BLOCKING cwd lookup for many shells at once. The old path ran
+// one synchronous lsof per tab every 3 s; at ~80 ms per call (measured
+// 2026-11-25, 36 tabs) that kept the event loop blocked ~99% of the time and
+// the daemon stopped answering HTTP/WebSocket entirely. One `lsof -p a,b,c`
+// costs about the same as a single-pid call (~90 ms for 36 pids) and runs
+// off the main thread. cb(Map<pid, cwd>) — empty map on any failure.
+function resolveCwdsByPids(pids, cb) {
+    const want = [...new Set(pids.filter(p => Number.isInteger(p) && p > 0))];
+    const out = new Map();
+    if (!want.length) return setImmediate(() => cb(out));
+    if (process.platform === 'linux') {
+        for (const p of want) { try { out.set(p, fs.readlinkSync(`/proc/${p}/cwd`)); } catch (_) {} }
+        return setImmediate(() => cb(out));
+    }
+    if (process.platform !== 'darwin') return setImmediate(() => cb(out));
+    execFile('lsof', ['-a', '-p', want.join(','), '-d', 'cwd', '-Fpn'], {
+        encoding: 'utf8', timeout: 5000, maxBuffer: 1024 * 1024,
+    }, (_err, stdout) => {
+        // lsof exits 1 when any pid is gone but still prints the rest.
+        let cur = null;
+        for (const line of String(stdout || '').split('\n')) {
+            if (line[0] === 'p') cur = parseInt(line.slice(1), 10);
+            else if (line[0] === 'n' && cur) { const v = line.slice(1).trim(); if (v) out.set(cur, v); }
+        }
+        cb(out);
+    });
+}
+
 let _pty = null;
 function requirePty() {
     if (_pty) return _pty;
@@ -112,9 +142,12 @@ function requirePty() {
 }
 
 class Tab {
-    constructor({ id, title, cwd, env, cols, rows, scrollbackBytes, onData, onExit, onInput, agent }) {
+    constructor({ id, title, cwd, env, cols, rows, scrollbackBytes, onData, onExit, onInput, agent, command, args }) {
         this.id = id;
+        this.historyId = require('node:crypto').randomUUID();
         this.cwd = cwd || process.cwd();
+        this.command = command || DEFAULT_SHELL;
+        this.args = args || [];
         // Default the tab label to the cwd's folder name so "Hireal" shows
         // up as "Hireal" instead of "tab 1". A caller-supplied title wins,
         // and so does any later user rename (tracked via userRenamed).
@@ -134,12 +167,36 @@ class Tab {
         this.exited = false;
         this.exitCode = null;
         this.scrollback = new RingBuffer(scrollbackBytes || DEFAULT_SCROLLBACK_BYTES);
+        // The RENDERED history (tabHistory.js): a headless xterm fed the same
+        // bytes, whose buffer survives repaint churn. Replays come from here;
+        // the raw ring stays for the supervisor's stream parsing and as the
+        // fallback when the emulator is unavailable.
+        this.history = TabHistory.create({ cols: this.cols, rows: this.rows });
+    }
+
+    // Every byte the client sees goes through here — PTY output, seeds,
+    // announcements — so the ring and the rendered history never disagree.
+    record(data) {
+        this.scrollback.push(data);
+        if (this.history) this.history.feed(data);
+    }
+
+    /** What a (re)connecting client replays: rendered history, else the raw ring. */
+    replay() {
+        return this.history ? this.history.snapshot() : this.scrollback.snapshot();
+    }
+
+    /** The on-disk form: capped so a 20-tab flush stays a few MB. */
+    persistSnapshot(maxBytes) {
+        if (this.history) return this.history.snapshot({ maxBytes });
+        const raw = this.scrollback.snapshot();
+        return raw.length > maxBytes ? raw.slice(raw.length - maxBytes) : raw;
     }
 
     spawn() {
         const pty = requirePty();
         try {
-            this.pty = pty.spawn(DEFAULT_SHELL, [], {
+            this.pty = pty.spawn(this.command, this.args, {
                 name: 'xterm-256color',
                 cols: this.cols,
                 rows: this.rows,
@@ -150,7 +207,7 @@ class Tab {
             this.exited = true;
             this.exitCode = -1;
             const msg = `\x1b[31mfailed to spawn shell (${DEFAULT_SHELL}): ${err && err.message || err}\x1b[0m\r\n`;
-            this.scrollback.push(msg);
+            this.record(msg);
             queueMicrotask(() => {
                 this.onData(msg);
                 this.onExit(-1);
@@ -158,7 +215,7 @@ class Tab {
             return this;
         }
         this.pty.onData(data => {
-            this.scrollback.push(data);
+            this.record(data);
             this.onData(data);
         });
         this.pty.onExit(({ exitCode }) => {
@@ -178,6 +235,7 @@ class Tab {
     resize(cols, rows) {
         if (this.exited || !this.pty) return;
         this.cols = cols; this.rows = rows;
+        if (this.history) this.history.resize(cols, rows);
         try { this.pty.resize(cols, rows); } catch (_) { /* PTY may be closing */ }
     }
 
@@ -191,7 +249,11 @@ class Tab {
     // didn't actually move the shell.
     refreshCwd() {
         if (this.exited || !this.pty) return false;
-        const next = resolveCwdByPid(this.pty.pid);
+        return this.applyCwd(resolveCwdByPid(this.pty.pid));
+    }
+
+    // Apply an already-resolved cwd (from the batched async lookup).
+    applyCwd(next) {
         if (!next || next === this.cwd) return false;
         this.cwd = next;
         this.autoTitleBase = path.basename(next) || 'terminal';
@@ -226,7 +288,7 @@ class TabManager {
             // cwd lets clients dedup by project — soa-relaunch skips tabs whose
             // cwd is already open instead of duplicating the whole fleet.
             return {
-                id: t.id, title: t.title, cols: t.cols, rows: t.rows,
+                id: t.id, historyId: t.historyId, title: t.title, cols: t.cols, rows: t.rows,
                 exited: t.exited, cwd: t.cwd || null,
                 // Per-tab process-tree memory (bytes), refreshed ~10s by the
                 // daemon's memory sampler. null until the first sample.
@@ -248,7 +310,7 @@ class TabManager {
 
     scrollback(id) {
         const t = this.tabs.get(id);
-        return t ? t.scrollback.snapshot() : '';
+        return t ? t.replay() : '';
     }
 
     // Display-only attribution divider: a dim one-liner rendered in the tab
@@ -262,17 +324,19 @@ class TabManager {
         const clean = String(label == null ? '' : label).replace(/[\x00-\x1f\x7f]/g, '').slice(0, 60).trim();
         if (!clean) return false;
         const line = `\r\n\x1b[2m── ${clean} ──\x1b[0m\r\n`;
-        tab.scrollback.push(line);
+        if (typeof tab.record === 'function') tab.record(line); else tab.scrollback.push(line);
         this.onData(tab.id, line);
         return true;
     }
 
-    open({ title, cwd, cols, rows, env, silent, seedScrollback, agent } = {}) {
+    open({ title, cwd, cols, rows, env, silent, seedScrollback, agent, command, args } = {}) {
         const id = this.next++;
         const tab = new Tab({
             id,
             title: title || undefined,
             cwd, cols, rows,
+            ...require('./voiceChat').launchOptions(cwd),
+            ...(command ? { command, args } : {}),
             // Inject SOA_WEB_TTS_URL + SOA_WEB_TAB so a Claude Code Stop hook
             // running under this shell can post its spoken text back to us, and
             // put our scripts dir on PATH so agents can run `soa-msg` /
@@ -295,7 +359,7 @@ class TabManager {
         // the seed then the fresh prompt in chronological order. node-pty
         // won't emit until its onData listener runs (next tick), so this
         // write lands cleanly at the start of the ring buffer.
-        if (seedScrollback) tab.scrollback.push(String(seedScrollback));
+        if (seedScrollback) tab.record(String(seedScrollback));
         this.tabs.set(id, tab);
         this.order.push(id);
         this._refreshAutoTitles();
@@ -352,7 +416,7 @@ class TabManager {
             userRenamed: tab.userRenamed,
             cwd: tab.cwd,
             closedAt: Date.now(),
-            scrollback: tab.scrollback.snapshot(),
+            scrollback: tab.replay(),
         });
         while (this.graveyard.length > this.graveyardCap) this.graveyard.shift();
     }
@@ -393,20 +457,46 @@ class TabManager {
         this.onTabsChange(this.list());
     }
 
-    // Called after each Enter keypress: re-resolves the shell's cwd and,
-    // if it changed, recomputes the auto title for this tab and any other
-    // tab that might collide with it. Returns true when a snapshot should
-    // be emitted.
+    // Called after each Enter keypress and by the 3 s poll. NON-BLOCKING:
+    // ids are coalesced and resolved by ONE async lsof for every pending tab,
+    // with at most one lookup in flight (a poke during a lookup queues the
+    // next round). The synchronous per-tab version froze the daemon with
+    // ~36 tabs open (2026-11-25). Returns true when a lookup was queued.
     pokeCwd(id) {
-        const tab = this.tabs.get(id);
-        if (!tab) return false;
-        if (!tab.refreshCwd()) return false;
-        const changed = this._refreshAutoTitles();
-        // Always emit when the cwd changed for an auto-named tab — the
-        // title itself may be the same (same basename) but a sibling tab
-        // may have newly collided or un-collided.
-        if (changed || !tab.userRenamed) this.onTabsChange(this.list());
+        if (!this.tabs.has(id)) return false;
+        if (!this._cwdPending) this._cwdPending = new Set();
+        this._cwdPending.add(id);
+        if (!this._cwdInflight && !this._cwdScheduled) {
+            this._cwdScheduled = true;
+            setImmediate(() => { this._cwdScheduled = false; this._flushCwd(); });
+        }
         return true;
+    }
+
+    _flushCwd() {
+        if (this._cwdInflight || !this._cwdPending || !this._cwdPending.size) return;
+        const ids = [...this._cwdPending];
+        this._cwdPending.clear();
+        const byPid = new Map();
+        for (const id of ids) {
+            const t = this.tabs.get(id);
+            if (t && !t.exited && t.pty && t.pty.pid) byPid.set(t.pty.pid, t);
+        }
+        if (!byPid.size) return;
+        this._cwdInflight = true;
+        resolveCwdsByPids([...byPid.keys()], (cwds) => {
+            this._cwdInflight = false;
+            let any = false, autoMoved = false;
+            for (const [pid, t] of byPid) {
+                if (this.tabs.get(t.id) !== t) continue;   // closed meanwhile
+                if (t.applyCwd(cwds.get(pid))) { any = true; if (!t.userRenamed) autoMoved = true; }
+            }
+            if (any) {
+                const changed = this._refreshAutoTitles();
+                if (changed || autoMoved) { try { this.onTabsChange(this.list()); } catch (_) {} }
+            }
+            if (this._cwdPending.size) setImmediate(() => this._flushCwd());
+        });
     }
 
     killAll() {
@@ -414,6 +504,8 @@ class TabManager {
     }
 
     _forget(id) {
+        const t = this.tabs.get(id);
+        if (t && t.history) { t.history.dispose(); t.history = null; }
         this.tabs.delete(id);
         this.order = this.order.filter(x => x !== id);
     }
@@ -452,4 +544,4 @@ class TabManager {
     }
 }
 
-module.exports = { TabManager, Tab, RingBuffer, DEFAULT_SHELL, resolveCwdByPid };
+module.exports = { TabManager, Tab, RingBuffer, DEFAULT_SHELL, resolveCwdByPid, resolveCwdsByPids };

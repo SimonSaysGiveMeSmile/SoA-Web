@@ -39,6 +39,7 @@ function normalizeSchedule(s) {
         intervalMs: Math.max(10000, Math.min(3600000, Number(s.intervalMs) || 300000)),
         enabled: typeof s.enabled === 'boolean' ? s.enabled : true,
         lastFired: Number(s.lastFired) || 0,
+        effort: ['auto', 'inherit', 'low', 'medium', 'high', 'xhigh', 'max'].includes(s.effort) ? s.effort : 'auto',
     };
 }
 
@@ -87,6 +88,7 @@ class AutoPilot {
     _tick() {
         if (!this._tabMgr) return;
         const state = loadState();
+        this._pruneQueued(state);
         if (state.paused) return;
 
         const now = Date.now();
@@ -102,13 +104,35 @@ class AutoPilot {
             const status = this._agentStatus ? this._agentStatus(sched.tabId) : 'idle';
             if (status === 'working' || status === 'attention') continue;
 
+            const manager = this._tabMgr._taskManager;
+            if (manager) {
+                if (manager._queues().some(e => e.autopilotId === sched.id)) continue;
+                let entry;
+                try { entry = manager.queueAdd(sched.tabId, sched.message, { effort: sched.effort }); }
+                catch (_) { continue; } // One invalid message must not terminate the daemon.
+                if (!entry) continue;
+                entry.autopilotId = sched.id;
+                manager._saveState();
+            } else {
+                // Older/unattached sessions still need split-write submission.
+                require('./sessionManager').submitToTab(tab, sched.message);
+            }
+
             automations.announce(this._tabMgr, sched.tabId, 'autopilot · every ' + Math.max(1, Math.round(sched.intervalMs / 1000)) + 's');
-            tab.write(sched.message + '\r');
             sched.lastFired = now;
             dirty = true;
         }
 
         if (dirty) saveState(state);
+    }
+
+    _pruneQueued(state) {
+        const manager = this._tabMgr?._taskManager;
+        if (!manager) return;
+        const enabled = new Set(state.paused ? [] : state.schedules.filter(s => s.enabled).map(s => s.id));
+        const before = manager._queues().length;
+        manager.state.queues = manager._queues().filter(e => !e.autopilotId || enabled.has(e.autopilotId) || e.delivery);
+        if (manager.state.queues.length !== before) manager._saveState();
     }
 
     getState() { return loadState(); }
@@ -128,6 +152,7 @@ class AutoPilot {
         if (idx === -1) return null;
         state.schedules[idx] = normalizeSchedule({ ...state.schedules[idx], ...patch, id });
         saveState(state);
+        this._pruneQueued(state);
         return state.schedules[idx];
     }
 
@@ -135,6 +160,7 @@ class AutoPilot {
         const state = loadState();
         state.schedules = state.schedules.filter(s => s.id !== id);
         saveState(state);
+        this._pruneQueued(state);
         return true;
     }
 
@@ -149,6 +175,7 @@ class AutoPilot {
         const state = loadState();
         state.paused = !!paused;
         saveState(state);
+        this._pruneQueued(state);
         return state.paused;
     }
 }
@@ -198,4 +225,3 @@ function mount(app, requireAuthed) {
 }
 
 module.exports = { AutoPilot, instance, mount };
-

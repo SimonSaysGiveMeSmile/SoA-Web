@@ -395,8 +395,13 @@ class VoiceCommands {
       const r = await action.run(this.shell, { api: this.api, voice: this.voice });
       if (typeof r === 'string') spoken = r;   // the action reported its own result
     }
-    if (spoken) this._say(spoken);
-    else if (this.onLog) this.onLog('▸ ' + action.label);
+    // A confirmation narrates a control the user just operated, so it is the
+    // one spoken line they may not want. Muting it must still leave a visible
+    // trace — otherwise a voice command that worked looks like one that did
+    // nothing at all.
+    const confirmAloud = this.voice.settings.speakConfirmations !== false;
+    if (spoken && confirmAloud) this._say(spoken);
+    else if (this.onLog) this.onLog('▸ ' + (spoken || action.label));
   }
 
   // ── intents: meta ─────────────────────────────────────────────────────

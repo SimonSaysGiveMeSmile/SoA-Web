@@ -14,23 +14,45 @@
  */
 
 import { BridgeSocket, SocketState, Diagnosis, getLogBuffer, pushLog } from './socket.js';
+import { DoorFailover, preferredDoor } from './doors.js';
 import { TermBuffer } from './terminal.js';
 import { classifyAgent, cssStatus } from './agentDetect.js';
-import { modelBadge } from './sessionMetadata.js';
+import { modelBadge, sessionMetadata } from './sessionMetadata.js';
 import { VirtualKeyboard } from './keyboard.js';
+import { maybeFocus, getAutoFocusPref, setAutoFocusPref } from './focusPolicy.js';
 import { PhoneSizeClaim, colsThatFit } from './sizeClaim.js';
 import { sounds, PROFILES as SOUND_PROFILES } from './sounds.js';
 import { QrScanner, parsePairingPayload } from './qrscan.js';
-import { VoiceChat } from './voice-chat.js';
+import { VoiceChat } from './voice-chat.js?v=2';
+import { Dictation } from './dictation.js';
+import { openHealthSheet, sameOrigin, parseHealthLink, healthLinkHash } from './health.js';
+import { openArtifactsSheet } from './artifacts.js';
 import { ChatAttachments } from './chat-attachments.js';
 import { MobileFullscreen } from './fullscreen.js';
+import { mountCompanionLayout } from './layoutPrefs.js';
 import { SessionHistory, openHistory } from './session-history.js';
+import { SavedLinks, describeLink } from './saved-links.js';
+import { loadRecord, saveRecord, reconcile, isArchived, archivedIds, setArchived, archivedAt, markUsed, lastUsed, sortIds, matches, ago as agoText, SORT_MODES, SORT_LABELS, SORT_HINTS } from './tabOrganizer.js';
+import { CloudClient, readCloudConfig, saveCloudConfig, readCloudSession, saveCloudSession, CLOUD_KEY } from './cloud-account.js';
+
+// Open the Mac control page. Inside a Home Screen app on iOS, window.open
+// hands the page to an in-app browser sheet that keeps its own bars and has
+// no full-screen API, so a same-origin page is opened in place instead: it
+// keeps the app's bar-less window, and its Back button returns here.
+function openMacControl(url) {
+    let inApp = false;
+    try { inApp = !!navigator.standalone || ['standalone', 'fullscreen'].some(m => matchMedia(`(display-mode: ${m})`).matches); } catch (_) {}
+    let same = false;
+    try { same = new URL(url, location.href).origin === location.origin; } catch (_) {}
+    if (inApp && same) location.assign(url);
+    else window.open(url, '_blank', 'noopener');
+}
 
 // Build marker — bump on every mobile-client change. Shown in the on-screen
 // diagnostics panel so a phone (no console) can confirm whether it loaded the
 // latest code or a stale cached bundle. If the panel shows an old marker, the
 // service worker / HTTP cache is stale → use FORCE RELOAD in Settings.
-const MOBILE_BUILD = 'session models · 2026-10-29';
+const MOBILE_BUILD = 'sync · 2026-11-19';
 
 const STORAGE_KEY = 'son-of-anton.session';
 const THEME_KEY = 'son-of-anton.theme';
@@ -42,6 +64,9 @@ const FONT_SCALE_KEY = 'son-of-anton.font-scale';
 // live immediately but only raise the big overlay if we're STILL down after
 // this delay (and cancel it the instant we reconnect).
 const RECONNECT_OVERLAY_DELAY_MS = 1400;
+// Activity / Last used: re-sort the strip at most this often for background
+// changes, so tabs do not shuffle while you aim at one.
+const TAB_RESORT_MS = 10000;
 
 /* ── MEET (group meetings) ──────────────────────────────
    Client-side mirrors of server rules. The API stays the authority — every one
@@ -424,6 +449,7 @@ const VIEW_ALIASES = {
     meet: 'meet-view', meeting: 'meet-view', room: 'meet-view',
     dash: 'tiles-view', fleet: 'tiles-view', tiles: 'tiles-view',
     browser: 'web-view', web: 'web-view',
+    code: 'code-view', editor: 'code-view', files: 'code-view',
     system: 'widgets-view', widgets: 'widgets-view',
 };
 const INITIAL_VIEW = (() => {
@@ -434,6 +460,11 @@ const INITIAL_VIEW = (() => {
         return VIEW_ALIASES[raw] || null;
     } catch (_) { return null; }
 })();
+
+// A health notification opens  …/m/#health=<alert id>&pid=&name=&why=  (see
+// scripts/soa-health healthDeepLink). Captured at load, like INITIAL_VIEW,
+// because readToken() rewrites the hash away; opened once the backend is known.
+let PENDING_HEALTH = (() => { try { return parseHealthLink(location.hash); } catch (_) { return null; } })();
 
 const NATIVE_BACKEND_KEY = 'soa.native.backend';
 function nativeBackend() {
@@ -446,6 +477,10 @@ function nativeBackend() {
     }
     return null;
 }
+
+// The tab a saved-connection tap asked to land on; read once, at the first
+// snapshot of the new connection.
+const RESUME_KEY = 'soa.m.resume';
 
 function readToken() {
     const params = new URLSearchParams(location.search);
@@ -497,6 +532,53 @@ function readToken() {
     return { token: null, backend: nativeBackend(), altOrigin: null };
 }
 
+// The pairing-password unlock for this device. The server also sets a cookie;
+// this copy is the one that survives a browser deciding a third-party cookie on
+// a tunnel origin has outstayed its welcome, and it is what rides on the WS URL
+// (a WebSocket handshake cannot carry a custom header).
+const UNLOCK_KEY = 'soa.m.unlock';
+// The desktop that issued the stored unlock. An unlock is only ever sent back
+// to that desktop: one device can know several, and a password for one is
+// none of another's business.
+const UNLOCK_OWNER_KEY = 'soa.m.unlock.owner';
+function originOf(url) {
+    try { return new URL(url).origin; } catch (_) { return ''; }
+}
+function unlockOwner() {
+    try { return localStorage.getItem(UNLOCK_OWNER_KEY) || ''; } catch (_) { return ''; }
+}
+// For `origin`: the stored unlock only if that desktop issued it.
+function readUnlock(origin) {
+    let token = '';
+    try { token = localStorage.getItem(UNLOCK_KEY) || ''; } catch (_) { return ''; }
+    return token && unlockOwner() && unlockOwner() === originOf(origin) ? token : '';
+}
+const readOwnedUnlock = readUnlock;
+// An unlock saved before owners were recorded belongs to the desktop this
+// device was paired with at the time — the one the saved session points at.
+// Adopt it for that desktop once; with no such desktop it is dropped.
+function adoptLegacyUnlock(backend) {
+    try {
+        if (!localStorage.getItem(UNLOCK_KEY) || unlockOwner()) return;
+        const token = localStorage.getItem(UNLOCK_KEY);
+        if (backend && originOf(backend)) saveUnlock(token, backend);
+        else saveUnlock('');
+    } catch (_) {}
+}
+function saveUnlock(token, owner) {
+    try {
+        if (token) {
+            localStorage.setItem(UNLOCK_KEY, token);
+            if (owner && originOf(owner)) localStorage.setItem(UNLOCK_OWNER_KEY, originOf(owner));
+            else localStorage.removeItem(UNLOCK_OWNER_KEY);
+        } else {
+            localStorage.removeItem(UNLOCK_KEY);
+            localStorage.removeItem(UNLOCK_OWNER_KEY);
+        }
+    } catch (_) { /* private mode — the cookie still carries it for this run */ }
+}
+
+
 function wsBaseFromHttp(origin) {
     if (origin.startsWith('https://')) return 'wss://' + origin.slice('https://'.length);
     if (origin.startsWith('http://'))  return 'ws://'  + origin.slice('http://'.length);
@@ -536,9 +618,13 @@ class App {
         this.btnOverflow     = document.getElementById('btn-overflow');
         this.overflowOverlay = document.getElementById('overflow-overlay');
         this.reconnectOverlay = document.getElementById('reconnect-overlay');
+        this.reconnectPassword = document.getElementById('reconnect-password');
+        this.reconnectPassword?.addEventListener('click', () => this._promptPasswordLogin());
         this.reconnectSub     = document.getElementById('reconnect-sub');
         this.reconnectDiag    = document.getElementById('reconnect-diag');
         this.reconnectRetry   = document.getElementById('reconnect-retry');
+        this.reconnectCloud   = document.getElementById('reconnect-cloud');
+        if (this.reconnectCloud) this.reconnectCloud.addEventListener('click', () => this._showCloudFinder());
         this.reconnectOpenBrowser = document.getElementById('reconnect-open-browser');
 
         this.settingsOverlay = document.getElementById('settings-overlay');
@@ -587,6 +673,16 @@ class App {
         this._snapshot = null;
         this._activeTab = 0;
         this._activeTabId = 0;
+        // Tab organizer (search · sort · archive): per-device view state in
+        // localStorage, shared with the full dashboard. Archive only hides a
+        // tab from this device's strip — nothing is sent to the daemon.
+        try { this._tabOrgStore = window.localStorage; } catch (_) { this._tabOrgStore = null; }
+        this._tabOrg = loadRecord(this._tabOrgStore);
+        this._tabOutputAt = new Map();   // tab id → ms of its last terminal output
+        this._tabOrder = null;           // last sorted display order (Activity / Last used)
+        this._tabOrderAt = 0;
+        this._tabOrderStale = true;
+        this._tabsTouching = false;      // pointer over the strip: defer re-sorts
         // Per-device active tab. The server keeps ONE session-global active tab
         // and stamps it into every snapshot's activeId (3s cwd poll, device
         // connect/disconnect, and any device's switch). We must NOT blindly
@@ -656,13 +752,36 @@ class App {
         this._wireOverflow();
         this._wireIdleHide();
         this.fullscreen = new MobileFullscreen();
+        // Layout (phone / full dashboard) and, on iOS Safari, hiding its bars
+        // by letting the page scroll behind the shell (layoutPrefs.js).
+        mountCompanionLayout({
+            fullscreen: this.fullscreen,
+            link: () => ({
+                backend: this._doorPrimary || this._historySource || location.origin,
+                token: (this.socket && this.socket.token) || '',
+            }),
+        });
 
+        // The desktop an ownerless (pre-upgrade) unlock came from is the one
+        // the session saved BEFORE this load — read it before readToken() can
+        // replace it with a link for some other desktop.
+        let pairedBefore = '';
+        try {
+            const prev = JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null');
+            if (prev && prev.token && prev.origin === location.origin) pairedBefore = prev.backend || location.origin;
+        } catch (_) {}
+        adoptLegacyUnlock(pairedBefore);
         const { token, backend, altOrigin } = readToken();
         const primaryOrigin = backend || location.origin;
         this._historySource = primaryOrigin;
         let historyStorage;
         try { historyStorage = localStorage; } catch (_) {}
         this._history = new SessionHistory(historyStorage);
+        this._links = new SavedLinks(historyStorage || { getItem: () => null, setItem() {} });
+        this._linkId = null;
+        // Ask the browser not to evict this origin's storage under pressure —
+        // the archive is the one thing worth keeping when the link is gone.
+        try { navigator.storage?.persist?.().catch(() => {}); } catch (_) {}
         this._historyKeys = new Map();
         this._chatDrafts = new Map();
         for (const id of ['chat-history', 'reconnect-history'])
@@ -676,42 +795,263 @@ class App {
             this._draftSaveT = setTimeout(() => this._saveHistory(), 600);
         });
         window.addEventListener('pagehide', () => this._saveHistory());
+        window.addEventListener('beforeunload', () => this._saveHistory());
         document.addEventListener('visibilitychange', () => {
             if (document.hidden) this._saveHistory();
             else { this._renderActive(); this._pollReplies(); }
         });
         this._replyTimer = setInterval(() => this._pollReplies(), 3000);
 
-        if (!token) {
-            // The QR/link arrived without a token. That's only fine if the
-            // backend isn't gating /ws on a session token — otherwise the WS
-            // upgrade would 401 forever. Probe /api/ping (which is open) to
-            // find out which case we're in.
-            this._bootWithoutToken(primaryOrigin, altOrigin);
-            return;
-        }
-
-        this._boot(primaryOrigin, altOrigin, token);
+        this._startSession(primaryOrigin, altOrigin, token);
     }
 
-    async _bootWithoutToken(primaryOrigin, altOrigin) {
-        let tokenRequired = true;
-        try {
-            const res = await fetch(primaryOrigin + '/api/ping', { cache: 'no-store', signal: AbortSignal.timeout(4000) });
-            if (res.ok) {
-                const body = await res.json().catch(() => null);
-                if (body && body.tokenRequired === false) tokenRequired = false;
-            }
-        } catch (_) { /* network failure → fall through to fatal */ }
-
-        if (tokenRequired) {
-            // Not a dead end any more: the phone can re-pair from here without
-            // leaving the app. _showFatal stays for genuinely unrecoverable
-            // states; a missing token is recoverable with the camera.
+    /**
+     * One /api/ping decides how this phone gets in, before any socket is
+     * opened: whether the backend wants a pairing token at all, and whether
+     * this device still has to clear the instance's pairing password.
+     *
+     * Asking first (rather than opening a WS and reading the 401) matters
+     * because a WS rejection carries no body — the socket would just retry
+     * forever with no way to tell "server down" from "you need the password".
+     */
+    async _startSession(primaryOrigin, altOrigin, token) {
+        const ping = await this._ping(primaryOrigin);
+        const entry = new URL(location.href);
+        if (entry.searchParams.get('account') === '1') {
+            entry.searchParams.delete('account');
+            history.replaceState(null, '', entry.pathname + entry.search + entry.hash);
+            this._accountEntry = true;
             this._showWelcome();
+            this._showCloudFinder();
+            this._accountEntry = false;
             return;
         }
-        this._boot(primaryOrigin, altOrigin, '');
+
+        if (ping && ping.passwordRequired) {
+            const unlocked = await this._promptUnlock(primaryOrigin);
+            // Back from the prompt returns to the welcome screen (saved rows,
+            // scan, password login) instead of a terminal that cannot connect.
+            if (!unlocked) { this._showWelcome(); return; }
+        }
+
+        if (token) { this._boot(primaryOrigin, altOrigin, token); return; }
+        // No token. Fine only if this backend isn't gating /ws on one.
+        if (ping && ping.tokenRequired === false) { this._boot(primaryOrigin, altOrigin, ''); return; }
+        // Not a dead end: the phone can re-pair from here without leaving the
+        // app. _showFatal stays for genuinely unrecoverable states; a missing
+        // token is recoverable with the camera.
+        this._showWelcome();
+    }
+
+    /**
+     * A reconnect loop that never lands can mean the desktop is off — or that
+     * its password was just set or rotated, which revokes this device mid-
+     * session and turns every WS upgrade into a bodiless 401. The socket alone
+     * cannot tell those apart, so on a retry we ask /api/ping (which answers
+     * without auth) and, if it says the password is wanted, prompt for it and
+     * hand the fresh unlock to the socket. Throttled: one probe per 20s, and
+     * never a second prompt on top of the one already on screen.
+     */
+    async _maybePasswordLocked() {
+        if (this._unlockPrompting || this._unlockDeclined) return;
+        const now = Date.now();
+        if (this._lastLockProbe && now - this._lastLockProbe < 20000) return;
+        this._lastLockProbe = now;
+
+        const origin = (this.socket && this.socket.baseUrl || '').replace(/^ws(s?):\/\//, 'http$1://');
+        if (!origin) return;
+        const ping = await this._ping(origin);
+        if (!ping || !ping.passwordRequired) return;
+
+        this._unlockPrompting = true;
+        try {
+            const ok = await this._promptUnlock(origin);
+            // Back means "not now": stop re-prompting on every retry. RETRY
+            // NOW (or a reload) asks again.
+            if (!ok) this._unlockDeclined = true;
+            if (ok && this.socket) {
+                this.socket.unlock = readUnlock(this._unlockOwnerFor(origin));
+                this.socket.retryNow();
+                this._rememberLink();
+            }
+        } finally { this._unlockPrompting = false; }
+    }
+
+    /**
+     * /api/ping (unauthenticated) → its JSON body, or null if unreachable.
+     *
+     * Hard-capped: boot waits on this, and an unreachable desktop must NOT
+     * mean a phone staring at a blank screen. On a timeout we return null and
+     * boot anyway — the socket's own reconnect overlay is the right UI for
+     * "the desktop is not answering".
+     */
+    async _ping(origin, timeoutMs = 2500) {
+        const ctl = new AbortController();
+        const timer = setTimeout(() => ctl.abort(), timeoutMs);
+        try {
+            const u = new URL(origin + '/api/ping');
+            const unlock = readUnlock(this._unlockOwnerFor(origin));
+            if (unlock) u.searchParams.set('u', unlock);
+            const res = await fetch(u.toString(), { cache: 'no-store', credentials: 'include', signal: ctl.signal });
+            if (!res.ok) return null;
+            const data = await res.json().catch(() => null);
+            // Remember the account project while the desktop is reachable, so
+            // it can be used precisely when the desktop no longer is.
+            if (data && data.cloud) saveCloudConfig(data.cloud);
+            return data;
+        } catch (_) { return null; }
+        finally { clearTimeout(timer); }
+    }
+
+    /**
+     * The pairing-password prompt. Resolves true once this device is unlocked.
+     *
+     * The unlock is kept BOTH as a cookie (set by the server, covers ordinary
+     * fetches) and as a token in localStorage (appended as `u=`), because the
+     * one context this app lives in most — a home-screen PWA pointed at a
+     * tunnel origin — is also the one where iOS is most willing to throw the
+     * cookie away.
+     */
+    /**
+     * Connect with the desktop's link + its pairing password — no QR, no old
+     * token. Works only when the desktop has turned on "password can replace
+     * the QR" (login mode): /api/pair/unlock then hands back the pairing token
+     * and this device stores it exactly as a scan would have.
+     */
+    _promptPasswordLogin(prefill) {
+        let saved = null;
+        try { saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null'); } catch (_) {}
+        const guess = prefill || (saved && (saved.backend || saved.origin)) || this._historySource
+            || (location.origin.startsWith('http') ? location.origin : '');
+        if (this._welcomeEl) { this._welcomeEl.remove(); this._welcomeEl = null; }
+        const el = document.createElement('div');
+        el.className = 'welcome-overlay';
+        el.innerHTML = `
+            <div class="welcome-card" role="dialog" aria-labelledby="login-title">
+                <button class="welcome-back login-back" type="button">Back</button>
+                <h1 class="welcome-title" id="login-title">Connect with the pairing password</h1>
+                <p class="welcome-sub">Use your computer's address and its pairing password. This works when the computer allows password login (in Mobile link).</p>
+                <label class="welcome-label">Computer's address
+                    <input class="welcome-url login-link" type="url" inputmode="url" autocapitalize="off" autocorrect="off"
+                           spellcheck="false" placeholder="https://your-computer.example" />
+                </label>
+                <label class="welcome-label">Pairing password
+                    <input class="welcome-url login-pw" type="password" autocapitalize="off" autocorrect="off"
+                           spellcheck="false" autocomplete="current-password" />
+                </label>
+                <button class="welcome-scan login-go" type="button">Connect</button>
+                <div class="welcome-err" role="alert" hidden></div>
+            </div>`;
+        document.body.appendChild(el);
+        this._welcomeEl = el;
+        const link = el.querySelector('.login-link');
+        const pw = el.querySelector('.login-pw');
+        const btn = el.querySelector('.login-go');
+        const errEl = el.querySelector('.welcome-err');
+        link.value = guess || '';
+        const fail = (m) => { errEl.textContent = m; errEl.hidden = false; btn.disabled = false; };
+        el.querySelector('.login-back').addEventListener('click', () => {
+            el.remove(); this._welcomeEl = null;
+            if (!this._booted) this._showWelcome();
+        });
+        const go = async () => {
+            const p = parsePairingPayload(link.value);
+            if (!p) return fail('Enter the computer\'s address (the link its code opens, or its host).');
+            const password = pw.value;
+            if (!password) return fail('Enter the pairing password.');
+            btn.disabled = true; errEl.hidden = true;
+            const backend = (p.backend || p.origin).replace(/\/+$/, '');
+            const ping = await this._ping(backend);
+            if (!ping) return fail('Could not reach that computer. Check the address and that the computer is online.');
+            if (!ping.passwordLogin) return fail('That computer has not allowed password login. On it, open Mobile link and allow password login, or scan its code.');
+            let body = null;
+            try {
+                const res = await fetch(backend + '/api/pair/unlock', {
+                    method: 'POST', credentials: 'include',
+                    headers: { 'Content-Type': 'application/json', 'ngrok-skip-browser-warning': 'true' },
+                    body: JSON.stringify({ password }),
+                });
+                body = await res.json().catch(() => null);
+                if (!res.ok || !body || !body.ok) return fail((body && body.error) || 'Wrong password.');
+            } catch (_) { return fail('Could not reach that computer.'); }
+            if (!body.pairToken) return fail('The password is right, but password login is off. On the computer, open Mobile link and allow password login, then try again.');
+            saveUnlock(body.unlockToken || '', backend);
+            try {
+                localStorage.setItem(STORAGE_KEY, JSON.stringify({
+                    token: body.pairToken,
+                    origin: location.origin,
+                    backend: backend === location.origin.replace(/\/+$/, '') ? null : backend,
+                    altOrigin: null,
+                    ts: Date.now(),
+                }));
+            } catch (_) { /* private mode — this session still works */ }
+            el.remove(); this._welcomeEl = null;
+            if (this.socket) { try { this.socket.close(); } catch (_) {} this.socket = null; }
+            if (this._booted) { location.reload(); return; }
+            this._boot(backend, null, body.pairToken);
+        };
+        btn.addEventListener('click', go);
+        pw.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
+        setTimeout(() => { try { (link.value ? pw : link).focus(); } catch (_) {} }, 80);
+    }
+
+    _promptUnlock(origin) {
+        return new Promise((resolve) => {
+            if (this._welcomeEl) { this._welcomeEl.remove(); this._welcomeEl = null; }
+            const el = document.createElement('div');
+            el.className = 'welcome-overlay';
+            el.innerHTML = `
+                <div class="welcome-card" role="dialog" aria-labelledby="unlock-title">
+                    <button class="welcome-back unlock-back" type="button">Back</button>
+                    <h1 class="welcome-title" id="unlock-title">Enter the pairing password</h1>
+                    <p class="welcome-sub">This computer is protected by a password. Enter its pairing password to connect this device.</p>
+                    <label class="welcome-label">Pairing password
+                        <input class="welcome-url unlock-pw" type="password" autocapitalize="off" autocorrect="off"
+                               spellcheck="false" autocomplete="current-password" />
+                    </label>
+                    <button class="welcome-scan unlock-go" type="button">Unlock</button>
+                    <div class="welcome-err" role="alert" hidden></div>
+                </div>`;
+            document.body.appendChild(el);
+            this._welcomeEl = el;
+            el.querySelector('.unlock-back').addEventListener('click', () => {
+                el.remove(); this._welcomeEl = null; resolve(false);
+            });
+
+            const input = el.querySelector('.unlock-pw');
+            const errEl = el.querySelector('.welcome-err');
+            const btn = el.querySelector('.unlock-go');
+            const fail = (m) => { errEl.textContent = m; errEl.hidden = false; btn.disabled = false; input.select(); };
+
+            const go = async () => {
+                const password = input.value;
+                if (!password) return fail('Enter the password.');
+                btn.disabled = true;
+                errEl.hidden = true;
+                try {
+                    const res = await fetch(origin + '/api/pair/unlock', {
+                        method: 'POST', credentials: 'include',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ password }),
+                    });
+                    const body = await res.json().catch(() => null);
+                    if (!res.ok || !body || !body.ok) {
+                        return fail((body && body.error) || 'Wrong password.');
+                    }
+                    saveUnlock(body.unlockToken || '', this._unlockOwnerFor(origin));
+                    el.remove();
+                    this._welcomeEl = null;
+                    resolve(true);
+                } catch (_) {
+                    fail('Could not reach the computer.');
+                }
+            };
+
+            btn.addEventListener('click', go);
+            input.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
+            // Shown at boot, not from a tap: let the user tap the field.
+            setTimeout(() => maybeFocus(input), 80);
+        });
     }
 
 
@@ -726,31 +1066,51 @@ class App {
 
     /** Welcome / re-pair screen. An overlay, not an innerHTML replacement, so
      *  the app shell underneath survives and we can connect in place. */
-    _showWelcome(message) {
+    _showWelcome(message, { noAuto = false } = {}) {
         if (this._welcomeEl) this._welcomeEl.remove();
         const auto = this._autoScanPref();
         const el = document.createElement('div');
         el.className = 'welcome-overlay';
+        // The top of the card IS a viewfinder: the aiming corners around a
+        // schematic of the computer's sidebar QR (Mobile link), so the user
+        // sees what to point at before the camera is on. Tapping it opens the
+        // scanner, whose frame grows from these corners.
         el.innerHTML = `
-            <div class="welcome-card">
-                <div class="welcome-title">SON OF ANTON</div>
-                <div class="welcome-sub">${escapeHtml(message || 'Scan the QR code on your desktop to connect this phone.')}</div>
-                <button class="welcome-scan" type="button">Scan QR code</button>
-                <button class="welcome-history welcome-scan" type="button">Read saved history</button>
+            <div class="welcome-card welcome-pair">
+                <div class="welcome-brand">Son of Anton</div>
+                <div class="welcome-saved" hidden></div>
+                <h1 class="welcome-title">Pair with your computer</h1>
+                <p class="welcome-sub">${escapeHtml(message || 'Scan the code your computer shows.')}</p>
+                <button class="welcome-qr welcome-vf" type="button">
+                    <span class="welcome-vf-frame" aria-hidden="true">${WELCOME_VF_ART}<i></i><i></i><i></i><i></i></span>
+                    <span class="welcome-vf-pill">Scan the code</span>
+                </button>
+                <p class="welcome-how">On your computer, open Son of Anton and click Mobile link in the sidebar.</p>
                 <label class="welcome-auto">
-                    <input type="checkbox" ${auto ? 'checked' : ''}>
                     <span>Open the camera automatically</span>
+                    <input type="checkbox" role="switch" ${auto ? 'checked' : ''}>
                 </label>
-                <details class="welcome-manual">
-                    <summary>Paste a pairing link instead</summary>
-                    <input class="welcome-url" type="url" inputmode="url" autocapitalize="off"
-                           autocorrect="off" spellcheck="false" placeholder="https://…/m/?t=…">
-                    <button class="welcome-go" type="button">Connect</button>
-                </details>
-                <div class="welcome-err" hidden></div>
+                <h2 class="welcome-h2" id="welcome-ways-h">Other ways to connect</h2>
+                <div class="welcome-ways" role="group" aria-labelledby="welcome-ways-h">
+                    <details class="welcome-manual">
+                        <summary class="welcome-way">Paste the link</summary>
+                        <div class="welcome-way-body">
+                            <label class="welcome-label">Pairing link
+                                <input class="welcome-url" type="url" inputmode="url" autocapitalize="off"
+                                       autocorrect="off" spellcheck="false" placeholder="https://…/m/?t=…">
+                            </label>
+                            <button class="welcome-go" type="button">Connect</button>
+                        </div>
+                    </details>
+                    <button class="welcome-password welcome-way" type="button">Use the pairing password</button>
+                    <button class="welcome-cloud welcome-way" type="button">Find it with my account</button>
+                </div>
+                <div class="welcome-err" role="alert" hidden></div>
+                <button class="welcome-history welcome-link" type="button">Read history saved on this phone</button>
             </div>`;
         document.body.appendChild(el);
         this._welcomeEl = el;
+        this._mountSavedLinks(el.querySelector('.welcome-saved'));
 
         const err = el.querySelector('.welcome-err');
         this._welcomeError = (m) => {
@@ -758,8 +1118,10 @@ class App {
             err.hidden = !m;
         };
 
-        el.querySelector('.welcome-scan').addEventListener('click', () => this._openScanner());
+        el.querySelector('.welcome-qr').addEventListener('click', () => this._openScanner());
         el.querySelector('.welcome-history').addEventListener('click', () => this._openHistory());
+        el.querySelector('.welcome-password').addEventListener('click', () => this._promptPasswordLogin());
+        el.querySelector('.welcome-cloud').addEventListener('click', () => this._showCloudFinder());
         el.querySelector('.welcome-auto input').addEventListener('change', (e) => {
             this._autoScanPref(e.target.checked);
         });
@@ -775,10 +1137,192 @@ class App {
         // The opt-in the user sets once: land here, camera already open. Only
         // on a genuine cold start — never when we got here from an error, or
         // the camera would reopen in a loop the user can't escape.
-        if (auto && !message && QrScanner.supported) {
+        if (auto && !message && !noAuto && !this._accountEntry && !this._cloudEl && QrScanner.supported) {
             setTimeout(() => this._openScanner(), 150);
         }
         return el;
+    }
+
+    // ── Find my desktop (the account fallback) ───────────────────────────
+    // Reads the desktop's row from the account and hands the result to the
+    // ordinary pairing flow (_connectFromScan), so nothing downstream changes.
+    _showCloudFinder({ setup = false } = {}) {
+        this._dismissCloudFinder();
+        const el = document.createElement('div');
+        el.className = 'welcome-overlay cloud-overlay';
+        document.body.appendChild(el);
+        this._cloudEl = el;
+
+        const cfg = readCloudConfig();
+        const sess = readCloudSession();
+        const client = cfg ? new CloudClient(cfg) : null;
+        // Every screen opens with the same Back control, top-left.
+        const render = (html) => { if (this._cloudEl === el) el.innerHTML = `<div class="welcome-card"><button class="welcome-back cloud-close" type="button">Back</button>${html}</div>`; };
+        const setErr = (m) => { const e = el.querySelector('.welcome-err'); if (e) { e.textContent = m || ''; e.hidden = !m; } };
+        const bind = (sel, fn) => { const n = el.querySelector(sel); if (n) n.addEventListener('click', fn); };
+        const closeBtn = '';
+        const bindClose = () => bind('.cloud-close', () => this._dismissCloudFinder());
+
+        const showProject = () => {
+            render(`<h1 class="welcome-title">Connect your account</h1>
+                <p class="welcome-sub">Use the same project as your computer’s Account settings.</p>
+                <input class="welcome-url cloud-url" type="url" inputmode="url" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Project URL" aria-label="Project URL">
+                <input class="welcome-url cloud-key" type="text" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Publishable or anon key" aria-label="Publishable or anon key">
+                <button class="welcome-scan cloud-save" type="button">Save</button>
+                ${closeBtn}<div class="welcome-err" hidden></div>`);
+            bind('.cloud-save', () => {
+                const url = el.querySelector('.cloud-url').value.trim().replace(/\/+$/, '');
+                const key = el.querySelector('.cloud-key').value.trim();
+                try { saveCloudConfig({ url, anonKey: key }); } catch (e) { setErr(e.message); return; }
+                this._showCloudFinder();
+            });
+            bindClose();
+        };
+
+        let emailDraft = sess?.email || '';
+        const showSignIn = (msg, signup = false) => {
+            if (this._cloudEl !== el) return;
+            render(`<h1 class="welcome-title">${signup ? 'Create an account' : 'Find my computer'}</h1>
+                <p class="welcome-sub">${escapeHtml(msg || 'Sign in with the account your computer uses.')}</p>
+                <form class="cloud-form">
+                    <input class="welcome-url cloud-email" name="email" type="email" inputmode="email" autocomplete="username" autocapitalize="off" placeholder="Email" aria-label="Email" required value="${escapeHtml(emailDraft)}">
+                    <input class="welcome-url cloud-pass" name="password" type="password" autocomplete="${signup ? 'new-password' : 'current-password'}" placeholder="Password" aria-label="Password" required minlength="${signup ? 6 : 1}">
+                    <button class="welcome-scan cloud-signin" type="submit">${signup ? 'Create account' : 'Sign in'}</button>
+                    <button class="welcome-go cloud-signup" type="button">${signup ? 'Back to sign in' : 'Create account'}</button>
+                    <div class="welcome-err" role="status" aria-live="polite" hidden></div>
+                </form>
+                ${closeBtn}
+                <details class="welcome-manual"><summary>Account settings</summary>
+                    <button class="welcome-go cloud-reset" type="button">Change project</button>
+                </details>`);
+            const form = el.querySelector('.cloud-form');
+            let busy = false;
+            form.addEventListener('submit', async e => {
+                e.preventDefault();
+                if (busy) return;
+                emailDraft = el.querySelector('.cloud-email').value.trim();
+                const pass = el.querySelector('.cloud-pass').value;
+                busy = true;
+                form.setAttribute('aria-busy', 'true');
+                form.querySelectorAll('button').forEach(b => { b.disabled = true; });
+                setErr('');
+                try {
+                    const r = await client.signIn(emailDraft, pass, signup);
+                    if (this._cloudEl !== el) return;
+                    if (r.pending) { showSignIn('Check your email to confirm your account, then sign in.'); return; }
+                    await showList();
+                } catch (e) { setErr(e.message); }
+                finally {
+                    busy = false;
+                    form.removeAttribute('aria-busy');
+                    form.querySelectorAll('button').forEach(b => { b.disabled = false; });
+                }
+            });
+            bind('.cloud-signup', () => {
+                emailDraft = el.querySelector('.cloud-email').value.trim();
+                showSignIn('', !signup);
+            });
+            bind('.cloud-reset', () => {
+                try { localStorage.removeItem(CLOUD_KEY); } catch (_) {}
+                saveCloudSession(null);
+                this._showCloudFinder({ setup: true });
+            });
+            bindClose();
+        };
+
+        const showList = async () => {
+            render(`<h1 class="welcome-title">Your computers</h1><p class="welcome-sub">Looking up your computers…</p>${closeBtn}<div class="welcome-err" hidden></div>`);
+            bindClose();
+            let list;
+            try { list = await client.instances(); }
+            catch (e) {
+                if (this._cloudEl !== el) return;
+                if (e.signedOut) { showSignIn(e.message); return; }
+                render(`<h1 class="welcome-title">Your computers</h1><div class="welcome-err" role="alert">${escapeHtml(e.message)}</div><button class="welcome-scan cloud-refresh" type="button">Retry</button>${closeBtn}`);
+                bind('.cloud-refresh', showList); bindClose(); return;
+            }
+            if (this._cloudEl !== el) return;
+            const who = readCloudSession();
+            const rows = list.map((inst, i) => {
+                const lan = Array.isArray(inst.lan_urls) ? inst.lan_urls : [];
+                const door = inst.public_url || lan[0] || '';
+                const ageMin = Math.max(0, Math.round((Date.now() - Date.parse(inst.updated_at || 0)) / 60000));
+                const seen = ageMin < 1 ? 'just now' : ageMin < 60 ? ageMin + ' min ago'
+                    : ageMin < 1440 ? Math.round(ageMin / 60) + ' h ago' : Math.round(ageMin / 1440) + ' d ago';
+                // The row is a heartbeat too: the desktop republishes every 10 min.
+                const flags = [ageMin > 15 ? 'May be offline' : '', inst.public_url ? '' : 'Same network only',
+                               inst.password_required ? 'Asks for its password' : '',
+                               inst.pair_token ? '' : 'Not sharing its pairing token'].filter(Boolean).join(' · ');
+                return `<button class="welcome-way cloud-inst" type="button" data-i="${i}"${door ? '' : ' disabled'}>
+                    <span class="cloud-inst-host">${escapeHtml(inst.host || 'computer')}</span>
+                    <span class="cloud-inst-sub">${escapeHtml(door.replace(/^https?:\/\//, '') || 'no address')} · seen ${seen}</span>
+                    ${flags ? `<span class="cloud-inst-note">${escapeHtml(flags)}</span>` : ''}
+                </button>`;
+            }).join('');
+            render(`<h1 class="welcome-title">Your computers</h1>
+                <p class="welcome-sub">${list.length ? 'Tap a computer to connect.' : 'No computers yet. On your computer, sign in under Account.'}</p>
+                ${rows ? `<div class="welcome-ways">${rows}</div>` : ''}
+                <button class="welcome-go cloud-refresh" type="button">Refresh</button>
+                ${closeBtn}
+                <div class="welcome-err" hidden></div>
+                <p class="welcome-note cloud-who">${escapeHtml((who && who.email) || '')} · <a href="#" class="cloud-signout">Sign out</a></p>`);
+            el.querySelectorAll('.cloud-inst').forEach(b => b.addEventListener('click', () => this._connectFromCloud(list[Number(b.dataset.i)], setErr)));
+            bind('.cloud-refresh', showList);
+            bind('.cloud-signout', async (e) => { e.preventDefault(); try { await client.signOut(); showSignIn('Signed out.'); } catch (err) { setErr(err.message); } });
+            bindClose();
+        };
+
+        if (!cfg || setup) showProject();
+        else if (sess) showList();
+        else showSignIn();
+        return el;
+    }
+
+    _dismissCloudFinder() {
+        if (this._cloudEl) { this._cloudEl.remove(); this._cloudEl = null; }
+    }
+
+    /** Hand a row from the account to the ordinary pairing flow. */
+    _connectFromCloud(inst, setErr = () => {}) {
+        let saved = null;
+        try { saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null'); } catch (_) {}
+        // A desktop that keeps its token off the row still works for a phone
+        // that paired once: the session token survives daemon restarts.
+        const lan = Array.isArray(inst.lan_urls) ? inst.lan_urls : [];
+        const knownDoor = saved && [inst.public_url, ...lan].filter(Boolean).some(door => {
+            try { return new URL(door).origin === new URL(saved.backend || saved.origin).origin; } catch (_) { return false; }
+        });
+        const token = inst.pair_token || (knownDoor && saved.token) || '';
+        const primary = String(inst.public_url || lan[0] || '').replace(/\/+$/, '');
+        if (!primary) { setErr('That desktop has no reachable address right now.'); return false; }
+        if (!token) { setErr('That desktop is not sharing its pairing token. Scan its QR once; after that the account alone is enough.'); return false; }
+        let u, sameOrigin;
+        try {
+            u = new URL('/m/', primary);
+            if (!['http:', 'https:'].includes(u.protocol) || u.username || u.password) throw new Error('Invalid desktop address');
+            // After '#', not in the query: a fragment is never sent to a
+            // server or a tunnel's logs, and readToken() erases it on arrival.
+            const frag = new URLSearchParams({ backend: primary, t: token });
+            const alt = inst.public_url ? lan[0] : lan[1];
+            if (alt) frag.set('alt', alt);
+            u.hash = frag.toString();
+            sameOrigin = new URL(primary).origin === location.origin;
+        } catch (_) { setErr('That desktop published an address this phone cannot use.'); return false; }
+
+        this._dismissCloudFinder();
+        // Same origin, or the native shell (whose page is never the backend's
+        // origin): connect in place, exactly like a scan. A page served from a
+        // DEAD tunnel origin cannot connect cross-origin to the new one — the
+        // daemon trusts only its own origins on /ws and CORS — so there the
+        // honest move is to walk through the new door itself.
+        // The public site is one of the daemon's trusted origins, so it can
+        // connect in place too, and a Home Screen app keeps its own address.
+        const inPlace = !/^https?:$/.test(location.protocol) || sameOrigin
+            || (/^(www\.)?s0a\.app$/.test(location.hostname)
+                && !(location.protocol === 'https:' && /^http:/.test(primary)));
+        if (inPlace) return this._connectFromScan(u.toString());
+        location.replace(u.toString());
+        return true;
     }
 
     _dismissWelcome() {
@@ -798,16 +1342,39 @@ class App {
 
     _openScanner() {
         if (this._scanner) this._scanner.stop();
-        this._scanner = new QrScanner({
-            onResult: (value) => this._connectFromScan(value),
-            onError: (e) => {
-                if (this._welcomeError) this._welcomeError(e.message);
-                // A camera that can't open must not leave the user stuck
-                // behind a black overlay with no way back to the paste field.
-                if (this._scanner) { this._scanner.stop(); this._scanner = null; }
+        const frame = this._welcomeEl && this._welcomeEl.querySelector('.welcome-vf-frame');
+        let fromRect = null;
+        try { if (frame && frame.offsetParent !== null) fromRect = frame.getBoundingClientRect(); } catch (_) {}
+        const scanner = new QrScanner({
+            onResult: (value) => {
+                // A code this app cannot use closes the camera, so the reason
+                // (on the welcome card) can be read.
+                if (!this._connectFromScan(value) && this._scanner === scanner) { scanner.stop(); this._scanner = null; }
             },
+            // A refused or missing camera keeps the overlay open on its own
+            // panel (Try again · Paste the link · Use the pairing password), so
+            // it is never a dead end; the welcome line records why for later.
+            onError: (e) => { if (this._welcomeError) this._welcomeError(e.message); },
+            actions: {
+                paste: () => this._openWelcomeManual(),
+                password: () => this._promptPasswordLogin(),
+            },
+            fromRect,
         });
-        this._scanner.start();
+        this._scanner = scanner;
+        scanner.start();
+    }
+
+    /** The scanner's "Paste the link": the welcome's paste row, open and focused. */
+    _openWelcomeManual() {
+        if (!this._welcomeEl || !this._welcomeEl.isConnected || !this._welcomeEl.querySelector('.welcome-manual')) {
+            this._showWelcome('', { noAuto: true });
+        }
+        const d = this._welcomeEl && this._welcomeEl.querySelector('.welcome-manual');
+        if (!d) return;
+        d.open = true;
+        const input = d.querySelector('.welcome-url');
+        try { input.focus(); d.scrollIntoView({ block: 'nearest' }); } catch (_) {}
     }
 
     /**
@@ -822,11 +1389,11 @@ class App {
     _connectFromScan(raw) {
         const p = parsePairingPayload(raw);
         if (!p) {
-            if (this._welcomeError) this._welcomeError('That is not a pairing code.');
+            if (this._welcomeError) this._welcomeError('That is not a Son of Anton pairing code.');
             return false;
         }
         if (!p.token) {
-            if (this._welcomeError) this._welcomeError('That QR has no session token in it.');
+            if (this._welcomeError) this._welcomeError('That code has no pairing token. On your computer, open Mobile link and scan the code it shows.');
             return false;
         }
 
@@ -865,19 +1432,144 @@ class App {
         this.fullscreen.showHint(force);
     }
 
+    // A desktop answers on its primary door and, often, a LAN alt. Its unlock
+    // is owned by the primary, whichever door was used to enter it.
+    _unlockOwnerFor(origin) {
+        const o = originOf(origin);
+        if (!this._historySource) return o;
+        // Every door this connection knows: the QR's alt plus any the desktop
+        // reported since (socket.js adds them from /api/ping).
+        const doors = [this._altOrigin, ...((this.socket && this.socket._endpoints) || [])]
+            .filter(Boolean).map(d => originOf(String(d).replace(/^ws(s?):\/\//, 'http$1://')));
+        return doors.includes(o) ? originOf(this._historySource) : o;
+    }
+
+    // ── Saved connections ────────────────────────────────────────────────
+    // Every connection that authenticates is kept on this device (saved-links.js)
+    // so a dropped one is a tap away, landing on the tab that was open.
+    _rememberLink() {
+        const token = this.socket && this.socket.token;
+        if (!token) return;
+        if (this._forgottenToken === token) return;
+        const link = this._links.remember({ backend: this._historySource, token,
+            altOrigin: this._altOrigin || null, unlock: readOwnedUnlock(this._historySource) });
+        this._linkId = link && link.id;
+    }
+
+    // The tab a saved-connection tap asked for, if it was for THIS backend.
+    // Kept until a snapshot with tabs arrives (a rehydrating desktop can send
+    // an empty one first); a record for another backend is dropped.
+    _takeResume(rawTabs) {
+        try {
+            const r = JSON.parse(sessionStorage.getItem(RESUME_KEY) || 'null');
+            if (!r) return null;
+            if (r.backend !== this._historySource || !(Date.now() - (r.ts || 0) < 120000)) { sessionStorage.removeItem(RESUME_KEY); return null; }
+            if (!rawTabs.length) return null;
+            sessionStorage.removeItem(RESUME_KEY);
+            return r.tabId != null ? r : null;
+        } catch (_) { return null; }
+    }
+
+    _savedLinksHtml() {
+        if (!this._links.links.length) return '';
+        const rows = this._links.links.map(l => {
+            const d = describeLink(l);
+            const here = l.id === this._linkId && this.socket && this.socket.state === SocketState.CONNECTED;
+            return `<li class="saved-link-row">
+                <button class="saved-link" type="button" data-link="${escapeHtml(l.id)}">
+                    <span class="saved-link-host">${escapeHtml(d.host)}${here ? ' <em>connected</em>' : ''}</span>
+                    <span class="saved-link-meta">${escapeHtml([d.tab, d.ago].filter(Boolean).join(' · '))}</span>
+                </button>
+                <button class="saved-link-forget" type="button" data-forget="${escapeHtml(l.id)}" aria-label="Forget ${escapeHtml(d.host)}">✕</button>
+            </li>`;
+        }).join('');
+        return `<section class="saved-links" aria-label="Saved connections">
+            <div class="saved-links-head">Reconnect</div>
+            <ul>${rows}</ul>
+            <button class="saved-links-clear" type="button">Forget all on this device</button>
+        </section>`;
+    }
+
+    // Render into `host`, re-rendering after a forget so the list stays true.
+    _mountSavedLinks(host) {
+        if (!host) return;
+        host.innerHTML = this._savedLinksHtml();
+        host.hidden = !host.innerHTML;
+        host.onclick = (e) => {
+            const go = e.target.closest('[data-link]');
+            const forget = e.target.closest('[data-forget]');
+            if (go) this._connectSaved(go.dataset.link);
+            else if (forget) { this._forgetLinks([this._links.get(forget.dataset.forget)]); this._mountSavedLinks(host); }
+            else if (e.target.closest('.saved-links-clear')) { this._forgetLinks(this._links.links.slice()); this._mountSavedLinks(host); }
+        };
+    }
+
+    // Forgetting a row removes its token from this device, including the
+    // copy the next reload would reconnect with; a connection already open
+    // stays up until the page closes, and is not saved again meanwhile.
+    _forgetLinks(links) {
+        let saved = null;
+        try { saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null'); } catch (_) {}
+        for (const link of links.filter(Boolean)) {
+            this._links.forget(link.id);
+            if (saved && saved.token === link.token) {
+                try { localStorage.removeItem(STORAGE_KEY); } catch (_) {}
+            }
+            // This desktop's unlock goes with it.
+            if (unlockOwner() === originOf(link.backend)) saveUnlock('');
+            if (this.socket && this.socket.token === link.token) this._forgottenToken = link.token;
+            if (link.id === this._linkId) this._linkId = null;
+        }
+    }
+
+    // Reconnect in place, the same way a scan does. A saved row only exists
+    // because THIS page connected to that backend from here, so its origin is
+    // already one the daemon accepts — and the token never goes into a URL,
+    // where browser history (and history sync) would keep it.
+    _connectSaved(id) {
+        const link = this._links.get(id);
+        if (!link) return;
+        const sameOrigin = link.backend === location.origin;
+        try { sessionStorage.setItem(RESUME_KEY, JSON.stringify({ backend: link.backend, tabId: link.tabId ?? null, tabTitle: link.tabTitle || '', ts: Date.now() })); } catch (_) {}
+        // Another desktop's unlock can stay: readUnlock() never offers it here.
+        if (link.unlock) saveUnlock(link.unlock, link.backend);
+        try {
+            localStorage.setItem(STORAGE_KEY, JSON.stringify({
+                token: link.token, origin: location.origin,
+                backend: sameOrigin ? null : link.backend,
+                altOrigin: link.altOrigin || null, ts: Date.now(),
+            }));
+        } catch (_) {}
+        this._forgottenToken = null;
+        if (this.socket) { try { this.socket.close(); } catch (_) {} this.socket = null; }
+        if (this._booted) { location.reload(); return; }
+        this._dismissWelcome();
+        this._startSession(link.backend, link.altOrigin, link.token);
+    }
+
     _boot(primaryOrigin, altOrigin, token) {
         this._historySource = primaryOrigin;
+        this._altOrigin = altOrigin || null;
         this._booted = true;
         // Fullscreen setup is always available from the top-right control.
         try {
             if (localStorage.getItem('soa.m.installHint') === 'auto')
                 setTimeout(() => this._installHint(), 1500);
         } catch (_) {}
+        // After a failover, a reload starts on the backup door that worked
+        // (doors.js) instead of waiting out the dead primary again; the
+        // primary stays in the rotation behind it.
+        this._doorPrimary = primaryOrigin;
+        const startDoor = token ? preferredDoor(primaryOrigin) : null;
         this.socket = new BridgeSocket({
-            url: wsBaseFromHttp(primaryOrigin),
-            altUrls: altOrigin ? [wsBaseFromHttp(altOrigin)] : [],
+            url: wsBaseFromHttp(startDoor || primaryOrigin),
+            altUrls: [startDoor && primaryOrigin, altOrigin].filter(Boolean).map(wsBaseFromHttp),
             token,
+            unlock: readUnlock(primaryOrigin),
         });
+        // A health notification's deep link: health is plain HTTP through the
+        // proxy, so it need not wait for the terminal socket.
+        if (PENDING_HEALTH) setTimeout(() => this._openPendingHealth(), 600);
 
         // Typing or dictating here makes this phone the device that sizes the
         // terminal, so the agent wraps what you write at phone width instead
@@ -893,6 +1585,7 @@ class App {
                 sounds.play('key');
                 if (kind === 'term-keys' || kind === 'hotkey') {
                     payload.id = this._activeTabId;
+                    this._markTabUsed(this._activeTabId);
                     this._claimSize();
                 }
                 this.socket.sendInput(kind, payload);
@@ -906,6 +1599,7 @@ class App {
         this._pullCapabilities();
 
         this._wireSocket();
+        this._wireDoors(token);
         this._wireUi();
         this._buildDiagPanel();
         this._wireWebPreview();
@@ -926,28 +1620,42 @@ class App {
         // refit here would otherwise size the font for the old width.
         window.addEventListener('resize', () => { this._metricCache = null; this._fitTerminalFont(); });
 
+        // A repaint replaces the terminal's HTML and would drop a selection
+        // the moment the agent's spinner ticks; hold paints while text is
+        // selected so it can be copied, then catch up once it is released.
+        document.addEventListener('selectionchange', () => {
+            if (this._paintHeld && !this._termSelected()) {
+                this._paintHeld = false;
+                this._renderActive();
+            }
+        });
+
         this.termEl.addEventListener('scroll', () => {
             this._userScrolledUp = !this._isAtBottom();
             this._updateTermJump();
         }, { passive: true });
         // Paints are held while a finger is down on a scrolled-up terminal (see
         // _renderActive); release always clears the hold — touchcancel too, or
-        // the terminal would freeze until the next touch. touchend goes to the
-        // element the touch STARTED on; when that row is rewritten or removed
-        // mid-gesture it no longer bubbles to termEl, so the release is also
-        // listened for on the touch's own target, which still receives it.
-        const touchUp = (e) => {
-            if (e && e.touches && e.touches.length) return;   // another finger still down
-            if (!this._termTouch) return;                       // already released
-            this._termTouch = false;
-            if (this._paintHeld) { this._paintHeld = false; this._renderActive(); }
-        };
+        // the terminal would freeze until the next touch.
+        // touchend goes to the element the touch STARTED on; when that row is
+        // rewritten or removed mid-gesture it no longer bubbles to termEl, so
+        // the release is also listened for on the touch's own target, which
+        // still receives it while detached.
         const touchDown = (e) => {
             this._termTouch = true;
             const t = e.target;
             if (t && t !== this.termEl) {
                 t.addEventListener('touchend', touchUp, { once: true, passive: true });
                 t.addEventListener('touchcancel', touchUp, { once: true, passive: true });
+            }
+        };
+        const touchUp = (e) => {
+            if (e && e.touches && e.touches.length) return;   // another finger still down
+            if (!this._termTouch) return;                       // already released
+            this._termTouch = false;
+            if (this._paintHeld && !this._termSelected()) {
+                this._paintHeld = false;
+                this._renderActive();
             }
         };
         this.termEl.addEventListener('touchstart', touchDown, { passive: true });
@@ -960,7 +1668,7 @@ class App {
             this.termJump.addEventListener('click', () => {
                 // Also a way out of any paint hold, whatever caused it.
                 this._termTouch = false;
-                if (this._paintHeld) { this._paintHeld = false; this._renderActive(); }
+                if (this._paintHeld && !this._termSelected()) { this._paintHeld = false; this._renderActive(); }
                 this._userScrolledUp = false;
                 this._scrollTermBottom();
                 this._updateTermJump();
@@ -1033,6 +1741,34 @@ class App {
         });
         this._wireWindowControls();
         this._wireReloadControls();
+        this._wireKbdFocus();
+    }
+
+    // "Open keyboard automatically" — the same setting the dashboard shows,
+    // stored once for this origin by focusPolicy.js.
+    _wireKbdFocus() {
+        const grid = document.getElementById('kbd-focus-grid');
+        if (!grid) return;
+        const opts = [['auto', 'Auto'], ['always', 'Always'], ['tap', 'On tap']];
+        const paint = () => {
+            const cur = getAutoFocusPref();
+            grid.querySelectorAll('.sound-option').forEach(b => {
+                const on = b.dataset.pref === cur;
+                b.classList.toggle('active', on);
+                b.setAttribute('aria-pressed', on ? 'true' : 'false');
+            });
+        };
+        grid.innerHTML = '';
+        for (const [key, label] of opts) {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'sound-option';
+            btn.dataset.pref = key;
+            btn.textContent = label;
+            btn.addEventListener('click', () => { setAutoFocusPref(key); paint(); });
+            grid.appendChild(btn);
+        }
+        paint();
     }
 
     // Desktop-window presets: ask the server to resize/move the desktop SoA
@@ -1105,6 +1841,22 @@ class App {
         this._refreshModelAccess();
     }
 
+    // A localhost URL printed on the Mac, as this device can reach it: the
+    // daemon itself directly, any other port via /preview/<port>/. null when
+    // the address is not the Mac's loopback.
+    _macUrl(href) {
+        let u;
+        try { u = new URL(href); } catch (_) { return null; }
+        if (!/^(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])$/i.test(u.hostname)) return null;
+        const port = u.port || (u.protocol === 'https:' ? '443' : '80');
+        const daemon = this.socket?.baseUrl ? new URL(this.socket.baseUrl.replace(/^ws/, 'http')).port : location.port;
+        const path = port === '4010' || port === daemon ? u.pathname : `/preview/${port}${u.pathname}`;
+        const url = new URL(this._proxyUrl(path));
+        for (const [k, v] of u.searchParams) if (k !== 't' && k !== 'u') url.searchParams.append(k, v);
+        url.hash = u.hash;
+        return url.toString();
+    }
+
     // Use the same credentials as the socket, even when third-party cookies are blocked.
     _apiUrl(path) {
         const base = (this.socket && this.socket.baseUrl)
@@ -1113,7 +1865,7 @@ class App {
         const url = new URL(base + path, location.origin);
         if (tok) url.searchParams.set('t', tok);
         let unlock = this.socket?.unlock || '';
-        try { unlock = unlock || localStorage.getItem('soa.m.unlock') || ''; } catch (_) {}
+        unlock = unlock || readUnlock(this._unlockOwnerFor(url.origin));
         if (unlock) url.searchParams.set('u', unlock);
         return url.toString();
     }
@@ -1600,6 +2352,7 @@ class App {
                     // a server that predates it ignores the unknown input kind
                     // and keeps sending term-data, which is still handled.
                     this.socket.sendInput('client-caps', { caps: { termBatch: true } });
+                    if (this._desktopMode && this._currentView === 'web-view') this.socket.sendInput('desktop-subscribe');
                     this._setStatus('connected', 'paired');
                     this._hideReconnect();
                     this._acquireWakeLock();        // keep the screen on while streaming
@@ -1622,6 +2375,7 @@ class App {
             this.reconnectSub.textContent = secs > 0
                 ? `retrying in ${secs}s`
                 : 'retrying now…';
+            this._maybePasswordLocked();
         });
 
         this._msgCounts = { hello: 0, snapshot: 0, 'term-data': 0, notice: 0, other: 0 };
@@ -1664,6 +2418,8 @@ class App {
                 case 'notice':    this._showNotice(msg.d); break;
                 case 'tts':       if (this._onAgentMessage(msg.d)) this._onTTS(msg.d); break;
                 case 'browser-frame': this._onBrowserFrame(msg.d); break;
+                case 'desktop-frame': this._onDesktopFrame(msg.d); break;
+                case 'desktop-status': this._onDesktopStatus(msg.d); break;
                 case 'manager':   this._onManager(msg.d); break;
                 // MSG.MEETING — pushed the instant a line is said, ahead of the
                 // 3s manager snapshot. This client switches on msg.t by hand, so
@@ -1685,6 +2441,59 @@ class App {
         });
     }
 
+    // Backup doors (doors.js). The desktop publishes its other public links,
+    // encrypted under the pairing token. While connected the list is kept
+    // fresh; once this link has been down ~10s the saved doors, then a fresh
+    // list, are probed and the socket moves to the first that answers, with
+    // the same token and unlock (the same thing a saved-connection tap does,
+    // without reloading the page that may have come from the dead door).
+    _wireDoors(token) {
+        const toHttp = (u) => String(u || '').replace(/^ws(s?):\/\//, 'http$1://').replace(/\/+$/, '');
+        this._doors = new DoorFailover({
+            token,
+            current: () => toHttp(this.socket && this.socket.baseUrl),
+            primary: this._doorPrimary,
+            getUnlock: () => (this.socket && this.socket.unlock) || '',
+            onSwitch: (origin) => (this.socket ? this.socket.switchEndpoint(wsBaseFromHttp(origin)) : false),
+            onStatus: (s) => this._doorStatus(s),
+        });
+        if (!this._doors.enabled) return;
+        this.socket.addEventListener('state', (ev) => {
+            const st = ev.detail.state;
+            if (st === SocketState.CONNECTED) this._doors.connected();
+            else if (st === SocketState.DISCONNECTED || st === SocketState.CONNECTING) this._doors.disconnected();
+        });
+    }
+
+    _doorStatus(s) {
+        let line = document.getElementById('reconnect-doors');
+        if (!line && this.reconnectSub) {
+            line = document.createElement('p');
+            line.id = 'reconnect-doors';
+            line.className = 'reconnect-diag reconnect-doors';
+            line.setAttribute('aria-live', 'polite');
+            this.reconnectSub.insertAdjacentElement('afterend', line);
+        }
+        const set = (t) => { if (line) { line.textContent = t; line.hidden = !t; } };
+        const secs = Math.round((s.nextInMs || 0) / 1000);
+        switch (s.phase) {
+            case 'trying': set('Trying backup links…'); break;
+            case 'switching': set('Switching to a backup link…'); pushLog('doors: switching to ' + s.url); break;
+            case 'waiting':
+                set(s.listOk === false
+                    ? `No backup link answered and the link list is unreachable. Still trying saved links (next in ${secs}s).`
+                    : `No backup link answered yet. Still trying backup links (next in ${secs}s).`);
+                break;
+            case 'switched':
+                set('');
+                this._toast('Reconnected through a backup link');
+                this._setStatus('connected', 'paired · backup link');
+                pushLog('doors: reconnected through ' + s.url);
+                break;
+            case 'ok': set(''); break;
+        }
+    }
+
     _wireUi() {
         this.viewBtns.forEach(btn => {
             btn.addEventListener('click', () => {
@@ -1695,6 +2504,7 @@ class App {
 
         this.btnNewTab.addEventListener('click', () => this._showNewTabChooser());
         this._wireVoiceChat();
+        this._wireDictation();
         this.btnMic.addEventListener('click', () => this._openVoiceManager());
 
         // Chat composer: send a message to the active tab's PTY (exactly like
@@ -1757,6 +2567,15 @@ class App {
             const fit = () => {
                 const vv = window.visualViewport;
                 appEl.style.height = vv.height + 'px';
+                // Matching the visual viewport's HEIGHT alone is not enough on
+                // iOS: raising the keyboard also scrolls the layout viewport, so
+                // without cancelling that offset the whole strip (and the code
+                // editor) slides out from under the keyboard. Rounded because a
+                // fractional translate blurs text on the bar, and iOS reports
+                // sub-pixel offsets mid-animation.
+                appEl.style.transform = vv.offsetTop
+                    ? `translateY(${Math.round(vv.offsetTop)}px)`
+                    : '';
                 // Keep the prompt in view as the keyboard animates — but ONLY if
                 // the user is already parked at the bottom. If they've scrolled up
                 // to read, yanking them back to the bottom on every keyboard
@@ -1793,13 +2612,34 @@ class App {
         // Tapping the terminal is the explicit "I want to type" gesture — this
         // is the ONLY place that raises the keyboard. Switching views (incl. from
         // the dashboard) never engages it on its own.
-        this.termEl.addEventListener('click', () => {
+        this.termEl.addEventListener('click', (e) => {
+            // A link opens in the browser; the anchor's own default does it —
+            // except a localhost address, which on this device means the
+            // phone. Those go through the daemon's port proxy to the Mac.
+            const link = e.target.closest?.('a.ansi-link');
+            if (link) {
+                const mac = this._macUrl(link.getAttribute('href'));
+                if (mac) {
+                    // In the app's own BROWSER view: the session token rides only
+                    // inside its frame, never into a browser tab's history.
+                    e.preventDefault();
+                    this._showView('web-view');
+                    if (this._webUrlInp) this._webUrlInp.value = link.getAttribute('href');
+                    this._openWeb(mac);
+                }
+                return;
+            }
+            // Ending a long-press selection is not a request to type.
+            const sel = document.getSelection();
+            if (sel && !sel.isCollapsed && this.termEl.contains(sel.anchorNode)) return;
             this._showView('terminal-view');
             this.kbd.show();
             this.kbd.focus();
         });
 
         this.reconnectRetry.addEventListener('click', () => {
+            this._unlockDeclined = false;
+            this._lastLockProbe = 0;
             this.reconnectSub.textContent = 'retrying now…';
             this.socket.retryNow();
         });
@@ -1845,7 +2685,9 @@ class App {
             this._updateChatBadge();
             this._renderChat();
             this._renderChatStatus();
-            setTimeout(() => { try { this.chatInput && this.chatInput.focus(); } catch (_) {} }, 60);
+            // Opening a view is not a tap on its composer: on a touch keyboard
+            // the caret waits for the tap (focusPolicy.js).
+            setTimeout(() => maybeFocus(this.chatInput), 60);
         }
         // Meet: same shape as chat, on the meeting's own counter. The transcript
         // lives server-side, so entry is a `?since=<cursor>` delta rather than a
@@ -1855,14 +2697,23 @@ class App {
             this._updateMeetBadge();
             this._pullMeetings();
             this._renderMeet();
-            setTimeout(() => { try { this.meetInput && this.meetInput.focus(); } catch (_) {} }, 60);
+            setTimeout(() => maybeFocus(this.meetInput), 60);
+        }
+        // Notes: built on first entry (the markup is static, the logic lazy).
+        if (target === 'notes-view') {
+            if (!this._notes) { try { this._notes = new SoaNotes(this); } catch (e) { console.warn('[notes]', e); } }
+            if (this._notes) this._notes.onShow();
+        } else if (this._notes) {
+            this._notes.onHide();
         }
         if (target === 'web-view') {
             this._refreshWebPorts();
             if (this._agentMode) this.socket.sendInput('browser-subscribe');
+            if (this._desktopMode) this.socket.sendInput('desktop-subscribe');
         } else if (this._agentMode) {
             this.socket.sendInput('browser-unsubscribe');   // pause stream when away
         }
+        if (target !== 'web-view' && this._desktopMode) this.socket.sendInput('desktop-unsubscribe');
         // Dashboard: render immediately, then keep the terminal-tail previews
         // live with a 1s tick while the view is open (cheap; stopped on leave).
         if (target === 'tiles-view') {
@@ -1873,6 +2724,10 @@ class App {
             clearInterval(this._tilesTimer);
             this._tilesTimer = null;
         }
+        // Code: mounted on first entry; hidden (not destroyed) on leave so
+        // unsaved buffers survive switching to the terminal and back.
+        if (target === 'code-view') this._showCode();
+        else if (this._code) this._code.hide();
         // System: poll host/cpu/ram/device while the view is open.
         if (target === 'widgets-view') {
             this._refreshWidgets();
@@ -2105,12 +2960,17 @@ class App {
         const tabs = (this._snapshot && this._snapshot.tabs) || [];
         const byId = new Map(tabs.map(t => [t.id, t]));
         // Prefer the supervisor list (full fleet); else the local tabs.
-        const rows = sup.length
+        let rows = sup.length
             ? sup.map(s => ({ sup: s, tab: byId.get(s.id) }))
             : tabs.map(t => ({ sup: null, tab: t }));
+        // Same view as the strip: archived tabs hidden, the rest in sort order.
+        const rowOf = new Map(rows.map(r => [r.sup ? r.sup.id : r.tab.id, r]));
+        rows = this._tabOrgOrder([...rowOf.keys()]).map(id => rowOf.get(id));
         if (!rows.length) {
             this._tilesHtml = null;   // so the next real rows always repaint over this
-            this.tilesEl.innerHTML = '<div class="m-tile-empty">No sessions yet — tap + to open one.</div>';
+            this.tilesEl.innerHTML = rowOf.size
+                ? '<div class="m-tile-empty">Every tab is archived — open the tab list to restore one.</div>'
+                : '<div class="m-tile-empty">No sessions yet — tap + to open one.</div>';
             return;
         }
         const hhmm = (ms) => { const d = new Date(ms); return d.getHours() + ':' + String(d.getMinutes()).padStart(2, '0'); };
@@ -2334,7 +3194,7 @@ class App {
         if (this._bcastPreIds) this._bcastCohort = 'selected';
         this._renderBroadcast();
         overlay.classList.add('visible');
-        setTimeout(() => { const i = document.getElementById('bcast-input'); if (i) i.focus(); }, 80);
+        setTimeout(() => maybeFocus(document.getElementById('bcast-input')), 80);
     }
 
     _closeBroadcast() {
@@ -2342,8 +3202,28 @@ class App {
         if (overlay) overlay.classList.remove('visible');
     }
 
+    // The tab's agent, from the same fields as its model badge.
+    _bcastKindOf(s) { return sessionMetadata(s || {}).agent || ''; }
+
     _renderBroadcast() {
-        const sessions = (this._manager && this._manager.sessions) || [];
+        const all = (this._manager && this._manager.sessions) || [];
+        // Agent filter (All / Claude / Codex): the cohort counts and the send
+        // both work inside it, so a Claude command never lands in a Codex tab.
+        const kinds = ['claude', 'codex'].filter(k => all.some(s => this._bcastKindOf(s) === k));
+        if (this._bcastKind == null) { try { this._bcastKind = localStorage.getItem('soa.m.bcastKind') || 'all'; } catch (_) { this._bcastKind = 'all'; } }
+        if (!kinds.includes(this._bcastKind)) this._bcastKind = 'all';
+        const kEl = document.getElementById('bcast-kinds');
+        const kLbl = document.getElementById('bcast-kinds-label');
+        const showKinds = kinds.length > 1 || (kinds.length === 1 && all.some(s => !this._bcastKindOf(s)));
+        if (kEl) {
+            kEl.hidden = !showKinds;
+            if (kLbl) kLbl.hidden = !showKinds;
+            const KL = { all: 'All agents', claude: 'Claude', codex: 'Codex' };
+            kEl.innerHTML = ['all', ...kinds].map(k =>
+                `<button class="bcast-chip${k === this._bcastKind ? ' on' : ''}" data-kind="${k}" aria-pressed="${k === this._bcastKind}">${KL[k]}<span class="bcast-n">${k === 'all' ? all.length : all.filter(s => this._bcastKindOf(s) === k).length}</span></button>`
+            ).join('');
+        }
+        const sessions = this._bcastKind === 'all' ? all : all.filter(s => this._bcastKindOf(s) === this._bcastKind);
         const count = (pred) => sessions.filter(pred).length;
         const cohorts = [
             { key: 'all', label: 'All', n: sessions.length },
@@ -2358,10 +3238,11 @@ class App {
         if (cEl) cEl.innerHTML = cohorts.map(c =>
             `<button class="bcast-chip${c.key === this._bcastCohort ? ' on' : ''}${c.n ? '' : ' empty'}" data-cohort="${c.key}">${escapeHtml(c.label)}<span class="bcast-n">${c.n}</span></button>`
         ).join('');
+        // Codex starts a fresh thread with /new, not /clear.
         const presets = [
             { label: 'continue', text: 'continue', enter: true },
             { label: '/compact', text: '/compact', enter: true },
-            { label: '/clear', text: '/clear', enter: true },
+            this._bcastKind === 'codex' ? { label: '/new', text: '/new', enter: true } : { label: '/clear', text: '/clear', enter: true },
             { label: 'Esc', hotkey: 'esc' },
             { label: 'Ctrl-C', hotkey: 'ctrl+c' },
         ];
@@ -2375,6 +3256,13 @@ class App {
                 const c = e.target.closest('[data-cohort]');
                 if (c) { this._bcastCohort = c.dataset.cohort; this._renderBroadcast(); }
             });
+            if (kEl) kEl.addEventListener('click', (e) => {
+                const c = e.target.closest('[data-kind]');
+                if (!c) return;
+                this._bcastKind = c.dataset.kind;
+                try { localStorage.setItem('soa.m.bcastKind', this._bcastKind); } catch (_) {}
+                this._renderBroadcast();
+            });
             if (pEl) pEl.addEventListener('click', (e) => {
                 const b = e.target.closest('[data-preset]');
                 if (!b) return;
@@ -2386,7 +3274,9 @@ class App {
     }
 
     _broadcastTargets() {
-        const sessions = (this._manager && this._manager.sessions) || [];
+        const all = (this._manager && this._manager.sessions) || [];
+        const k = this._bcastKind || 'all';
+        const sessions = k === 'all' ? all : all.filter(s => this._bcastKindOf(s) === k);
         const c = this._bcastCohort;
         if (c === 'selected' && this._bcastPreIds) return this._bcastPreIds.slice();
         if (c === 'all') return sessions.map(s => s.id);
@@ -2400,7 +3290,7 @@ class App {
 
     _sendBroadcast(preset) {
         const ids = this._broadcastTargets();
-        if (!ids.length) { this._toast('No sessions in that cohort.'); return; }
+        if (!ids.length) { this._toast(this._bcastKind && this._bcastKind !== 'all' ? 'No sessions in that cohort for this agent.' : 'No sessions in that cohort.'); return; }
         const enterEl = document.getElementById('bcast-enter');
         const wantEnter = enterEl ? enterEl.checked : true;
         if (preset && preset.hotkey) {
@@ -2523,6 +3413,7 @@ class App {
         // stays clean and the bubble still shows what you typed.
         let text = this._chatCommand(raw) || raw;
         // Type it into the PTY (newline submits, like pressing Enter in terminal).
+        this._markTabUsed(id);
         this._claimSize();
         this._voiceChat?.cancel();
         this._chatSending = true;
@@ -2564,20 +3455,38 @@ class App {
 
     _wireVoiceChat() {
         const mic = document.getElementById('chat-mic');
+        const view = document.getElementById('chat-view');
+        // The draft drives whether Send is on screen at all, so it is kept in
+        // sync from both directions: speech writing into the field, and the
+        // user typing or clearing it by hand.
+        const syncDraft = () => view.classList.toggle('vc-has-draft', !!this.chatInput.value.trim());
+        this.chatInput.addEventListener('input', syncDraft);
+        this._syncVoiceDraft = syncDraft;
         this._voiceChat = new VoiceChat({
             onDraft: text => { this.chatInput.value = text; this.chatInput.dispatchEvent(new Event('input')); },
             onState: state => {
                 const active = this._voiceChat.active;
-                mic.textContent = active ? 'Done' : 'Talk';
+                // The glyph never changes — the button's STATE does (colour,
+                // halo, pulse). Swapping the icon mid-turn is what made the old
+                // Talk/Done control read as two different buttons.
                 mic.setAttribute('aria-pressed', String(active));
-                this._voiceStatus(({ starting: 'Opening microphone…', listening: 'Listening… Tap Done when finished.',
-                    finishing: 'Finishing…', review: 'Review your message, then Send.', idle: 'Tap Talk, review your message, then Send.' })[state]);
+                mic.setAttribute('aria-label', active ? 'Stop listening' : 'Speak a message');
+                view.classList.toggle('vc-listening', state === 'listening');
+                view.classList.toggle('vc-starting', state === 'starting');
+                if (!active) view.style.setProperty('--mic', '0');
+                this._voiceStatus(({ starting: 'Opening the microphone…', listening: 'Listening — tap the mic when you are done.',
+                    finishing: 'Finishing…', review: 'Check it reads right, then send.', idle: 'Tap the mic and speak.' })[state]);
+                syncDraft();
             },
             onError: text => this._voiceStatus(text),
+            // Written straight to the custom property: the ring, the halo and
+            // the status dot all read it, so they can never fall out of step.
+            onLevel: v => view.style.setProperty('--mic', v.toFixed(3)),
         });
         mic.addEventListener('click', () => {
             if (this._voiceChat.active) this._voiceChat.stop();
             else {
+                this._dictation?.stop();
                 this._stopMicMonitor();
                 this.chatInput.blur();
                 this._voiceChat.start(this.chatInput.value);
@@ -2593,6 +3502,62 @@ class App {
             if (document.hidden) { this._voiceChat.cancel(); window.speechSynthesis?.cancel(); }
         });
         if (!this._voiceChat.supported) this._voiceStatus('Use your keyboard’s dictation microphone to speak a message.');
+        syncDraft();
+    }
+
+    // Dictation (⋯ sheet → Dictate): speech typed into whichever field has
+    // focus — the terminal's compose box, the chat composer, a search field.
+    // The compose box forwards what lands in it as term-keys, so the terminal
+    // receives dictated words exactly as if they were typed; nothing presses
+    // Enter. The light on the top-bar mic shows it is running. Engine choice,
+    // capture and typing live in dictation.js (shared with the desktop).
+    _wireDictation() {
+        const btn = document.getElementById('btn-dictate');
+        const cap = document.getElementById('dictate-cap');
+        if (!btn) return;
+        const light = document.createElement('span');
+        light.className = 'dictate-light';
+        light.setAttribute('aria-hidden', 'true');
+        light.hidden = true;
+        this.btnMic.appendChild(light);
+        const STATE_TEXT = { listening: 'listening', transcribing: 'transcribing', error: 'problem' };
+        let lastNotice = 0;
+        this._dictation = new Dictation({
+            // Mac Whisper behind the paired daemon's /preview/6082, with the same
+            // token + unlock as every other API call. This page may be served by
+            // another origin (the public site): the daemon answers its
+            // allowlisted origins with CORS. No paired daemon → no URL, and the
+            // browser engines start at once.
+            whisperUrl: p => {
+                const b = this.socket && this.socket.baseUrl;
+                if (!b || !/^(wss?|https?):\/\//i.test(b)) return null;
+                return this._apiUrl('/preview/6082' + p);
+            },
+            onState: st => {
+                light.hidden = !st.on;
+                light.dataset.state = st.on ? st.state : 'idle';
+                btn.setAttribute('aria-pressed', String(st.on));
+                if (cap) cap.textContent = st.on ? 'Dictating' : 'Dictate';
+                const text = st.on ? 'Dictation on · ' + st.label + ' · ' + (st.detail || STATE_TEXT[st.state] || '') : 'Dictation off';
+                btn.title = text;
+                light.title = text;
+                if (st.on && st.state === 'error' && st.detail) this._toast(st.detail);
+            },
+            onNotice: text => {
+                // "Not typed" can repeat with every phrase; one toast per few seconds.
+                if (/^Not typed/.test(text) && Date.now() - lastNotice < 4000) return;
+                lastNotice = Date.now();
+                this._toast(text);
+            },
+        });
+        btn.addEventListener('click', () => {
+            if (this._dictation.on) { this._dictation.stop(); this._toast('Dictation off'); return; }
+            // One microphone: the chat's own voice turn and the mic test yield.
+            this._voiceChat?.cancel();
+            this._stopMicMonitor();
+            this._dictation.start();
+            this._toast('Dictation on — tap a text field and speak');
+        });
     }
 
     async _openVoiceManager() {
@@ -2606,7 +3571,7 @@ class App {
             this._voiceManagerId = r.tab.id;
             this._applySnapshot({ ...this._snapshot, tabs: r.tabs });
             this._switchTabLocal(r.tab.id);
-            this._voiceStatus(r.created ? 'Manager terminal opened. Finish any sign-in or approval in TERM, then Talk.' : 'Ready. Tap Talk, review, then Send.');
+            this._voiceStatus(r.created ? 'Manager terminal opened — finish any sign-in in TERM first.' : 'Tap the mic and speak.');
         } catch (err) { this._voiceStatus(err.message); }
         finally { this._openingVoiceManager = false; }
     }
@@ -3393,6 +4358,10 @@ class App {
         this._webEmpty = document.getElementById('web-empty');
         this._agentFrame = document.getElementById('agent-frame');
         this._agentToggle = document.getElementById('agent-toggle');
+        this._desktopFrame = document.getElementById('desktop-frame');
+        this._desktopEmpty = document.getElementById('desktop-empty');
+        this._desktopToggle = document.getElementById('desktop-toggle');
+        this._desktopRetry = document.getElementById('desktop-retry');
         const go = document.getElementById('web-go');
         const reload = document.getElementById('web-reload');
         if (!this._webFrame) return;
@@ -3400,6 +4369,7 @@ class App {
         const openUrl = (raw) => {
             const u = (raw || '').trim();
             if (!u) return;
+            if (this._desktopMode) this._setDesktopMode(false);
             if (this._agentMode) { this._agentNavigate(u); return; }
             this._openWeb(this._resolveWebTarget(u));
         };
@@ -3407,6 +4377,7 @@ class App {
         this._webPortSel.addEventListener('change', () => {
             const p = this._webPortSel.value;
             if (!p) return;
+            if (this._desktopMode) this._setDesktopMode(false);
             this._webUrlInp.value = '';
             if (this._agentMode) this._agentNavigate('localhost:' + p);
             else this._openWeb(this._proxyUrl(`/preview/${p}/`));
@@ -3416,18 +4387,47 @@ class App {
         if (reload) reload.addEventListener('click', () => { if (!this._agentMode && this._webFrame.src) this._webFrame.src = this._webFrame.src; });
 
         if (this._agentToggle) this._agentToggle.addEventListener('click', () => this._setAgentMode(!this._agentMode));
-        // Full control of the Mac (tap, scroll, type) is a separate page served
-        // by the soa-desktop-remote service through the preview proxy, so it
-        // rides the same tunnel and pairing. Opened as its own tab: it wants the
-        // whole viewport and its own gesture handling.
+        if (this._desktopToggle) this._desktopToggle.addEventListener('click', () => this._setDesktopMode(!this._desktopMode));
+        if (this._desktopRetry) this._desktopRetry.addEventListener('click', () => this.socket.sendInput('desktop-restart'));
+        // Full control (tap, scroll, type) is a separate page served by the
+        // soa-desktop-remote service through the preview proxy, so it rides the
+        // same tunnel and pairing. Opened as its own tab: it wants the whole
+        // viewport and its own gesture handling.
         const control = document.getElementById('desktop-control');
         if (control) control.addEventListener('click', () => {
-            window.open(this._proxyUrl('/preview/6081/'), '_blank', 'noopener');
+            openMacControl(this._proxyUrl('/preview/6081/'));
         });
         // The same page from the ⋯ sheet, so it is reachable without finding WEB.
         const macTile = document.getElementById('btn-mac');
         if (macTile) macTile.addEventListener('click', () => {
-            window.open(this._proxyUrl('/preview/6081/'), '_blank', 'noopener');
+            openMacControl(this._proxyUrl('/preview/6081/'));
+        });
+        // System health (⋯ → Health): temperature, heavy processes and the
+        // monitor / auto-stop switches, from soa-health via /preview/6084/.
+        const healthTile = document.getElementById('btn-health');
+        if (healthTile) healthTile.addEventListener('click', () => this._openHealth(null));
+        const usageAccountsTile = document.getElementById('btn-usage-accounts');
+        if (usageAccountsTile) usageAccountsTile.addEventListener('click', async () => {
+            try {
+                const { openQuotaAccountsSheet } = await import('./quotaAccounts.js?v=burn-avg-20261119');
+                openQuotaAccountsSheet({ api: p => this._proxyUrl(p), available: !!this.socket?.baseUrl });
+            } catch (_) { this._toast?.('Account monitor could not load. Reload and retry.'); }
+        });
+        // ⋯ → Artifacts: the claude.ai pages the agents made, from soa-artifacts
+        // via /preview/6085/, scoped to this tab's project or to all of them.
+        const artifactsTile = document.getElementById('btn-artifacts');
+        if (artifactsTile) artifactsTile.addEventListener('click', () => this._openArtifacts());
+        // ⋯ → Permissions: what can reach this Mac and what this phone allows,
+        // from soa-permissions via /preview/6086/ plus the daemon's own status.
+        const permissionsTile = document.getElementById('btn-permissions');
+        if (permissionsTile) permissionsTile.addEventListener('click', () => this._openPermissions());
+        // Settings → Permissions opens the same sheet.
+        const permissionsSetting = document.getElementById('btn-settings-permissions');
+        if (permissionsSetting) permissionsSetting.addEventListener('click', () => { this._closeSettings?.(); this._openPermissions(); });
+        // A second notification tapped while this page is already open.
+        window.addEventListener('hashchange', () => {
+            const f = parseHealthLink(location.hash);
+            if (f) { this._clearHealthHash(); this._openHealth(f); }
         });
 
         // Tap the live agent view → forward as a click at the page's coords.
@@ -3448,6 +4448,7 @@ class App {
     }
 
     _setAgentMode(on) {
+        if (on && this._desktopMode) this._setDesktopMode(false);
         this._agentMode = on;
         if (this._agentToggle) this._agentToggle.setAttribute('aria-pressed', on ? 'true' : 'false');
         if (this._agentFrame) this._agentFrame.hidden = !on;
@@ -3455,6 +4456,46 @@ class App {
         if (this._webEmpty) this._webEmpty.style.display = on ? 'none' : '';
         if (this._webUrlInp) this._webUrlInp.placeholder = on ? 'agent browser — type a URL' : 'localhost:3000 or https://…';
         this.socket.sendInput(on ? 'browser-subscribe' : 'browser-unsubscribe');
+    }
+
+    _setDesktopMode(on) {
+        if (on && this._agentMode) this._setAgentMode(false);
+        this._desktopMode = on;
+        this._desktopToggle?.setAttribute('aria-pressed', on ? 'true' : 'false');
+        this._desktopToggle?.closest('.web-bar')?.classList.toggle('desktop-mode', on);
+        if (this._desktopRetry) this._desktopRetry.hidden = !on;
+        if (this._desktopFrame) {
+            this._desktopFrame.hidden = !on || !this._desktopFrame.src;
+            if (!on) this._desktopFrame.removeAttribute('src');
+        }
+        if (this._desktopEmpty) {
+            this._desktopEmpty.hidden = !on;
+            if (on) this._desktopEmpty.textContent = 'Start screen sharing from ⋯ MORE on the Mac.';
+        }
+        if (this._webFrame) this._webFrame.style.display = on ? 'none' : (this._webFrame.src ? 'block' : '');
+        if (this._webEmpty) this._webEmpty.style.display = on ? 'none' : '';
+        this.socket.sendInput(on ? 'desktop-subscribe' : 'desktop-unsubscribe');
+    }
+
+    _onDesktopFrame(d) {
+        if (!this._desktopMode || this._currentView !== 'web-view' || !d?.data || !this._desktopFrame) return;
+        this._desktopFrame.src = 'data:image/jpeg;base64,' + d.data;
+        this._desktopFrame.hidden = false;
+        if (this._desktopEmpty) this._desktopEmpty.hidden = true;
+    }
+
+    _onDesktopStatus(d) {
+        if (!this._desktopMode || !this._desktopEmpty || !d) return;
+        if (d.state === 'live' || d.state === 'ready') {
+            if (this._desktopFrame?.src) return;
+            this._desktopEmpty.textContent = 'Connecting to the Mac display…';
+        } else {
+            if (this._desktopFrame) { this._desktopFrame.hidden = true; this._desktopFrame.removeAttribute('src'); }
+            this._desktopEmpty.textContent = d.state === 'error'
+                ? (d.message || 'Screen capture unavailable.')
+                : 'Start screen sharing from ⋯ MORE on the Mac.';
+        }
+        this._desktopEmpty.hidden = false;
     }
 
     async _agentCmd(action, args) {
@@ -3540,6 +4581,144 @@ class App {
     // origin — the client may be served from Vercel or a cached SW, where a
     // relative /preview/ would 404 to the SoA landing page). Carry the session
     // token so the proxy is reachable from a remote device.
+    // ⋯ → Health, or a notification's deep link (focus = parseHealthLink()).
+    // On the Mac's own origin the sheet calls soa-health same-origin. On another
+    // origin (the public companion) it calls the paired Mac's /preview/6084/
+    // cross-origin: the daemon answers CORS for that origin and soa-health takes
+    // a cross-site request from it through the proxy. If the Mac's soa-health
+    // refuses (an older one), the sheet shows the alert and a link to the Mac's
+    // own companion with the same alert preselected.
+    _openHealth(focus) {
+        const urlFor = p => this._proxyUrl('/preview/6084' + p);
+        // No socket yet means no paired Mac: never call this page's own origin
+        // when it is not the Mac (on the public site that is the landing page).
+        const paired = !!(this.socket && this.socket.baseUrl);
+        const local = sameOrigin(urlFor('/status'));
+        const home = paired && !local ? this._healthHomeUrl(focus) : null;
+        if (!paired && !local) return openHealthSheet({ urlFor, away: { href: null }, focus });
+        openHealthSheet({ urlFor, focus, fallback: home ? { href: home } : null });
+    }
+
+    // ⋯ → Artifacts. Same origin rules as Health: never call this page's own
+    // origin when it is not the Mac; on another origin call the paired Mac's
+    // /preview/6085/ cross-origin, with its own companion as the way out if
+    // that is refused.
+    _openArtifacts() {
+        const urlFor = p => this._proxyUrl('/preview/6085' + p);
+        const paired = !!(this.socket && this.socket.baseUrl);
+        const local = sameOrigin(urlFor('/artifacts'));
+        const t = this._snapshot?.tabs?.find(x => x.id === this._activeTabId);
+        const tab = t && t.cwd ? { cwd: t.cwd, title: this._tabName(t.id) } : null;
+        if (!paired && !local) return openArtifactsSheet({ urlFor, tab, away: { href: null } });
+        const home = paired && !local ? this._healthHomeUrl(null) : null;
+        openArtifactsSheet({ urlFor, tab, fallback: home ? { href: home } : null });
+    }
+
+    // ⋯ → Permissions. Same origin rules as Health: never call this page's own
+    // origin when it is not the Mac; on another origin call the paired Mac's
+    // /preview/6086/ and /api/ cross-origin, with its own companion as the way
+    // out if that is refused. The module is shared with the dashboard and
+    // loaded on first use, so a missing or stale copy can never stop the
+    // companion itself from starting.
+    async _openPermissions() {
+        let mod;
+        try { mod = await import('./permissions.js'); } catch (e) {
+            this._toast?.('Permissions could not load. Reload and try again.');
+            return;
+        }
+        const svcFor = p => this._proxyUrl('/preview/6086' + p);
+        const apiFor = p => this._apiUrl(p);
+        const postFor = (p, b) => this._api(p, b || {});
+        const paired = !!(this.socket && this.socket.baseUrl);
+        const local = sameOrigin(svcFor('/permissions'));
+        if (!paired && !local) return mod.openPermissionsSheet({ svcFor, apiFor, postFor, away: { href: null } });
+        const home = paired && !local ? this._healthHomeUrl(null) : null;
+        mod.openPermissionsSheet({ svcFor, apiFor, postFor, fallback: home ? { href: home } : null });
+    }
+
+    _openPendingHealth() {
+        const f = PENDING_HEALTH;
+        if (!f) return;
+        PENDING_HEALTH = null;
+        this._clearHealthHash();
+        this._openHealth(f);
+    }
+
+    _clearHealthHash() {
+        try {
+            if (/(?:^#|&)health=/.test(location.hash) && history.replaceState) {
+                history.replaceState(history.state, '', location.pathname + location.search);
+            }
+        } catch (_) {}
+    }
+
+    // The paired Mac's own companion (same alert preselected), for when this
+    // origin cannot use the monitor. An in-app hand-off only; push links never
+    // carry a token.
+    _healthHomeUrl(focus) {
+        const b = this.socket && this.socket.baseUrl;
+        if (!b) return null;
+        try {
+            const u = new URL('/m/', b.replace(/^ws(s?):\/\//, 'http$1://'));
+            if (this.socket.token) u.searchParams.set('t', this.socket.token);
+            return u.toString() + healthLinkHash(focus);
+        } catch (_) { return null; }
+    }
+
+    /* ── CODE view ── */
+
+    // The active tab's folder, from the daemon's own snapshot (tabs[].cwd —
+    // the same field Artifacts uses), so a `cd` in the shell moves it too.
+    _activeCwd() {
+        const t = this._snapshot?.tabs?.find(x => x.id === this._activeTabId);
+        return (t && t.cwd) || '';
+    }
+
+    async _showCode() {
+        const section = document.getElementById('code-view');
+        if (!section) return;
+        if (this._code) { this._code.show(); this._codeFollowCwd(); return; }
+        if (this._codeLoading) return;
+        this._codeLoading = true;
+        try {
+            const mod = await import('/assets/codePanel.js?v=code-20261106b');
+            // The same origin + credentials as _apiUrl / _proxyUrl: the paired
+            // Mac's http(s) origin, its token, and the unlock it issued. Passed
+            // as functions so a reconnect through another door is picked up.
+            const backend = () => ((this.socket && this.socket.baseUrl)
+                ? this.socket.baseUrl.replace(/^ws(s?):\/\//, 'http$1://').replace(/\/+$/, '')
+                : location.origin);
+            const token = () => (this.socket && this.socket.token) || '';
+            const unlock = () => this.socket?.unlock || readUnlock(this._unlockOwnerFor(backend())) || '';
+            section.textContent = '';
+            this._code = mod.mountCodePanel(section, {
+                layout: 'phone', backend, token, unlock,
+                getCwd: () => this._activeCwd(),
+            });
+            this._codeCwd = this._activeCwd();
+            if (this._currentView === 'code-view') this._code.show();
+            else this._code.hide();
+        } catch (e) {
+            console.warn('[code]', e);
+            section.innerHTML = '<p class="code-view-msg">The code editor could not load. Reload the app and try again.</p>';
+        } finally {
+            this._codeLoading = false;
+        }
+    }
+
+    // Follow tab switches (and cds) while nothing is unsaved; with unsaved
+    // edits the panel keeps its project and offers the switch itself.
+    _codeFollowCwd() {
+        if (!this._code) return;
+        const cwd = this._activeCwd();
+        if (!cwd || cwd === this._codeCwd) return;
+        // While it is on screen the panel follows the tab by itself.
+        if (this._currentView === 'code-view') { this._codeCwd = cwd; return; }
+        if (this._code.isDirty()) return;
+        this._codeCwd = cwd;
+        this._code.setRoot(cwd);
+    }
+
     _proxyUrl(path) {
         const base = (this.socket && this.socket.baseUrl)
             ? this.socket.baseUrl.replace(/^ws(s?):\/\//, 'http$1://').replace(/\/+$/, '')
@@ -3547,6 +4726,10 @@ class App {
         const tok = this.socket && this.socket.token;
         let url = base + path;
         if (tok) url += (url.includes('?') ? '&' : '?') + 't=' + encodeURIComponent(tok);
+        // This desktop's own unlock, for when iOS has dropped the cookie. The
+        // frame URL never becomes a top-level history entry.
+        const unlock = readUnlock(this._unlockOwnerFor(base));
+        if (unlock) url += (url.includes('?') ? '&' : '?') + 'u=' + encodeURIComponent(unlock);
         return url;
     }
 
@@ -3724,7 +4907,11 @@ class App {
         if (this._reconnectTimer) { clearTimeout(this._reconnectTimer); this._reconnectTimer = null; }
         this.reconnectOverlay.hidden = false;
         if (text) this.reconnectSub.textContent = text;
+        this._mountSavedLinks(document.getElementById('reconnect-saved'));
         this.reconnectRetry.hidden = false;
+        // The way back in that needs neither the QR nor the old token: the
+        // desktop's link + its pairing password (when the desktop allows it).
+        if (this.reconnectPassword) this.reconnectPassword.hidden = false;
     }
     _hideReconnect() {
         if (this._reconnectTimer) { clearTimeout(this._reconnectTimer); this._reconnectTimer = null; }
@@ -3732,12 +4919,15 @@ class App {
         this.reconnectDiag.hidden = true;
         this.reconnectRetry.hidden = true;
         this.reconnectOpenBrowser.hidden = true;
+        if (this.reconnectCloud) this.reconnectCloud.hidden = true;
+        if (this.reconnectPassword) this.reconnectPassword.hidden = true;
     }
 
     _showDiagnosis(diag) {
         if (diag === Diagnosis.CONNECTED || diag === Diagnosis.NONE) {
             this.reconnectDiag.hidden = true;
             this.reconnectOpenBrowser.hidden = true;
+            if (this.reconnectCloud) this.reconnectCloud.hidden = true;
             return;
         }
         // A real diagnosis (captive portal, server unreachable, offline) is a
@@ -3754,10 +4944,14 @@ class App {
                     'WiFi login required — complete the WiFi sign-in page, then tap RETRY.';
                 this.reconnectOpenBrowser.hidden = false;
                 break;
-            case Diagnosis.SERVER_UNREACHABLE:
+            case Diagnosis.SERVER_UNREACHABLE: {
+                const cloud = !!readCloudConfig();
                 this.reconnectDiag.textContent =
-                    'Desktop not reachable on this network. Public WiFi often blocks local connections — re-scan the PUB (tunnel) QR code from the desktop.';
+                    'Desktop not reachable on this network. Public WiFi often blocks local connections — re-scan the PUB (tunnel) QR code from the desktop.'
+                    + (cloud ? ' Or tap FIND MY DESKTOP to look up its current address with your account.' : '');
+                if (this.reconnectCloud) this.reconnectCloud.hidden = !cloud;
                 break;
+            }
             case Diagnosis.NETWORK_OFFLINE:
                 this.reconnectDiag.textContent =
                     'No internet connection. Connect to a network and tap RETRY.';
@@ -3823,6 +5017,7 @@ class App {
             this.chatInput.value = this._chatDrafts.get(id) || '';
         }
         if (id == null) return;
+        if (this._activeTabId !== id) this._markTabUsed(id, true);
         if (this._activeTabId !== id && this._snapshot) {
             this._activeTabId = id;
             this._applySnapshot(this._snapshot);
@@ -3837,6 +5032,7 @@ class App {
         // Server sends: { tabs: [{id, title, cols, rows, exited}], activeId: N }
         // Normalize to the shape our renderer expects.
         const rawTabs = snap.tabs || [];
+        if (reconcile(this._tabOrg, this._tabOrgKey(), rawTabs)) saveRecord(this._tabOrgStore, this._tabOrg);
         for (const [id, images] of this._chatAttachments?.drafts || []) {
             if (!rawTabs.some(t => t.id === id)) this._chatAttachments.remove(id, images);
         }
@@ -3887,6 +5083,7 @@ class App {
             const savedTab = recent && rawTabs.find(t => this._history.key(this._historySource, t) === recent.key);
             activeId = savedTab ? savedTab.id : idList.includes(snap.activeId) ? snap.activeId
                 : (idList.includes(this._activeTabId) ? this._activeTabId : (idList[0] || 0));
+            this._rememberLink();
         } else if (this._adoptNewTabIds && idList.includes(snap.activeId) && !this._adoptNewTabIds.has(snap.activeId)) {
             this._adoptNewTabIds = null;
             activeId = snap.activeId;
@@ -3894,6 +5091,22 @@ class App {
             // Keep the device-local active tab; fall back to the first tab only if
             // the one we were viewing is gone (e.g. it was just closed).
             activeId = idList.includes(this._activeTabId) ? this._activeTabId : (idList[0] || 0);
+        }
+        // A saved-connection tap's tab: taken from the first snapshot that has
+        // tabs (a rehydrating desktop may send an empty one first), then gone.
+        // Same id first — titles get renumbered, ids don't; a title stands in
+        // only when that id is gone and the title is unique.
+        const resume = this._takeResume(rawTabs);
+        if (resume) {
+            const byTitle = resume.tabTitle ? rawTabs.filter(t => String(t.title || '').slice(0, 120) === resume.tabTitle) : [];
+            const wanted = rawTabs.find(t => t.id === resume.tabId) || (byTitle.length === 1 ? byTitle[0] : null);
+            if (wanted) activeId = wanted.id;
+        }
+        // A fresh load does not land on a tab this device archived (it would
+        // be missing from the strip) while any other tab is still on it.
+        if (!this._hasReceivedSnapshot && isArchived(this._tabOrg, this._tabOrgKey(), activeId)) {
+            const vis = idList.find(id => !isArchived(this._tabOrg, this._tabOrgKey(), id));
+            if (vis != null) activeId = vis;
         }
         const tabs = rawTabs.map((t, i) => ({
             index: i,
@@ -3919,8 +5132,11 @@ class App {
             this._chatDrafts.set(this._activeTabId, this.chatInput.value);
             this.chatInput.value = this._chatDrafts.get(activeId) || '';
         }
+        if (this._activeTabId !== activeId) this._markTabUsed(activeId, true);
         this._activeTab = newActiveTab;
         this._activeTabId = activeId;
+        this._codeFollowCwd();
+        if (this._linkId) this._links.setTab(this._linkId, rawTabs.find(t => t.id === activeId));
         pushLog(`snapshot: raw=${JSON.stringify(snap.activeId)} → resolved activeId=${activeId} tabs=[${idList.join(',')}]`);
         console.log('%c[app] snapshot activeId=' + activeId + ' (type: ' + typeof activeId + ')', 'color:#ff9');
 
@@ -3933,6 +5149,7 @@ class App {
         }
 
         this._connectedDevices = snap.connectedDevices || 0;
+        this._stripTabs = tabs;
         this._renderTabs(tabs);
         this._updateTabChip();
         if (this.tabsheetOverlay && this.tabsheetOverlay.classList.contains('open')) this._renderTabSheet();
@@ -3953,11 +5170,18 @@ class App {
             }
             this._tabStatuses.set(t.id, t.status);
         }
+        // Archived tabs stay off the strip; the rest follow the sort mode.
+        const all = tabs;
+        const order = this._tabOrgOrder(all.map(t => t.id));
+        const byId = new Map(all.map(t => [t.id, t]));
+        tabs = order.map(id => byId.get(id));
+        this.tabsEl.classList.toggle('tabs-sorted', this._tabOrg.sort !== 'manual');
         const frag = document.createDocumentFragment();
         for (const t of tabs) {
             const el = document.createElement('button');
             el.type = 'button';
             el.className = 'tab' + (t.active ? ' active' : '');
+            if (t.active) el.setAttribute('aria-current', 'true');
             el.dataset.tabIndex = String(t.index);
             el.dataset.tabId = String(t.id);
             // Prefer our locally-detected agent status (server sends none);
@@ -3981,7 +5205,7 @@ class App {
         // used to rebuild it, restarting each tab's status pulse. The live DOM
         // must still match (a cancelled drag can leave tabs reordered), so
         // its order and active tab are checked too.
-        const sig = tabs.map(t => [t.id, t.index, t.name, t.active ? 1 : 0,
+        const sig = this._tabOrg.sort + '\u0003' + tabs.map(t => [t.id, t.index, t.name, t.active ? 1 : 0,
             (this._mobileStatus && this._mobileStatus.get(t.id)) || t.status || ''].join('\u0001')).join('\u0002');
         const live = Array.from(this.tabsEl.children, el => el.dataset.tabId || '+').join(',');
         const want = tabs.map(t => String(t.id)).concat('+').join(',');
@@ -3991,6 +5215,15 @@ class App {
         this._tabsSig = sig;
         this.tabsEl.innerHTML = '';
         this.tabsEl.appendChild(frag);
+        // Bring the current tab into view when it changes (a switch from
+        // another device, a resumed session) — not on every repaint, which
+        // would fight the user scrolling the strip.
+        const active = tabs.find(t => t.active);
+        if (active && active.id !== this._tabsScrolledTo) {
+            this._tabsScrolledTo = active.id;
+            const el = this.tabsEl.querySelector('.tab.active');
+            if (el) requestAnimationFrame(() => { try { el.scrollIntoView({ inline: 'center', block: 'nearest', behavior: 'smooth' }); } catch (_) {} });
+        }
     }
 
     /* ── Overflow actions sheet ── */
@@ -4002,9 +5235,11 @@ class App {
         // screen, so it never bounces out to the system browser.
         const scanBtn = document.getElementById('btn-scan');
         if (scanBtn) scanBtn.addEventListener('click', () => {
-            this._showWelcome('Scan the desktop QR code to reconnect this phone.');
+            this._showWelcome('Scan the code on your computer again to reconnect this phone.');
             this._openScanner();
         });
+        const reloadBtn = document.getElementById('btn-reload-app');
+        if (reloadBtn) reloadBtn.addEventListener('click', () => this._reloadApp());
         if (this.overflowOverlay) {
             this.overflowOverlay.addEventListener('click', (e) => {
                 if (e.target === this.overflowOverlay) this._closeOverflow();
@@ -4016,13 +5251,51 @@ class App {
             // Settings closes this sheet and opens the settings overlay.
             const grid = this.overflowOverlay.querySelector('.overflow-grid');
             if (grid) grid.addEventListener('click', (e) => {
-                if (e.target.closest('.overflow-btn')) this._closeOverflow();
+                if (e.target.closest('.overflow-btn')) { this._closeOverflow(); return; }
+                // The whole tile is the target, caption included — not just the
+                // icon square in its middle.
+                const tile = e.target.closest('.overflow-tile');
+                const btn = tile && tile.querySelector('.overflow-btn');
+                if (btn && !btn.disabled) btn.click();
             });
         }
     }
 
     _openOverflow() {
         if (this.overflowOverlay) this.overflowOverlay.classList.add('open');
+    }
+
+    // Reload app (⋯ sheet): a fresh UI without quitting the home-screen app.
+    // Unlike Force reload in Settings this keeps the cache and every key in
+    // storage (token, unlock, saved links, preferred door); it only asks the
+    // service worker for an update, lets a new one take over, then reloads.
+    async _reloadApp() {
+        if (this._reloadingApp) return;
+        if ((this._chatSending || this._chatAttachments?.drafts.size)
+            && !confirm('A message or image is still being sent. Reload anyway?')) return;
+        this._reloadingApp = true;
+        this._voiceStatus?.('Reloading…');
+        try { this._saveHistory(); } catch (_) {}
+        try {
+            const sw = navigator.serviceWorker;
+            const reg = sw && !window.Capacitor ? await sw.getRegistration() : null;
+            if (reg) {
+                const wait = (ms) => new Promise(r => setTimeout(r, ms));
+                await Promise.race([reg.update().catch(() => {}), wait(3000)]);
+                const next = reg.waiting || reg.installing;
+                if (next) {
+                    // Let the new worker take over before reloading, or the
+                    // reload is answered from the old worker's cache.
+                    next.postMessage({ type: 'SKIP_WAITING' });
+                    await Promise.race([new Promise(r => {
+                        const done = () => { if (next.state === 'activated' || next.state === 'redundant') r(); };
+                        next.addEventListener('statechange', done);
+                        done();
+                    }), wait(4000)]);
+                }
+            }
+        } catch (_) {}
+        location.reload();
     }
 
     _closeOverflow() {
@@ -4041,8 +5314,119 @@ class App {
             if (closeBtn) closeBtn.addEventListener('click', () => this._closeTabSheet());
         }
         if (this.tabsheetSearch) {
-            this.tabsheetSearch.addEventListener('input', () => this._renderTabSheet());
+            this.tabsheetSearch.addEventListener('input', () => { this._tabsheetHi = 0; this._renderTabSheet(); });
+            this.tabsheetSearch.addEventListener('keydown', (e) => this._onTabSheetKey(e));
         }
+        const sort = document.getElementById('tabsheet-sort');
+        if (sort) sort.addEventListener('click', (e) => {
+            const b = e.target.closest('[data-sort]');
+            if (b) this._setTabSort(b.dataset.sort);
+        });
+        // Hold re-sorts while a finger (or mouse) is on the strip, so a tab
+        // never moves out from under it; catch up once it lets go.
+        if (this.tabsEl) {
+            const on = () => { this._tabsTouching = true; };
+            const off = () => { if (!this._tabsTouching) return; this._tabsTouching = false; this._queueTabResort(); };
+            this.tabsEl.addEventListener('pointerenter', on);
+            this.tabsEl.addEventListener('pointerdown', on);
+            this.tabsEl.addEventListener('pointerleave', off);
+            this.tabsEl.addEventListener('pointerup', (e) => { if (e.pointerType !== 'mouse') off(); });
+            this.tabsEl.addEventListener('pointercancel', off);
+        }
+    }
+
+    /* ── Tab organizer: archive · sort (per-device view state) ── */
+
+    // The daemon this page talks to — the same key the session history uses.
+    _tabOrgKey() { return this._historySource || location.origin; }
+
+    // Display order for `ids` (manual order in): archived tabs dropped, the
+    // rest sorted. A computed order is kept for TAB_RESORT_MS, and while the
+    // pointer is on the strip, unless a user action marked it stale.
+    _tabOrgOrder(ids) {
+        const key = this._tabOrgKey();
+        const arch = archivedIds(this._tabOrg, key);
+        const visible = ids.filter(id => !arch.has(String(id)));
+        const mode = this._tabOrg.sort;
+        if (mode === 'manual') { this._tabOrder = null; return visible; }
+        const now = Date.now();
+        const cached = this._tabOrder;
+        if (cached && !this._tabOrderStale && (this._tabsTouching || now - this._tabOrderAt < TAB_RESORT_MS)) {
+            const keep = cached.filter(id => visible.includes(id));
+            return keep.concat(visible.filter(id => !keep.includes(id)));
+        }
+        this._tabOrder = sortIds(visible, mode, {
+            activityOf: id => this._tabOutputAt.get(id) || 0,
+            usedOf: id => lastUsed(this._tabOrg, key, id),
+        });
+        this._tabOrderAt = now;
+        this._tabOrderStale = false;
+        return this._tabOrder.slice();
+    }
+
+    // Background change (output, a tab used): repaint once the throttle
+    // window is over and the pointer is off the strip.
+    _queueTabResort() {
+        if (this._tabOrg.sort === 'manual' || this._tabResortT) return;
+        const wait = Math.max(250, TAB_RESORT_MS - (Date.now() - this._tabOrderAt));
+        this._tabResortT = setTimeout(() => {
+            this._tabResortT = null;
+            if (this._tabsTouching) { this._queueTabResort(); return; }
+            this._refreshTabView();
+        }, wait);
+    }
+
+    // User action (sort mode, archive): re-sort now.
+    _refreshTabView(fresh) {
+        if (fresh) this._tabOrderStale = true;
+        if (this._stripTabs) this._renderTabs(this._stripTabs);
+        this._updateTabChip();
+        if (this._tilesTimer) this._renderTiles();
+        if (this.tabsheetOverlay && this.tabsheetOverlay.classList.contains('open')) this._renderTabSheet();
+    }
+
+    _setTabSort(mode) {
+        if (!SORT_MODES.includes(mode) || mode === this._tabOrg.sort) return;
+        this._tabOrg.sort = mode;
+        saveRecord(this._tabOrgStore, this._tabOrg);
+        this._refreshTabView(true);
+    }
+
+    // Last used: stamped on every switch and keystroke, saved at most every 5 s.
+    // A switch is the user's own action, so it re-sorts at the next render
+    // (both callers render right after) — unless a finger is on the strip,
+    // then as soon as it lifts. Keystrokes stay on the background throttle.
+    _markTabUsed(id, switched) {
+        if (id == null) return;
+        markUsed(this._tabOrg, this._tabOrgKey(), id);
+        if (!this._tabOrgSaveT) {
+            this._tabOrgSaveT = setTimeout(() => {
+                this._tabOrgSaveT = null;
+                saveRecord(this._tabOrgStore, this._tabOrg);
+            }, 5000);
+        }
+        if (this._tabOrg.sort !== 'recent') return;
+        if (switched && !this._tabsTouching) { this._tabOrderStale = true; return; }
+        if (switched) this._tabOrderAt = 0;
+        this._queueTabResort();
+    }
+
+    _archiveTab(id, on) {
+        const tabs = (this._snapshot && this._snapshot.tabs) || [];
+        const t = tabs.find(x => x.id === id);
+        if (!t) return;
+        const key = this._tabOrgKey();
+        if (on && id === this._activeTabId) {
+            // Step off the tab first: the next visible one, else the one before.
+            const order = this._tabOrgOrder(tabs.map(x => x.id));
+            const at = order.indexOf(id);
+            const next = order[at + 1] ?? order[at - 1];
+            if (next != null) this._switchTabLocal(next);
+        }
+        setArchived(this._tabOrg, key, { id, cwd: t.cwd, title: t.title }, on);
+        saveRecord(this._tabOrgStore, this._tabOrg);
+        this._refreshTabView(true);
+        if (on) this._toast(`Archived ${t.title || 'tab'} — it keeps running`);
     }
 
     // Keep the top-bar chip showing the tab this phone is viewing (the active
@@ -4051,12 +5435,14 @@ class App {
         if (!this.btnTabchip) return;
         const tabs = (this._snapshot && this._snapshot.tabs) || [];
         if (this.tabchipName)  this.tabchipName.textContent = this._tabName(this._activeTabId) || '—';
-        if (this.tabchipCount) this.tabchipCount.textContent = tabs.length ? String(tabs.length) : '';
+        const shown = tabs.filter(t => !isArchived(this._tabOrg, this._tabOrgKey(), t.id)).length;
+        if (this.tabchipCount) this.tabchipCount.textContent = shown ? String(shown) : '';
     }
 
     _openTabSheet() {
         if (!this.tabsheetOverlay) return;
         if (this.tabsheetSearch) this.tabsheetSearch.value = '';
+        this._tabsheetHi = 0;
         this._renderTabSheet();
         this.tabsheetOverlay.classList.add('open');
     }
@@ -4069,40 +5455,137 @@ class App {
     _renderTabSheet() {
         if (!this.tabsheetList) return;
         const tabs = (this._snapshot && this._snapshot.tabs) || [];
-        const q = (this.tabsheetSearch && this.tabsheetSearch.value || '').trim().toLowerCase();
+        const q = (this.tabsheetSearch && this.tabsheetSearch.value || '').trim();
+        const key = this._tabOrgKey();
+        const mode = this._tabOrg.sort;
+        const sort = document.getElementById('tabsheet-sort');
+        if (sort) for (const b of sort.querySelectorAll('[data-sort]')) {
+            b.textContent = SORT_LABELS[b.dataset.sort] || b.textContent;
+            b.setAttribute('aria-checked', b.dataset.sort === mode ? 'true' : 'false');
+        }
+        const hint = document.getElementById('tabsheet-hint');
+        if (hint) hint.textContent = SORT_HINTS[mode] + (mode === 'manual' ? '' : '. Switch to Manual to drag.');
+        const nameOf = (t) => t.title || `TAB ${tabs.indexOf(t) + 1}`;
+        // Mark each searched word inside the name (the sheet's one accent).
+        const words = q.toLowerCase().split(/\s+/).filter(w => w && !w.startsWith('#'));
+        const mark = (name) => {
+            if (!words.length) return escapeHtml(name);
+            const low = name.toLowerCase(), on = new Array(name.length).fill(false);
+            for (const w of words) for (let i = low.indexOf(w); i >= 0; i = low.indexOf(w, i + 1)) on.fill(true, i, i + w.length);
+            let out = '', i = 0;
+            while (i < name.length) {
+                let j = i; while (j < name.length && on[j] === on[i]) j++;
+                const part = escapeHtml(name.slice(i, j));
+                out += on[i] ? `<mark>${part}</mark>` : part; i = j;
+            }
+            return out;
+        };
+        const hit = (t) => matches(q, { id: t.id, title: nameOf(t), cwd: t.cwd });
+        const byId = new Map(tabs.map(t => [t.id, t]));
+        const shown = this._tabOrgOrder(tabs.map(t => t.id)).map(id => byId.get(id)).filter(hit);
+        const archived = tabs.filter(t => isArchived(this._tabOrg, key, t.id));
+        const archShown = archived.filter(hit).sort((a, b) => archivedAt(this._tabOrg, key, b.id) - archivedAt(this._tabOrg, key, a.id));
+        // Rows the keyboard can land on, in list order (Enter opens one).
+        const targets = [];
+        const open = (t) => () => {
+            if (isArchived(this._tabOrg, key, t.id)) this._archiveTab(t.id, false);
+            this._switchTabLocal(t.id);
+            this._showView('terminal-view');
+            this._closeTabSheet();
+        };
         const frag = document.createDocumentFragment();
-        let shown = 0;
-        tabs.forEach((t, i) => {
-            const name = t.title || `TAB ${i + 1}`;
-            if (q && !name.toLowerCase().includes(q)) return;
-            shown++;
+        for (const t of shown) {
+            const name = nameOf(t);
             const mob = this._mobileStatus && this._mobileStatus.get(t.id);
             const status = mob ? cssStatus(mob) : (t.exited ? 'exited' : null);
             const pct = this._ctxPct && this._ctxPct.get(t.id);
+            const item = document.createElement('div');
+            item.className = 'tabsheet-item';
             const row = document.createElement('button');
             row.type = 'button';
             row.className = 'tabsheet-row' + (t.id === this._activeTabId ? ' active' : '');
             if (status) row.setAttribute('data-status', status);
             row.innerHTML =
                 `<span class="tabsheet-dot"></span>` +
-                `<span class="tabsheet-name">${escapeHtml(name)}</span>` +
+                `<span class="tabsheet-name">${mark(name)}</span>` +
                 (pct != null ? `<span class="tabsheet-ctx">${pct}%</span>` : '') +
                 (t.id === this._activeTabId ? `<span class="tabsheet-here">VIEWING</span>` : '');
-            row.addEventListener('click', () => {
-                this._switchTabLocal(t.id);
-                this._showView('terminal-view');
-                this._closeTabSheet();
-            });
-            frag.appendChild(row);
-        });
-        if (!shown) {
+            row.addEventListener('click', open(t));
+            const arch = document.createElement('button');
+            arch.type = 'button';
+            arch.className = 'tabsheet-act';
+            arch.textContent = 'Archive';
+            arch.title = 'Hide this tab from the strip. It keeps running — restore it any time.';
+            arch.setAttribute('aria-label', `Archive ${name}`);
+            arch.addEventListener('click', (e) => { e.stopPropagation(); this._archiveTab(t.id, true); });
+            item.append(row, arch);
+            frag.appendChild(item);
+            targets.push({ el: row, open: open(t) });
+        }
+        if (!shown.length && !archShown.length) {
             const empty = document.createElement('div');
             empty.className = 'tabsheet-empty';
-            empty.textContent = q ? 'No tabs match.' : 'No open tabs.';
+            empty.textContent = q ? `No tabs match \u201c${q}\u201d` : (archived.length ? 'Every tab is archived.' : 'No open tabs.');
             frag.appendChild(empty);
         }
+        if (archShown.length) {
+            const head = document.createElement('div');
+            head.className = 'tabsheet-section';
+            head.textContent = `Archived (${archived.length})`;
+            frag.appendChild(head);
+            for (const t of archShown) {
+                const name = nameOf(t);
+                const item = document.createElement('div');
+                item.className = 'tabsheet-item archived';
+                const when = agoText(archivedAt(this._tabOrg, key, t.id));
+                // A button like the live rows (same type styling, dot, focus);
+                // tapping it opens the tab, as Open does.
+                const mob = this._mobileStatus && this._mobileStatus.get(t.id);
+                const status = mob ? cssStatus(mob) : (t.exited ? 'exited' : null);
+                const label = document.createElement('button');
+                label.type = 'button';
+                label.className = 'tabsheet-row';
+                if (status) label.setAttribute('data-status', status);
+                label.addEventListener('click', open(t));
+                label.innerHTML =
+                    `<span class="tabsheet-dot"></span>` +
+                    `<span class="tabsheet-name">${mark(name)}</span>` +
+                    (when ? `<span class="tabsheet-ctx">${escapeHtml(when)}</span>` : '');
+                const restore = document.createElement('button');
+                restore.type = 'button';
+                restore.className = 'tabsheet-act';
+                restore.textContent = 'Restore';
+                restore.title = 'Put this tab back on the strip.';
+                restore.setAttribute('aria-label', `Restore ${name}`);
+                restore.addEventListener('click', () => this._archiveTab(t.id, false));
+                item.append(label, restore);
+                frag.appendChild(item);
+                targets.push({ el: label, open: open(t) });
+            }
+        }
+        this._tabsheetTargets = targets;
+        this._tabsheetHi = Math.min(this._tabsheetHi || 0, Math.max(0, targets.length - 1));
+        if (q && targets[this._tabsheetHi]) targets[this._tabsheetHi].el.classList.add('kb-hi');
         this.tabsheetList.innerHTML = '';
         this.tabsheetList.appendChild(frag);
+    }
+
+    // Search box keys: Enter opens the highlighted match (the first by
+    // default), ArrowUp/ArrowDown move the highlight, Escape closes.
+    _onTabSheetKey(e) {
+        const targets = this._tabsheetTargets || [];
+        if (e.key === 'Escape') { e.preventDefault(); this._closeTabSheet(); return; }
+        if (e.key === 'Enter') {
+            const t = targets[this._tabsheetHi || 0];
+            if (t) { e.preventDefault(); t.open(); }
+            return;
+        }
+        if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp' || !targets.length) return;
+        e.preventDefault();
+        const n = targets.length;
+        this._tabsheetHi = ((this._tabsheetHi || 0) + (e.key === 'ArrowDown' ? 1 : n - 1)) % n;
+        targets.forEach((t, i) => t.el.classList.toggle('kb-hi', i === this._tabsheetHi));
+        try { targets[this._tabsheetHi].el.scrollIntoView({ block: 'nearest' }); } catch (_) {}
     }
 
     _renderActiveTerminal() {
@@ -4168,7 +5651,11 @@ class App {
             if (state.cancelled || state.dragging) return;
             const moved = Math.hypot(e.clientX - state.startX, e.clientY - state.startY) > MOVE_THRESHOLD;
             if (!moved) return;
-            if (!state.armed) {
+            // Activity / Last used order is computed, so there is nothing to
+            // drag into: the gesture pans the strip (the sheet says so).
+            if (!state.armed || this._tabOrg.sort !== 'manual') {
+                el.classList.remove('tab-armed');
+                state.armed = false;
                 // Moved before the drag-arm fired — treat as a scroll gesture
                 // and let the strip pan horizontally.
                 clearTimers();
@@ -4386,6 +5873,8 @@ class App {
         const tabId = payload.id ?? this._activeTabId;
         const ts = this._getTabState(tabId);
         ts.term.write(payload.data);
+        this._tabOutputAt.set(tabId, Date.now());
+        if (this._tabOrg.sort === 'activity') this._queueTabResort();
     }
 
     // Classify a tab's current screen at most every 250 ms (500 ms for tabs
@@ -4495,9 +5984,15 @@ class App {
 
     // Re-render the active tab's grid buffer into the DOM. Coalesced via rAF so
     // a burst of frames produces at most one paint per animation frame.
+    _termSelected() {
+        const sel = document.getSelection();
+        return !!(sel && !sel.isCollapsed && sel.rangeCount && this.termEl.contains(sel.getRangeAt(0).commonAncestorContainer));
+    }
+
     _renderActive() {
         this._flushScheduled = false;
         if (this._activeTabId == null || this._currentView !== 'terminal-view' || document.hidden) return;
+        if (this._termSelected()) { this._paintHeld = true; return; }
         // A finger is on a terminal the user has scrolled up to read: replacing
         // rows under it steals the drag. Hold, and catch up on touchend.
         if (this._termTouch && this._userScrolledUp) { this._paintHeld = true; return; }
@@ -4720,6 +6215,20 @@ class App {
     }
 }
 
+// The /m/ welcome's viewfinder drawing: a schematic (window, sidebar strip,
+// its Mobile link label, a QR block), not a screenshot of the app.
+const WELCOME_VF_ART = `<svg class="welcome-vf-art" viewBox="0 0 320 200" focusable="false">
+    <rect class="vf-line" x="28" y="18" width="264" height="164" rx="10"/>
+    <path class="vf-line" d="M108 18v164"/>
+    <path class="vf-faint" d="M44 40h44M44 54h34M44 68h40"/>
+    <text class="vf-label" x="44" y="96">Mobile link</text>
+    <g transform="translate(44 106)">
+        <rect class="vf-qr-bg" width="52" height="52" rx="4"/>
+        <path class="vf-qr-ink" d="M6 6h14v14H6zM32 6h14v14H32zM6 32h14v14H6zM10 10v6h6v-6zM36 10v6h6v-6zM10 36v6h6v-6zM24 6h4v4h-4zM24 14h4v8h-4zM26 26h6v4h-6zM34 26h4v4h-4zM42 26h4v6h-4zM24 34h4v4h-4zM32 32h6v6h-6zM40 38h6v4h-6zM26 42h4v4h-4zM34 42h4v4h-4z"/>
+    </g>
+    <path class="vf-faint" d="M124 44h96M124 60h132M124 76h72M124 92h112M124 108h56"/>
+</svg>`;
+
 function escapeHtml(s) {
     return String(s == null ? '' : s).replace(/[&<>"']/g, c => (
         { '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c]
@@ -4778,6 +6287,13 @@ function formatRate(bps) {
 
 window.addEventListener('DOMContentLoaded', () => {
     window._app = new App();
+    // What's new: the once-per-release note card and ⋯ → What's new. It lives
+    // beside the desktop's assets (same origin as this page) and waits on its
+    // own until the welcome and reconnect screens are gone. Lazy and guarded:
+    // offline, or in the native shell without /assets/, it simply never shows.
+    import('/assets/whatsNew.js')
+        .then(m => m.mountWhatsNew({ layout: 'phone' }))
+        .catch(() => { document.getElementById('btn-whats-new')?.closest('.overflow-tile')?.remove(); });
     // Cache the shell relative to its own root, including the /m/ deployment.
     // Skip the SW inside the native shell: Capacitor already serves the assets
     // from the app bundle (offline works without it) and registering a SW on the
@@ -4826,4 +6342,286 @@ function showVersionMismatchBanner(mobileVersion, desktopVersion) {
     el.textContent = `VERSION MISMATCH — mobile ${mobileVersion} · desktop ${desktopVersion}. Please update both to the same release.`;
     el.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:9999;padding:8px 12px;background:#3a0a0a;color:#ffb3b3;font:12px/1.4 monospace;text-align:center;border-bottom:1px solid #ff5d6f;letter-spacing:.08em;';
     document.body.appendChild(el);
+}
+
+/* ── NOTES — the notepad view ────────────────────────────────────────────────
+   The phone side of the same store the desktop rail's NOTES tab uses
+   (/api/notes → notes.json + lastgood + bak ring + notes.md in the state dir,
+   plus a copy inside every Time Machine snapshot). Apple-Notes-shaped: list →
+   editor, first line is the title, `[ ] `/`[x] ` lines are todos you tap to
+   toggle. The editor is a textarea with an aligned backdrop painting the boxes
+   — the textarea keeps the caret and the truth. */
+const NOTES_BOX_RE = /^(\s*)\[( |x)\] ?/;
+
+class SoaNotes {
+    constructor(app) {
+        this.app = app;
+        this.notes = [];
+        this.openId = null;
+        this._dirty = false;
+        this._saveTimer = null;
+        this.$list = document.getElementById('notes-list');
+        this.$listScreen = document.getElementById('notes-list-screen');
+        this.$editScreen = document.getElementById('notes-edit-screen');
+        this.$search = document.getElementById('notes-search');
+        this.$ta = document.getElementById('notes-ta');
+        this.$bd = document.getElementById('notes-bd');
+        this.$pin = document.getElementById('notes-pin');
+        this.$del = document.getElementById('notes-del');
+        this.$dot = document.getElementById('notes-savedot');
+
+        document.getElementById('notes-new').addEventListener('click', () => this._create());
+        document.getElementById('notes-back').addEventListener('click', () => this._close());
+        document.getElementById('notes-box').addEventListener('click', () => { this._makeChecklist(); this.$ta.focus(); });
+        this.$pin.addEventListener('click', () => this._togglePin());
+        this.$del.addEventListener('click', () => this._delete());
+        this.$search.addEventListener('input', () => this._renderList());
+        this.$ta.addEventListener('input', () => this._onInput());
+        this.$ta.addEventListener('scroll', () => { this.$bd.scrollTop = this.$ta.scrollTop; });
+        this.$ta.addEventListener('click', () => this._onTap());
+        this.$ta.addEventListener('keydown', (e) => this._onKey(e));
+        this.$ta.addEventListener('blur', () => this._flush());
+        document.addEventListener('visibilitychange', () => { if (document.hidden) this._flush(); });
+        window.addEventListener('pagehide', () => this._flush());
+    }
+
+    _url(path) {
+        const s = this.app.socket;
+        const base = (s && s.baseUrl) ? s.baseUrl.replace(/^ws(s?):\/\//, 'http$1://').replace(/\/+$/, '') : '';
+        const tok = s && s.token;
+        return base + path + (tok ? (path.includes('?') ? '&' : '?') + 't=' + encodeURIComponent(tok) : '');
+    }
+
+    async _req(path, { method = 'GET', body } = {}) {
+        const res = await fetch(this._url(path), {
+            method, credentials: 'include', cache: 'no-store',
+            headers: body ? { 'content-type': 'application/json' } : undefined,
+            body: body ? JSON.stringify(body) : undefined,
+        });
+        if (!res.ok) throw new Error(String(res.status));
+        return res.json();
+    }
+
+    onShow() { if (!this.openId) this.refresh(); }
+    onHide() { this._flush(); }
+
+    async refresh() {
+        try {
+            const d = await this._req('/api/notes');
+            this.notes = Array.isArray(d.notes) ? d.notes : [];
+            if (!this.openId) this._renderList();
+        } catch (_) {}
+    }
+
+    _title(text) {
+        const line = (text || '').split('\n').find(l => l.trim().length);
+        return line ? (line.replace(NOTES_BOX_RE, '').trim().slice(0, 80) || 'New note') : 'New note';
+    }
+
+    _meta(text) {
+        let total = 0, done = 0, sawTitle = false, snippet = '';
+        for (const l of (text || '').split('\n')) {
+            const m = l.match(NOTES_BOX_RE);
+            if (m) { total++; if (m[2] === 'x') done++; }
+            if (!sawTitle && l.trim().length) { sawTitle = true; continue; }
+            if (sawTitle && !snippet && l.trim().length) snippet = l.replace(NOTES_BOX_RE, '').trim();
+        }
+        return { total, done, snippet: snippet.slice(0, 120) };
+    }
+
+    _ago(ms) {
+        if (!ms) return '';
+        const s = Math.max(0, Math.round((Date.now() - ms) / 1000));
+        if (s < 60) return 'now';
+        if (s < 3600) return Math.round(s / 60) + 'm';
+        if (s < 86400) return Math.round(s / 3600) + 'h';
+        return Math.round(s / 86400) + 'd';
+    }
+
+    _renderList() {
+        const q = (this.$search.value || '').trim().toLowerCase();
+        const rows = this.notes.filter(n => !q || (n.text || '').toLowerCase().includes(q));
+        this.$list.replaceChildren();
+        if (!rows.length) {
+            const p = document.createElement('p');
+            p.className = 'notes-empty';
+            p.textContent = q ? 'no matches' : 'no notes yet — press + NEW';
+            this.$list.appendChild(p);
+            return;
+        }
+        for (const n of rows) {
+            const meta = this._meta(n.text);
+            const b = document.createElement('button');
+            b.type = 'button';
+            b.className = 'notes-row' + (n.pinned ? ' pinned' : '');
+            const t = document.createElement('span');
+            t.className = 'notes-row-t';
+            t.textContent = (n.pinned ? '▸ ' : '') + this._title(n.text);
+            b.appendChild(t);
+            if (meta.snippet) {
+                const sn = document.createElement('span');
+                sn.className = 'notes-row-s';
+                sn.textContent = meta.snippet;
+                b.appendChild(sn);
+            }
+            const m = document.createElement('span');
+            m.className = 'notes-row-m';
+            m.textContent = this._ago(n.updatedAt) + (meta.total ? ` · ☑ ${meta.done}/${meta.total}` : '');
+            b.appendChild(m);
+            b.addEventListener('click', () => this._open(n.id));
+            this.$list.appendChild(b);
+        }
+    }
+
+    _paint() {
+        const frag = document.createDocumentFragment();
+        const lines = this.$ta.value.split('\n');
+        lines.forEach((line, i) => {
+            const m = line.match(NOTES_BOX_RE);
+            if (m) {
+                const row = document.createElement('span');
+                row.className = 'notes-l ' + (m[2] === 'x' ? 'notes-done' : 'notes-todo');
+                const box = document.createElement('span');
+                box.className = 'notes-boxg';
+                box.textContent = m[1] + '[' + m[2] + ']';
+                row.appendChild(box);
+                row.appendChild(document.createTextNode(line.slice(m[1].length + 3)));
+                frag.appendChild(row);
+            } else {
+                frag.appendChild(document.createTextNode(line));
+            }
+            if (i < lines.length - 1) frag.appendChild(document.createTextNode('\n'));
+        });
+        frag.appendChild(document.createTextNode('\n'));
+        this.$bd.replaceChildren(frag);
+        this.$bd.scrollTop = this.$ta.scrollTop;
+    }
+
+    _note() { return this.notes.find(n => n.id === this.openId) || null; }
+
+    _open(id) {
+        this._flush();
+        this.openId = id;
+        const n = this._note();
+        this.$ta.value = n ? (n.text || '') : '';
+        this._paint();
+        this.$pin.textContent = n && n.pinned ? '▾ unpin' : '▴ pin';
+        this.$del.classList.remove('armed');
+        this.$del.textContent = '×';
+        this.$dot.className = 'notes-savedot';
+        this.$listScreen.hidden = true;
+        this.$editScreen.hidden = false;
+    }
+
+    _close() {
+        this._flush();
+        this.openId = null;
+        this.$editScreen.hidden = true;
+        this.$listScreen.hidden = false;
+        this.refresh();
+    }
+
+    async _create() {
+        try {
+            const d = await this._req('/api/notes', { method: 'POST', body: { text: '' } });
+            if (d && d.note) { this.notes.unshift(d.note); this._open(d.note.id); this.$ta.focus(); }
+        } catch (_) {}
+    }
+
+    _onInput() {
+        this._paint();
+        this._dirty = true;
+        this.$dot.className = 'notes-savedot dirty';
+        clearTimeout(this._saveTimer);
+        this._saveTimer = setTimeout(() => this._flush(), 600);
+    }
+
+    _onTap() {
+        const t = this.$ta.value, pos = this.$ta.selectionStart;
+        const start = t.lastIndexOf('\n', pos - 1) + 1;
+        let end = t.indexOf('\n', start);
+        if (end < 0) end = t.length;
+        const line = t.slice(start, end);
+        const m = line.match(NOTES_BOX_RE);
+        if (!m || (pos - start) > m[1].length + 4) return;
+        const flipped = m[1] + '[' + (m[2] === 'x' ? ' ' : 'x') + '] ' + line.slice(m[0].length);
+        this.$ta.value = t.slice(0, start) + flipped + t.slice(end);
+        this.$ta.setSelectionRange(pos, pos);
+        this._onInput();
+    }
+
+    _onKey(e) {
+        if (e.key !== 'Enter' || e.shiftKey || e.metaKey || e.ctrlKey || e.altKey) return;
+        const t = this.$ta.value, pos = this.$ta.selectionStart;
+        const start = t.lastIndexOf('\n', pos - 1) + 1;
+        const line = t.slice(start, pos);
+        const m = line.match(NOTES_BOX_RE);
+        if (!m) return;
+        e.preventDefault();
+        if (!line.slice(m[0].length).trim()) {
+            this.$ta.value = t.slice(0, start) + t.slice(pos);
+            this.$ta.setSelectionRange(start, start);
+        } else {
+            const ins = '\n' + m[1] + '[ ] ';
+            this.$ta.value = t.slice(0, pos) + ins + t.slice(this.$ta.selectionEnd);
+            const p = pos + ins.length;
+            this.$ta.setSelectionRange(p, p);
+        }
+        this._onInput();
+    }
+
+    _makeChecklist() {
+        const t = this.$ta.value, pos = this.$ta.selectionStart;
+        const start = t.lastIndexOf('\n', pos - 1) + 1;
+        let end = t.indexOf('\n', start);
+        if (end < 0) end = t.length;
+        const line = t.slice(start, end);
+        const m = line.match(NOTES_BOX_RE);
+        const next = m ? line.replace(NOTES_BOX_RE, '$1') : '[ ] ' + line;
+        this.$ta.value = t.slice(0, start) + next + t.slice(end);
+        const p = start + next.length;
+        this.$ta.setSelectionRange(p, p);
+        this._onInput();
+    }
+
+    async _togglePin() {
+        const n = this._note();
+        if (!n) return;
+        n.pinned = !n.pinned;
+        this.$pin.textContent = n.pinned ? '▾ unpin' : '▴ pin';
+        try { await this._req('/api/notes', { method: 'POST', body: { id: n.id, pinned: n.pinned } }); } catch (_) {}
+    }
+
+    _delete() {
+        if (!this.$del.classList.contains('armed')) {
+            this.$del.classList.add('armed');
+            this.$del.textContent = 'sure?';
+            setTimeout(() => { this.$del.classList.remove('armed'); this.$del.textContent = '×'; }, 2500);
+            return;
+        }
+        const id = this.openId;
+        this.notes = this.notes.filter(n => n.id !== id);
+        this.openId = null;
+        this._dirty = false;
+        this.$editScreen.hidden = true;
+        this.$listScreen.hidden = false;
+        this._renderList();
+        this._req('/api/notes/' + encodeURIComponent(id), { method: 'DELETE' }).catch(() => {});
+    }
+
+    async _flush() {
+        clearTimeout(this._saveTimer);
+        this._saveTimer = null;
+        if (!this._dirty || !this.openId) return;
+        this._dirty = false;
+        const n = this._note();
+        if (n) n.text = this.$ta.value;
+        try {
+            await this._req('/api/notes', { method: 'POST', body: { id: this.openId, text: this.$ta.value } });
+            this.$dot.className = 'notes-savedot';
+        } catch (_) {
+            this._dirty = true;
+            this.$dot.className = 'notes-savedot err';
+        }
+    }
 }

@@ -16,7 +16,11 @@
         } catch (e) {}
     </script>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1, viewport-fit=cover, user-scalable=no" />
+    <!-- interactive-widget=resizes-content: on Chrome/Android the on-screen
+         keyboard then SHRINKS the layout viewport instead of overlaying it,
+         so the composer lands above the keyboard without any JS at all.
+         iOS ignores it and is handled by the visualViewport pin in app.js. -->
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1, viewport-fit=cover, user-scalable=no, interactive-widget=resizes-content" />
     <meta name="theme-color" content="#000000" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
@@ -28,7 +32,10 @@
     <link rel="apple-touch-icon" href="apple-touch-icon.png" />
     <title>Son of Anton · Mobile</title>
     <link rel="stylesheet" href="styles.css" />
-    <link rel="stylesheet" href="voice-chat.css" />
+    <link rel="stylesheet" href="voice-chat.css?v=3" />
+    <link rel="stylesheet" href="health.css" />
+    <link rel="stylesheet" href="artifacts.css" />
+    <link rel="stylesheet" href="permissions.css" />
 </head>
 <body>
     <div id="app">
@@ -49,12 +56,14 @@
             <nav id="controls" class="controls" aria-label="Functions">
                 <button class="bb-btn" data-view="terminal-view" aria-pressed="true" title="Terminal — your agent's live terminal session">TERM</button>
                 <button class="bb-btn" data-view="chat-view" title="Chat — message the agent in plain chat bubbles">CHAT<span class="bb-badge" id="chat-badge" hidden></span></button>
+                <button class="bb-btn" data-view="notes-view" title="Notes — todos and notes, kept on the daemon with backups">NOTE</button>
                 <!-- Manager-only (premium gate): hidden by default; app.js reveals it when /api/capabilities reports manager=true. -->
                 <button class="bb-btn" data-view="tiles-view" hidden title="Dashboard — tiles of every agent (manager view)">DASH</button>
                 <!-- MEET keeps a SHORT label on purpose: the strip's letter-spacing
                      was already tightened to fit five switchers, and this is the sixth. -->
                 <button class="bb-btn" data-view="meet-view" hidden title="Meet — put several agents in one groupchat and talk to all of them at once">MEET<span class="bb-badge" id="meet-badge" hidden></span></button>
                 <button class="bb-btn" data-view="web-view" title="Web — the agent's browser & localhost preview">WEB</button>
+                <button class="bb-btn" data-view="code-view" title="Code — browse, edit and save files in this tab's folder">CODE</button>
                 <button class="bb-btn" data-view="widgets-view" title="System — device stats, ports & widgets">SYS</button>
             </nav>
             <button class="bb-btn bb-icon" id="btn-mic" type="button" title="Open voice chat" aria-label="Open voice chat">🎤</button>
@@ -85,24 +94,25 @@
                 <button id="term-jump" class="term-jump" type="button" aria-label="Jump to latest output">↓ LATEST</button>
             </section>
             <section id="chat-view" class="view">
-                <div class="voice-chat-bar">
-                    <button id="chat-history" type="button">History</button>
-                    <button id="chat-manager" type="button">Manager chat</button>
+                <!-- One caption, not a toolbar. History / Manager chat / Read
+                     replies are secondary to speaking, so they moved into the ⋯
+                     overflow (same IDs, same handlers) and this line just says
+                     which terminal you are talking to. -->
+                <div class="voice-chat-bar vc-glass">
                     <span id="chat-target">Selected terminal</span>
-                    <button id="chat-read" type="button" aria-pressed="false">Read replies</button>
                 </div>
-                <div id="voice-chat-status" class="voice-chat-status" role="status">Tap Talk, review your message, then Send.</div>
+                <div id="voice-chat-status" class="voice-chat-status" role="status">Tap the mic and speak.</div>
                 <div id="chat-status" class="chat-status" hidden>
                     <span class="chat-status-dot"></span>
                     <span class="chat-status-text"></span>
                 </div>
                 <div id="chat-log" class="chat-log"></div>
-                <form id="chat-composer" class="chat-composer">
-                    <button id="chat-mic" class="chat-send" type="button" aria-label="Dictate a message" aria-pressed="false">Talk</button>
+                <form id="chat-composer" class="chat-composer vc-glass">
+                    <button id="chat-mic" type="button" aria-label="Speak a message" aria-pressed="false"><svg class="vc-i" viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="2.5" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0"/><path d="M12 17.5V21"/></svg></button>
                     <textarea id="chat-input" class="chat-input" rows="1"
                               placeholder="Message the agent…" autocapitalize="sentences"
                               autocorrect="on" spellcheck="true"></textarea>
-                    <button id="chat-send" class="chat-send" type="submit" aria-label="Send">➤</button>
+                    <button id="chat-send" class="chat-send" type="submit" aria-label="Send"><svg class="vc-i" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><path d="M5.5 11.5 12 5l6.5 6.5"/></svg></button>
                 </form>
             </section>
             <!-- MEET — the group meeting: ONE thread, several agents, you as the
@@ -120,6 +130,36 @@
                               autocorrect="on" spellcheck="true"></textarea>
                     <button id="meet-send" class="chat-send" type="submit" aria-label="Send to the room">➤</button>
                 </form>
+            </section>
+            <!-- NOTES — the notepad. Same store as the desktop rail's NOTES tab
+                 (/api/notes → notes.json + lastgood + bak ring in the state dir),
+                 so a note typed on the phone is on the dashboard and vice versa.
+                 Static markup for the same reason as MEET above. -->
+            <section id="notes-view" class="view">
+                <div id="notes-list-screen" class="notes-screen">
+                    <div class="notes-bar">
+                        <input id="notes-search" class="notes-search" type="search" placeholder="search notes" />
+                        <button id="notes-new" class="notes-new" type="button">+ NEW</button>
+                    </div>
+                    <div id="notes-list" class="notes-list"></div>
+                </div>
+                <div id="notes-edit-screen" class="notes-screen" hidden>
+                    <div class="notes-bar notes-bar-edit">
+                        <button id="notes-back" class="notes-tool notes-back" type="button">‹ NOTES</button>
+                        <span id="notes-savedot" class="notes-savedot"></span>
+                        <span class="notes-tools">
+                            <button id="notes-box" class="notes-tool" type="button" title="Checklist line">☐</button>
+                            <button id="notes-pin" class="notes-tool" type="button">▴ pin</button>
+                            <button id="notes-del" class="notes-tool notes-del" type="button">×</button>
+                        </span>
+                    </div>
+                    <div class="notes-editor">
+                        <div id="notes-bd" class="notes-bd" aria-hidden="true"></div>
+                        <textarea id="notes-ta" class="notes-ta" spellcheck="false"
+                                  autocapitalize="sentences" autocorrect="on"
+                                  placeholder="First line is the title.&#10;[ ] and a space makes a todo."></textarea>
+                    </div>
+                </div>
             </section>
             <section id="widgets-view" class="view">
                 <div id="widgets"></div>
@@ -156,15 +196,23 @@
                     <button id="web-go" class="web-go" type="button">GO</button>
                     <button id="web-reload" class="web-go web-reload" type="button" title="Reload">⟳</button>
                     <button id="agent-toggle" class="web-go" type="button" title="Agent browser — live, isolated, drivable by agents" aria-pressed="false">🤖</button>
+                    <button id="desktop-toggle" class="web-go" type="button" title="View Mac desktop" aria-label="View Mac desktop" aria-pressed="false">▣</button>
+                    <button id="desktop-retry" class="web-go" type="button" title="Reconnect screen capture without restarting the tunnel" hidden>↻ RETRY</button>
                     <button id="desktop-control" class="web-go" type="button" title="Use the Mac: tap, scroll and type on its screen" aria-label="Control the Mac desktop">⌨ CONTROL</button>
                 </div>
                 <div class="web-frame-wrap">
                     <iframe id="web-frame" class="web-frame"
                             sandbox="allow-scripts allow-forms allow-same-origin allow-popups allow-modals"></iframe>
                     <img id="agent-frame" class="agent-frame" alt="agent browser live view" hidden />
+                    <img id="desktop-frame" class="desktop-frame" alt="Mac desktop live view" hidden />
+                    <div id="desktop-empty" class="web-empty" hidden>Start screen sharing from ⋯ MORE on the Mac.</div>
                     <div id="web-empty" class="web-empty">Pick a local port or type a URL to preview a web page here — viewable from this device through the tunnel.</div>
                 </div>
             </section>
+            <!-- CODE — explorer + editor for the active tab's folder, served by the
+                 Mac's code service through /preview/6083/. Empty until first shown:
+                 /assets/codePanel.js (and CodeMirror) load only then. -->
+            <section id="code-view" class="view" aria-label="Code editor"></section>
         </main>
 
         <button id="focus-exit" class="focus-exit" title="Show app controls" aria-label="Show app controls">⤢</button>
@@ -257,6 +305,11 @@
                 </div>
             </div>
             <div class="settings-section">
+                <div class="settings-label">Open keyboard automatically</div>
+                <div class="settings-hint">Auto opens it on its own only when a hardware keyboard is in use. On tap waits until you tap a field, everywhere.</div>
+                <div class="sound-grid" id="kbd-focus-grid" role="group" aria-label="Open keyboard automatically"></div>
+            </div>
+            <div class="settings-section">
                 <div class="settings-label">Sound</div>
                 <div class="sound-grid" id="sound-grid"></div>
             </div>
@@ -287,6 +340,13 @@
                     <button class="settings-btn" id="btn-refresh-devices" type="button">REFRESH DEVICES</button>
                 </div>
             </details>
+            <details class="settings-section" id="settings-perms">
+                <summary class="settings-label">Permissions</summary>
+                <div class="settings-hint">What can reach this Mac, what runs without asking, and what this phone allows, with the switch for each.</div>
+                <div class="settings-row">
+                    <button class="settings-btn" id="btn-settings-permissions" type="button">OPEN PERMISSIONS</button>
+                </div>
+            </details>
             <div class="settings-section">
                 <div class="settings-label">Connection</div>
                 <div class="settings-hint" id="reload-hint">
@@ -311,7 +371,14 @@
             <div class="tabsheet-search-wrap">
                 <input id="tabsheet-search" class="tabsheet-search" type="text"
                        placeholder="Search tabs…" autocomplete="off" autocapitalize="off"
-                       autocorrect="off" spellcheck="false" inputmode="search" />
+                       autocorrect="off" spellcheck="false" inputmode="search"
+                       enterkeyhint="go" aria-controls="tabsheet-list" />
+                <div class="tabsheet-sort" id="tabsheet-sort" role="radiogroup" aria-label="Sort tabs">
+                    <button type="button" role="radio" data-sort="manual">Manual</button>
+                    <button type="button" role="radio" data-sort="activity">Activity</button>
+                    <button type="button" role="radio" data-sort="recent">Last used</button>
+                </div>
+                <div id="tabsheet-hint" class="tabsheet-hint" aria-live="polite"></div>
             </div>
             <div id="tabsheet-list" class="tabsheet-list"></div>
         </div>
@@ -330,8 +397,24 @@
                     <span class="overflow-cap">Speak</span>
                 </div>
                 <div class="overflow-tile">
+                    <button class="bb-btn bb-icon overflow-btn" id="btn-dictate" type="button" title="Dictation off" aria-label="Dictation: type what you say into the focused field" aria-pressed="false"><svg class="vc-i" viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4.5" y="3" width="5" height="10" rx="2.5"/><path d="M2.5 10.5a4.5 4.5 0 0 0 9 0"/><path d="M7 15v3.5"/><path d="M14.5 7h6.5M14.5 11h6.5M14.5 15h4"/></svg></button>
+                    <span class="overflow-cap" id="dictate-cap">Dictate</span>
+                </div>
+                <div class="overflow-tile">
                     <button class="bb-btn bb-icon overflow-btn" id="btn-camera" title="Send a photo to the terminal">📷</button>
                     <span class="overflow-cap">Photo</span>
+                </div>
+                <div class="overflow-tile">
+                    <button class="bb-btn bb-icon overflow-btn" id="chat-history" type="button" title="Saved conversation history" aria-label="History"><svg class="vc-i" viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.2 12a8.8 8.8 0 1 0 2.6-6.2"/><path d="M3 4.2V9h4.8"/><path d="M12 7.6V12l3.1 1.9"/></svg></button>
+                    <span class="overflow-cap">History</span>
+                </div>
+                <div class="overflow-tile">
+                    <button class="bb-btn bb-icon overflow-btn" id="chat-manager" type="button" title="Open the voice manager terminal" aria-label="Manager chat"><svg class="vc-i" viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 11.5a8 8 0 0 1-8 8H8l-4 2.5.9-3.6A8 8 0 1 1 21 11.5Z"/><path d="M8.5 11.5h7M8.5 8.2h7M8.5 14.8h4"/></svg></button>
+                    <span class="overflow-cap">Manager</span>
+                </div>
+                <div class="overflow-tile">
+                    <button class="bb-btn bb-icon overflow-btn" id="chat-read" type="button" title="Speak the agent's replies aloud" aria-label="Read replies" aria-pressed="false"><svg class="vc-i" viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9.5v5h3.2L12 18.6V5.4L7.2 9.5H4Z"/><path d="M16 9.2a4 4 0 0 1 0 5.6"/><path d="M18.6 6.6a7.6 7.6 0 0 1 0 10.8"/></svg></button>
+                    <span class="overflow-cap">Read</span>
                 </div>
                 <div class="overflow-tile">
                     <button class="bb-btn bb-icon overflow-btn" id="btn-focus" title="Hide app controls to focus on the terminal" aria-label="Hide app controls" aria-pressed="false">⛶</button>
@@ -346,12 +429,36 @@
                     <span class="overflow-cap">Mac</span>
                 </div>
                 <div class="overflow-tile">
+                    <button class="bb-btn bb-icon overflow-btn" id="btn-usage-accounts" type="button" aria-label="Account usage" title="Account usage"><svg class="vc-i" viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="12" cy="12" r="8.5" opacity=".35"/><path d="M12 3.5a8.5 8.5 0 0 1 8.5 8.5" stroke-linecap="round"/><circle cx="12" cy="12" r="4.5" opacity=".6"/></svg></button>
+                    <span class="overflow-cap">Usage</span>
+                </div>
+                <div class="overflow-tile">
+                    <button class="bb-btn bb-icon overflow-btn" id="btn-health" type="button" title="System health: temperature, heavy processes, monitor on/off" aria-label="System health"><svg class="vc-i" viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 14.2V5a2 2 0 1 1 4 0v9.2a4 4 0 1 1-4 0Z"/><path d="M12 9v7.2"/><path d="M17.5 6h3M17.5 9.5h2"/></svg></button>
+                    <span class="overflow-cap">Health</span>
+                </div>
+                <div class="overflow-tile">
+                    <button class="bb-btn bb-icon overflow-btn" id="btn-artifacts" type="button" title="Artifacts: pages your agents published on claude.ai" aria-label="Artifacts"><svg class="vc-i" viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="3.5" width="12" height="15" rx="1.8"/><path d="M8 21h10.2A1.8 1.8 0 0 0 20 19.2V7.5"/><path d="M7.5 8h5M7.5 11h5M7.5 14h3"/></svg></button>
+                    <span class="overflow-cap">Artifacts</span>
+                </div>
+                <div class="overflow-tile">
+                    <button class="bb-btn bb-icon overflow-btn" id="btn-permissions" type="button" title="Permissions: what can reach this Mac and what this phone allows" aria-label="Permissions"><svg class="vc-i" viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 5 6v5.5c0 4.3 2.9 7.9 7 9.5 4.1-1.6 7-5.2 7-9.5V6Z"/><path d="m9 12 2.2 2.2L15.5 10"/></svg></button>
+                    <span class="overflow-cap">Permissions</span>
+                </div>
+                <div class="overflow-tile">
                     <button class="bb-btn bb-icon-sm overflow-btn" id="btn-settings" title="Settings">&#9881;</button>
                     <span class="overflow-cap">Settings</span>
                 </div>
                 <div class="overflow-tile">
                     <button class="bb-btn bb-icon overflow-btn" id="btn-newtab" title="New tab">+</button>
                     <span class="overflow-cap">New tab</span>
+                </div>
+                <div class="overflow-tile">
+                    <button class="bb-btn bb-icon overflow-btn" id="btn-whats-new" type="button" title="What's new in Son of Anton" aria-label="What's new"><svg class="vc-i" viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 3.5l1.7 4.8 4.8 1.7-4.8 1.7L10 16.5l-1.7-4.8L3.5 10l4.8-1.7z"/><path d="M17.5 14.5l.8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8z"/></svg></button>
+                    <span class="overflow-cap">What's new</span>
+                </div>
+                <div class="overflow-tile">
+                    <button class="bb-btn bb-icon overflow-btn" id="btn-reload-app" type="button" title="Reload app — a fresh copy of the UI; pairing and settings stay" aria-label="Reload app"><svg class="vc-i" viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66"/><path d="M20 4v5h-5"/></svg></button>
+                    <span class="overflow-cap">Reload app</span>
                 </div>
                 <div class="overflow-tile">
                     <button class="bb-btn bb-icon overflow-btn" id="btn-scan" title="Re-pair by scanning the desktop QR code">⧉</button>
@@ -368,7 +475,10 @@
             <div class="reconnect-sub" id="reconnect-sub">checking link…</div>
             <p class="reconnect-diag" id="reconnect-diag" hidden></p>
             <button class="reconnect-btn" id="reconnect-retry" hidden>RETRY NOW</button>
+            <div class="reconnect-saved" id="reconnect-saved" hidden></div>
             <button class="reconnect-btn" id="reconnect-history">READ SAVED HISTORY</button>
+            <button class="reconnect-btn" id="reconnect-password" hidden>CONNECT WITH PASSWORD</button>
+            <button class="reconnect-btn" id="reconnect-cloud" hidden>FIND MY DESKTOP</button>
             <button class="reconnect-btn reconnect-open" id="reconnect-open-browser" hidden>OPEN WIFI LOGIN</button>
         </div>
     </div>
@@ -383,6 +493,8 @@
             <div class="bcast-sub">Send a command to a cohort of sessions at once.</div>
             <div class="bcast-label">Target</div>
             <div class="bcast-cohorts" id="bcast-cohorts"></div>
+            <div class="bcast-label" id="bcast-kinds-label" hidden>Agent</div>
+            <div class="bcast-cohorts" id="bcast-kinds" hidden></div>
             <div class="bcast-label">Command</div>
             <div class="bcast-presets" id="bcast-presets"></div>
             <form id="bcast-form" class="bcast-form">

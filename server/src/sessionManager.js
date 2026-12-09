@@ -24,6 +24,7 @@ const claudeSessions = require('./claudeSessions');
 const codexSessions  = require('./codexSessions');
 const sessionModel = require('./sessionModel');
 const localKey = require('./localKey');
+const localHost = require('./localHost');
 const automations = require('./automations');
 const entitlements = require('./entitlements');
 const meetStore = require('./meetStore');
@@ -130,52 +131,149 @@ function saveManagerState(st) {
     } catch (_) { /* best-effort */ }
 }
 
-// Next wall-clock occurrence of H:MM am/pm, as epoch ms (server-local time).
-function nextOccurrence(h12, min, ampm, now = Date.now()) {
-    let h = h12 % 12;
-    if (/pm/i.test(ampm)) h += 12;
-    const d = new Date(now);
-    d.setHours(h, min, 0, 0);
-    if (d.getTime() <= now) d.setTime(d.getTime() + 24 * 60 * 60 * 1000);
-    return d.getTime();
-}
-
 // ── Usage-limit banners: Claude Code AND Codex CLI ────────────────────────────
 // Claude Code (cli.js Rd()):
 //   "You've hit your session limit · resets 9pm (America/Los_Angeles)"
 //   >24h out: "… weekly limit · resets Sep 4, 6pm (…)" (year appended if it differs)
-//   fast tier: "… fast limit · resets in 2h 15m"
+//   all-models weekly cap (the 5h session limit is being retired):
+//     "You've hit your weekly limit · resets Nov 3, 5pm (America/Los_Angeles)"
+//     "You've hit your Opus weekly limit · resets Nov 3 at 5pm"
+//   older wording: "Opus weekly limit reached ∙ resets Oct 9, 10am",
+//     "5-hour limit reached ∙ resets 2am", "Claude usage limit reached. Your limit
+//     will reset at 5pm (America/Los_Angeles)."
+//   fast tier: "… fast limit · resets in 2h 15m" (weekly: "resets in 3d 4h")
 // Codex CLI (tui):
 //   "■ You've hit your usage limit. Upgrade to Plus to continue using Codex (…), or try
 //    again at Sep 30th, 2026 3:09 AM."   ← wraps mid-sentence at the terminal width,
 //   so every gap is \s+; "try again at" is the Codex tell, "resets" the Claude one.
 //   Admin-managed: "You've hit your usage limit. To get more access now, send a request
 //   to your admin" (no reset time — flagged limited, nothing to schedule).
-const TIME_PHRASE = String.raw`(?:[A-Za-z]{3,9}\.?\s+\d{1,2}(?:st|nd|rd|th)?,?\s+(?:\d{4},?\s+)?(?:at\s+)?)?\d{1,2}(?::\d{2})?\s*[AaPp]\.?[Mm]`;
-const CLAUDE_LIMIT_RE = new RegExp(String.raw`hit your (?:[a-z-]+ ){0,2}limit\b[\s\S]{0,120}?resets\s+(in\s+(?:\d+\s*h(?:ours?)?\s*)?(?:\d+\s*m(?:in(?:ute)?s?)?)?|${TIME_PHRASE})`, 'ig');
-const CODEX_LIMIT_RE  = new RegExp(String.raw`hit your usage limit\b[\s\S]{0,320}?try\s+again\s+at\s+(${TIME_PHRASE})`, 'ig');
+// A trailing "(Area/City)" names the zone the wall time is in; it is honoured even
+// when the daemon runs in a different zone, and DST is resolved in THAT zone.
+const MD_PHRASE = String.raw`[A-Za-z]{3,9}\.?\s+\d{1,2}(?:st|nd|rd|th)?(?:,?\s+\d{4})?`;
+const WD_PHRASE = String.raw`(?:mon|tue|tues|wed|wednes|thu|thur|thurs|fri|sat|satur|sun)(?:day)?\.?`;
+const CLOCK_PHRASE = String.raw`\d{1,2}(?::\d{2})?\s*[AaPp]\.?[Mm]\.?|\d{1,2}:\d{2}(?!\d)`;
+const TIME_PHRASE = String.raw`(?:(?:${MD_PHRASE}|${WD_PHRASE}),?\s+(?:at\s+)?)?(?:${CLOCK_PHRASE})|${MD_PHRASE}`;
+const REL_PHRASE = String.raw`in\s+(?:\d+\s*d(?:ays?)?,?\s*)?(?:\d+\s*h(?:(?:ou)?rs?)?,?\s*)?(?:\d+\s*m(?:in(?:ute)?s?)?)?`;
+const TZ_SUFFIX = String.raw`(?:\s*\(\s*([A-Za-z][A-Za-z0-9_+-]*(?:/[A-Za-z0-9_+-]+){0,2})\s*\))?`;
+// "hit/reached your [opus weekly] limit" | "[Claude usage|Opus weekly|5-hour] limit reached".
+// The "… limit reached" form only with a quota-window qualifier: a bare "Rate
+// limit reached … resets at 17:00" in an API error or tool output is not a cap.
+const LIMIT_LEAD = String.raw`(?:(?:hit|reached)\s+your\s+(?:[a-z0-9-]+\s+){0,3}limit|\b(?:(?:claude|opus|sonnet|haiku|fable)\s+)?(?:usage|weekly|5-hour|five-hour|session|daily|fast)(?:\s+usage)?\s+limit\s+reached)\b`;
+const CLAUDE_LIMIT_RE = new RegExp(String.raw`${LIMIT_LEAD}[\s\S]{0,120}?(?:resets|(?:will\s+)?reset)(?:\s+(?:at|on))?\s+(${REL_PHRASE}|${TIME_PHRASE})${TZ_SUFFIX}`, 'ig');
+const CODEX_LIMIT_RE  = new RegExp(String.raw`hit your usage limit\b[\s\S]{0,320}?try\s+again\s+at\s+(${TIME_PHRASE})${TZ_SUFFIX}`, 'ig');
 const CODEX_LIMIT_NOTIME_RE = /hit your usage limit\.\s+To get more access/ig;
 const MONTHS = { jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5, jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11 };
+const WEEKDAYS = { sun: 0, mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6 };
 const H = 3600_000;
+const D = 24 * H;
 
-// "9pm" | "9:30pm" | "Sep 4, 6pm" | "Sep 30th, 2026 3:09 AM" | "in 2h 15m" → epoch ms (null if unparsable)
-function parseResetTime(phrase, now = Date.now()) {
+// Wall-clock arithmetic in a named IANA zone (undefined = the daemon's own zone).
+const _dtfCache = new Map();
+function _dtf(tz) {
+    const key = tz || '';
+    let f = _dtfCache.get(key);
+    if (!f) {
+        f = new Intl.DateTimeFormat('en-US', { timeZone: tz || undefined, hourCycle: 'h23', weekday: 'short',
+            year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric' });
+        _dtfCache.set(key, f);
+    }
+    return f;
+}
+function validTz(tz) {
+    if (!tz || typeof tz !== 'string') return undefined;
+    try { _dtf(tz); return tz; } catch (_) { return undefined; }
+}
+function wallParts(ts, tz) {
+    const o = {};
+    for (const p of _dtf(tz).formatToParts(new Date(ts))) o[p.type] = p.value;
+    return { y: +o.year, mo: +o.month - 1, d: +o.day, h: +o.hour % 24, mi: +o.minute, s: +o.second,
+        wd: WEEKDAYS[String(o.weekday).slice(0, 3).toLowerCase()] };
+}
+function tzOffsetMs(ts, tz) {
+    const p = wallParts(ts, tz);
+    return Date.UTC(p.y, p.mo, p.d, p.h, p.mi, p.s) - Math.floor(ts / 1000) * 1000;
+}
+// Wall time (y, mo, d, h, mi) in `tz` → epoch ms. Day/month overflow normalises
+// (d = 32 → next month). Fall-back ambiguity resolves to the first occurrence;
+// a spring-forward gap time lands on the hour after.
+function zonedEpoch(y, mo, d, h, mi, tz) {
+    const guess = Date.UTC(y, mo, d, h, mi, 0, 0);
+    const o1 = tzOffsetMs(guess - 12 * H, tz), o2 = tzOffsetMs(guess + 12 * H, tz);
+    const a = guess - o1, b = guess - o2;
+    // Prefer the candidate whose wall time reads back exactly (earliest if both do).
+    const ok = t => { const p = wallParts(t, tz); return p.h === new Date(guess).getUTCHours() && p.mi === new Date(guess).getUTCMinutes(); };
+    const okA = ok(a), okB = ok(b);
+    if (okA && okB) return Math.min(a, b);
+    if (okA) return a;
+    if (okB) return b;
+    return Math.max(a, b);      // nonexistent (DST gap) → the later instant
+}
+
+// Next wall-clock occurrence of H:MM am/pm, as epoch ms (in `tz`, default server-local).
+function nextOccurrence(h12, min, ampm, now = Date.now(), tz) {
+    let h = h12 % 12;
+    if (/pm/i.test(ampm)) h += 12;
+    return nextWall(h, min, now, tz);
+}
+function nextWall(h, min, now, tz) {
+    const p = wallParts(now, tz);
+    let t = zonedEpoch(p.y, p.mo, p.d, h, min, tz);
+    if (t <= now) t = zonedEpoch(p.y, p.mo, p.d + 1, h, min, tz);   // tomorrow's wall clock, not +24h (DST)
+    return t;
+}
+
+// "9pm" | "9:30pm" | "17:00" | "Sep 4, 6pm" | "Nov 3 at 5pm" | "Mon 5pm" | "Nov 3"
+// | "Sep 30th, 2026 3:09 AM" | "in 2h 15m" | "in 3d 4h" → epoch ms (null if unparsable).
+// `tz` is the banner's "(Area/City)" suffix; unknown/absent → the daemon's zone.
+function parseResetTime(phrase, now = Date.now(), tz) {
+    tz = validTz(tz);
     const t = String(phrase || '').replace(/\s+/g, ' ').trim();
     let m;
-    if ((m = t.match(/^in\s+(?:(\d+)\s*h(?:ours?)?)?\s*(?:(\d+)\s*m(?:in(?:ute)?s?)?)?/i)) && (m[1] || m[2])) {
-        return now + (+(m[1] || 0)) * H + (+(m[2] || 0)) * 60_000;
+    if ((m = t.match(/^in\s+(?:(\d+)\s*d(?:ays?)?,?\s*)?(?:(\d+)\s*h(?:(?:ou)?rs?)?,?\s*)?(?:(\d+)\s*m(?:in(?:ute)?s?)?)?/i)) && (m[1] || m[2] || m[3])) {
+        return now + (+(m[1] || 0)) * D + (+(m[2] || 0)) * H + (+(m[3] || 0)) * 60_000;
     }
-    m = t.match(/^(?:([A-Za-z]{3})[A-Za-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(?:(\d{4}),?\s+)?(?:at\s+)?)?(\d{1,2})(?::(\d{2}))?\s*([AaPp])\.?[Mm]/);
-    if (!m) return null;
-    const h12 = +m[4], min = +(m[5] || 0), ampm = m[6].toLowerCase() === 'p' ? 'pm' : 'am';
-    if (!m[1]) return nextOccurrence(h12, min, ampm, now);
-    const mon = MONTHS[m[1].toLowerCase()];
-    if (mon == null) return null;
-    let h = h12 % 12; if (ampm === 'pm') h += 12;
-    const year = m[3] ? +m[3] : new Date(now).getFullYear();
-    const d = new Date(year, mon, +m[2], h, min, 0, 0);
-    if (!m[3] && d.getTime() < now - 12 * H) d.setFullYear(year + 1);   // undated month/day already past → next year
-    return d.getTime();
+    m = t.match(/^(?:(?:([A-Za-z]{3})[A-Za-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s+(\d{4}))?|([A-Za-z]{3})[A-Za-z]*\.?),?\s+(?:at\s+)?)?(?:(\d{1,2})(?::(\d{2}))?\s*([AaPp])\.?[Mm]|(\d{1,2}):(\d{2}))/);
+    let h = 0, min = 0, hasClock = false;
+    if (m) {
+        hasClock = true;
+        if (m[7]) { h = (+m[5]) % 12 + (m[7].toLowerCase() === 'p' ? 12 : 0); min = +(m[6] || 0); }
+        else { h = +m[8]; min = +m[9]; }
+        if (h > 23 || min > 59) return null;
+    } else {
+        m = t.match(/^([A-Za-z]{3})[A-Za-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s+(\d{4}))?\s*$/);   // date only → midnight
+        if (!m) return null;
+    }
+    const monKey = m[1] && m[1].toLowerCase();
+    if (monKey && MONTHS[monKey] != null) {
+        const mon = MONTHS[monKey], day = +m[2];
+        if (day < 1 || day > 31) return null;
+        if (m[3]) return zonedEpoch(+m[3], mon, day, h, min, tz);
+        // Undated month/day: the year that puts it NEAREST to now. A weekly reset
+        // is at most days away, so "Jan 2" seen on Dec 30 is next year — but a
+        // reset that has already passed stays in the past (stale banner), it
+        // never jumps a year ahead and re-arms a resume for next November.
+        const y = wallParts(now, tz).y;
+        let best = null;
+        for (const yy of [y - 1, y, y + 1]) {
+            const c = zonedEpoch(yy, mon, day, h, min, tz);
+            if (best == null || Math.abs(c - now) < Math.abs(best - now)) best = c;
+        }
+        return best;
+    }
+    if (monKey) return null;                                  // "Foo 5" — not a month
+    const wdKey = m[4] && m[4].toLowerCase().slice(0, 3);
+    if (wdKey) {
+        const wd = WEEKDAYS[wdKey];
+        if (wd == null || !hasClock) return null;
+        const p = wallParts(now, tz);
+        let c = zonedEpoch(p.y, p.mo, p.d + ((wd - p.wd + 7) % 7), h, min, tz);
+        // Same weekday, already passed: within 12h it is the reset that just
+        // happened (stale banner) — beyond that it means next week.
+        if (c < now - 12 * H) c = zonedEpoch(p.y, p.mo, p.d + ((wd - p.wd + 7) % 7) + 7, h, min, tz);
+        return c;
+    }
+    return nextWall(h, min, now, tz);
 }
 
 function lastMatch(re, text) {
@@ -185,28 +283,60 @@ function lastMatch(re, text) {
     return last;
 }
 
-// Newest limit banner in the (ANSI-stripped) tail → { agent, resetAt, label } | null.
+// Which window a banner names: 'weekly' | 'opus weekly' | 'sonnet weekly' |
+// 'session' (incl. "5-hour") | 'fast' | 'usage' | … | null when it names none.
+function limitWindow(label) {
+    const s = String(label || '').replace(/\s+/g, ' ');
+    const m = s.match(/(?:hit|reached) your ((?:[a-z0-9-]+ ){0,3})limit/i) || s.match(/((?:[a-z0-9-]+ ){0,3})limit reached/i);
+    if (!m) return null;
+    const words = m[1].trim().toLowerCase().split(' ').filter(w => w && !/^(?:claude|the|your|you've|you|have|'ve)$/.test(w));
+    if (!words.length) return null;
+    if (words.includes('weekly') || words.includes('week')) {
+        const model = words.find(w => /^(?:opus|sonnet|haiku|fable)$/.test(w));
+        return model ? `${model} weekly` : 'weekly';
+    }
+    if (words.some(w => /^(?:session|5-hour|5h|five-hour)$/.test(w))) return 'session';
+    return words[words.length - 1];
+}
+
+// Newest limit banner in the (ANSI-stripped) tail → { agent, resetAt, label, window, tz } | null.
 function detectLimit(plain, now = Date.now()) {
     const hits = [];
     const cx = lastMatch(CODEX_LIMIT_RE, plain);
-    if (cx) hits.push({ agent: 'codex', idx: cx.index, resetAt: parseResetTime(cx[1], now), label: cx[0] });
+    if (cx) hits.push({ agent: 'codex', idx: cx.index, resetAt: parseResetTime(cx[1], now, cx[2]), label: cx[0], tz: validTz(cx[2]) || null, relative: false });
     const cn = lastMatch(CODEX_LIMIT_NOTIME_RE, plain);
-    if (cn) hits.push({ agent: 'codex', idx: cn.index, resetAt: null, label: cn[0] });
+    if (cn) hits.push({ agent: 'codex', idx: cn.index, resetAt: null, label: cn[0], tz: null });
     const cl = lastMatch(CLAUDE_LIMIT_RE, plain);
-    if (cl) hits.push({ agent: 'claude', idx: cl.index, resetAt: parseResetTime(cl[1], now), label: cl[0] });
+    if (cl) hits.push({ agent: 'claude', idx: cl.index, resetAt: parseResetTime(cl[1], now, cl[2]), label: cl[0], tz: validTz(cl[2]) || null, relative: /^in\s/i.test(cl[1]) });
     if (!hits.length) return null;
     hits.sort((a, b) => b.idx - a.idx);
     const h = hits[0];
-    return { agent: h.agent, resetAt: h.resetAt, label: h.label.replace(/\s+/g, ' ').slice(0, 120) };
+    const label = h.label.replace(/\s+/g, ' ').slice(0, 120);
+    return { agent: h.agent, resetAt: h.resetAt, label, window: limitWindow(h.label) || (h.agent === 'codex' ? 'usage' : null), tz: h.tz, relative: !!h.relative };
+}
+
+// Two parses of one banner name the same reset. A relative banner ("resets in
+// 3d 4h") is re-anchored to `now` on every repaint and its countdown ticks, so
+// the instants drift by up to a minute or two between paints.
+const SAME_RESET_MS = 5 * 60_000;
+function sameReset(a, b) {
+    if (a == null || b == null) return a == null && b == null;
+    return Math.abs(a - b) <= SAME_RESET_MS;
 }
 
 // A TUI keeps the banner on screen (and re-paints it into the stream) long after
 // the reset it names has passed. Re-parsing "resets 9pm" at 9:02pm yields TOMORROW
 // 9pm — which used to re-arm the auto-resume a day out and re-fire `limited`.
+// Dated weekly banners ("resets Nov 3, 5pm") resolve to the PAST once the reset
+// has gone by, so they are stale by the first rule for as long as they linger.
 // `ref` is the current or most recently lifted limit for the tab.
 function isStaleBanner(det, ref, now = Date.now()) {
     if (det.resetAt != null && det.resetAt <= now) return true;          // absolute time already behind us
     if (!ref) return false;
+    // A relative banner ("resets in 3d 4h") re-parses to now + 3d 4h on every
+    // repaint, so its instant keeps sliding — identical TEXT is the identity. It
+    // is a fresh cap only once real work has happened since (lifted by 'working').
+    if (det.relative && ref.label === det.label && ref.liftedBy !== 'working' && !ref.workedSince) return true;
     if (det.resetAt == null) return ref.resetAt == null && ref.label === det.label;
     if (ref.resetAt != null && now >= ref.resetAt && now - ref.resetAt < 12 * H
         && Math.abs((det.resetAt - ref.resetAt) - 24 * H) < 2 * H) return true;   // same wall-clock, rolled to tomorrow
@@ -258,13 +388,22 @@ function sessionMaps(hours = 72) {
     try { codex = codexSessions.latestSessionByCwd(hours); } catch (_) {}
     return { claude, codex };
 }
-// The relaunch line for a tab's agent: resume its latest thread, else the most recent.
-function resumeLineFor(agent, cwd, { model = '', coldFallback = false, maps = null } = {}) {
+// Every Codex launch skips the startup update check. Its prompt defaults to
+// "Update now" (a `curl … | sh` reinstall), so the first Enter that
+// automation types into a freshly resumed tab — auto-resume's `continue`, a
+// nudge, a replayed prompt — would run an installer instead of reaching the
+// conversation. Updating Codex stays the owner's call, made by hand.
+const CODEX_NO_UPDATE = ' -c check_for_update_on_startup=false';
+
+// The relaunch line for a tab's agent: the tab's OWN thread when it knows it
+// (identity), else its cwd's latest, else the most recent.
+function resumeLineFor(agent, cwd, { model = '', coldFallback = false, maps = null, sessionId = null } = {}) {
     const mm = maps || sessionMaps(72);
     if (agent === 'codex') {
-        const hit = cwd ? mm.codex.get(cwd) : null;
-        const flag = model ? ` -m ${model}` : '';
+        const hit = sessionId ? { sessionId } : (cwd ? mm.codex.get(cwd) : null);
+        const flag = (model ? ` -m ${model}` : '') + CODEX_NO_UPDATE;
         const tail = coldFallback ? ` || codex${flag}` : '';
+        if (sessionId) return `codex resume ${sessionId}${flag}${tail}`;
         return hit ? `codex resume ${hit.sessionId}${flag} || codex resume --last${flag}${tail}` : `codex resume --last${flag}${tail}`;
     }
     const hit = cwd ? mm.claude.get(cwd) : null;
@@ -385,7 +524,7 @@ function extractCtxPct(text) {
 // ultracode") — the transcript carries the model but not the effort, so we read
 // it off the same footer the status detector sees. Whitespace-flexible: the
 // cursor-positioned footer strips to no spaces ("◉xhigh·/effort").
-const EFFORT_LV = 'ultracode|xhigh|high|medium|low|minimal';
+const EFFORT_LV = 'ultracode|ultra|max|xhigh|high|medium|low|minimal';
 function extractEffort(text) {
     if (!text) return null;
     const t = strip(String(text)).slice(-1000);
@@ -410,14 +549,19 @@ const SUBMIT_DELAY_MS = Math.max(0, parseInt(process.env.SOA_WEB_SUBMIT_DELAY_MS
 // when the Tab is GC'd; node-pty has no per-tab write lock of its own.
 const _submitChain = new WeakMap();
 function submitToTab(tab, text) {
-    if (!tab) return;
+    if (!tab) return Promise.resolve(false);
     const prev = _submitChain.get(tab) || Promise.resolve();
     const next = prev.then(() => new Promise((resolve) => {
-        try { tab.write(String(text)); } catch (_) { return resolve(); }
-        const t = setTimeout(() => { try { tab.write('\r'); } catch (_) {} resolve(); }, SUBMIT_DELAY_MS);
+        if (tab.exited) return resolve(false);
+        try { tab.write(String(text)); } catch (_) { return resolve(false); }
+        const t = setTimeout(() => {
+            if (tab.exited) return resolve(false);
+            try { tab.write('\r'); resolve(true); } catch (_) { resolve(false); }
+        }, SUBMIT_DELAY_MS);
         if (t.unref) t.unref();
     }));
     _submitChain.set(tab, next.catch(() => {}));
+    return next;
 }
 
 // Chain-aware raw write (NO trailing Enter). Shares the per-tab FIFO with
@@ -443,33 +587,89 @@ function writeToTab(tab, text) {
 // `claude` there starts a FRESH session, losing pre-restart context AND
 // poisoning future --continue (see feedback: never bare-claude after a restart),
 // so index.js passes coldFallback:false to keep the original 2-step chain.
+// Shell-side form of index.js's SANE_TERM_RESET: mouse tracking
+// (1000/1002/1003/1006/1015), alt screen (1049), bracketed paste (2004), cursor
+// shown, keypad normal. Single-quoted so the shell passes the escapes to printf
+// verbatim. Run before launch too: a previous TUI can leave mouse reporting
+// armed, which Codex receives as prompt text until a trailing-only reset runs.
+const SANE_SHELL_RESET =
+    "printf '\\033[?9l\\033[?1000l\\033[?1002l\\033[?1003l\\033[?1006l\\033[?1015l\\033[?1049l\\033[?2004l\\033[?25h\\033>'";
+
 // agent: 'claude' | 'codex' | null (null → whichever agent's transcript for the
 // cwd is newer, defaulting to claude). A Codex tab relaunches `codex resume`.
+/**
+ * Which conversation does THIS tab own?
+ *
+ * In preference order, and the order matters:
+ *   1. an id the caller resolved for us (the boot allocator),
+ *   2. `tab.sessionId` — the thread this very tab launched last time. This is
+ *      IDENTITY, and it is the only source that stays correct when several tabs
+ *      share a directory,
+ *   3. the newest thread for the cwd — a guess, and the thing that was mixing
+ *      conversations up: with N tabs on one project it hands the same answer to
+ *      all of them, and after a reorder it hands them each other's.
+ */
+function _resumeIdFor(tab, cwd, sessionId, lookup) {
+    if (sessionId) return { sid: sessionId, exact: true };
+    if (tab && tab.sessionId) return { sid: tab.sessionId, exact: true };
+    if (cwd) {
+        try { const hit = lookup(cwd); if (hit) return { sid: hit.sessionId, exact: false }; }
+        catch (_) { /* no resume → cold start */ }
+    }
+    return { sid: null, exact: false };
+}
+
 function launchClaude(tab, cwd, { resume = true, model = '', sessionId = null, coldFallback = true, agent = null } = {}) {
     const kind = agent || (tab && tab.agent) || agentForCwd(cwd) || 'claude';
     if (tab) tab.agent = kind;
     if (kind === 'codex') {
-        let sid = sessionId;
-        if (sid == null && resume && cwd) { try { const hit = codexSessions.latestSessionByCwd(72).get(cwd); if (hit) sid = hit.sessionId; } catch (_) {} }
-        const flag = model ? ` -m ${model}` : '';
+        const { sid, exact } = resume ? _resumeIdFor(tab, cwd, sessionId, c => codexSessions.latestSessionByCwd(72).get(c)) : { sid: null, exact: false };
+        const flag = (model ? ` -m ${model}` : '') + CODEX_NO_UPDATE;
         const tail = coldFallback ? ` || codex${flag}` : '';
+        // `codex resume --last` attaches to the most recently touched thread,
+        // which on a shared directory is ANOTHER TAB'S. As a fallback behind a
+        // specific id it silently swaps one agent's history for another's —
+        // two corrupted tabs instead of one cold start. So when we are
+        // resuming a known thread, a failure starts fresh rather than
+        // adopting a stranger's. --last stays only when we never had an id.
         const line = !resume ? `codex${flag}`
-            : sid ? `codex resume ${sid}${flag} || codex resume --last${flag}${tail}`
+            : sid ? `codex resume ${sid}${flag}${exact ? (coldFallback ? ` || codex${flag}` : '') : ` || codex resume --last${flag}${tail}`}`
             : `codex resume --last${flag}${tail}`;
-        submitToTab(tab, line);
+        submitToTab(tab, `${SANE_SHELL_RESET}; ${line}; ${SANE_SHELL_RESET}`);
+        if (tab && sid) tab.sessionId = sid;      // remember what we attached to
         return sid;
     }
-    let sid = sessionId;
-    if (sid == null && resume && cwd) {
-        try { const hit = claudeSessions.latestSessionByCwd(72).get(cwd); if (hit) sid = hit.sessionId; }
-        catch (_) { /* no resume → cold start */ }
-    }
+    const { sid, exact } = resume ? _resumeIdFor(tab, cwd, sessionId, c => claudeSessions.latestSessionByCwd(72).get(c)) : { sid: null, exact: false };
     const flag = model ? ` --model ${model}` : '';
     const tail = coldFallback ? ` || claude${flag}` : '';
-    const line = sid
-        ? `claude --resume ${sid}${flag} || claude --continue${flag}${tail}`
+    // Same hazard on the Claude side: `--continue` resumes the newest
+    // conversation IN THIS CWD, so behind an exact id it is a quiet handover of
+    // someone else's thread. Only fall through to it when the id was a guess
+    // anyway; an exact resume that fails goes cold.
+    let cmd = sid
+        ? (exact
+            ? `claude --resume ${sid}${flag}${coldFallback ? ` || claude${flag}` : ''}`
+            : `claude --resume ${sid}${flag} || claude --continue${flag}${tail}`)
         : `claude${flag}`;
-    submitToTab(tab, line);
+    // Resume from the conversation's own project when the tab's shell sits
+    // elsewhere; a subshell keeps the tab's cwd (and its grouping) unchanged.
+    if (sid && exact) {
+        let home = null;
+        try { home = claudeSessions.cwdForSession(sid); } catch (_) {}
+        if (home && home !== cwd && fs.existsSync(home) && !/['\\]/.test(home)) {
+            cmd = `(cd '${home}' && ${cmd})`;
+        }
+    }
+    // Reset the terminal modes the TUI arms once it exits, whatever the exit
+    // was (/exit, Ctrl-C, crash, a failed --resume falling through the chain).
+    // Without this the shell is exposed with mouse tracking still on, and every
+    // pointer move over the terminal is delivered to ZSH AS INPUT — coordinate
+    // reports pile onto the prompt line and one stray Enter runs them. `;` (not
+    // `&&`) so it runs on failure too. This cannot help when the PTY itself is
+    // killed (a daemon restart takes the shell with it); the restore-path seed
+    // in index.js covers that case.
+    submitToTab(tab, `${SANE_SHELL_RESET}; ${cmd}; ${SANE_SHELL_RESET}`);
+    if (tab && sid) tab.sessionId = sid;          // remember what we attached to
     return sid;
 }
 // Resolved agent kind for a live tab: what the supervisor saw it paint, else the
@@ -500,6 +700,12 @@ function isLocalRequest(req) {
     // tunnel/proxy forwarding header (which a tunneled internet caller always
     // carries — cloudflared dials localhost so the socket IP alone is not enough).
     if (h['cf-connecting-ip'] || h['x-forwarded-for'] || h['x-real-ip'] || h['forwarded']) return false;
+    // DNS rebinding: a page whose name resolves to 127.0.0.1 makes the user's own
+    // browser call us from loopback with no proxy header. Its Host is still the
+    // page's name, and a plain cross-site call carries the page's Origin, so both
+    // must name this machine (or a trusted front end). See localHost.js.
+    if (!localHost.isLoopbackHost(h.host)) return false;
+    if (!localHost.isTrustedOrigin(h.origin)) return false;
     const ip = (req.ip || (req.socket && req.socket.remoteAddress) || '').replace(/^::ffff:/, '');
     return ip === '127.0.0.1' || ip === '::1' || ip === 'localhost';
 }
@@ -747,6 +953,7 @@ class SessionManager {
         // Fire due resume schedules even when no client is connected.
         this._schedTimer = setInterval(() => this._fireDue(), 15_000);
         if (this._schedTimer.unref) this._schedTimer.unref();
+        require('./taskControl').install(this, { submit: submitToTab });
     }
 
     _saveState() { saveManagerState(this.state); }
@@ -1582,6 +1789,7 @@ class SessionManager {
             // so keep the limit (and its replay queue); _fireDue's sweep lifts it if
             // the work genuinely persists (e.g. /usage-credits).
             if (next === 'working' && s.limit && s.limit.resetAt != null && Date.now() >= s.limit.resetAt) this._liftLimit(id, s, 'working');
+            else if (next === 'working' && !s.limit && s.limitPrev) s.limitPrev.workedSince = true;   // a later identical relative banner is a new cap
             // Leaving 'working' re-arms the stuck latch for the next episode.
             if (next !== 'working') this._stuckEmitted.delete(id);
             this._emit(next, id, { from: prev, to: next, ctxPct: s.ctxPct });
@@ -1613,17 +1821,22 @@ class SessionManager {
         if (det) {
             const now = Date.now();
             const cur = s.limit, prev = s.limitPrev;
-            const same = l => l && l.agent === det.agent && l.resetAt === det.resetAt && (det.resetAt != null || l.label === det.label);
+            const same = l => l && l.agent === det.agent && ((det.relative && l.label === det.label) || (sameReset(l.resetAt, det.resetAt) && (det.resetAt != null || l.label === det.label)));
             if (same(cur)) { /* same episode, banner merely re-painted */ }
-            else if (same(prev) && prev.liftedBy !== 'working' && !(prev.resetAt != null && now >= prev.resetAt)) {
+            else if (same(prev) && prev.liftedBy !== 'working' && !(det.relative && prev.workedSince) && !(prev.resetAt != null && now >= prev.resetAt)) {
                 s.limit = prev; s.limitPrev = null;    // lifted too eagerly — restore silently (no re-emit, no re-arm)
             } else if (!isStaleBanner(det, cur || prev, now)) {
-                s.limit = { agent: det.agent, resetAt: det.resetAt, label: det.label, at: now, queued: [] };
+                s.limit = { agent: det.agent, resetAt: det.resetAt, label: det.label, window: det.window || null, at: now, queued: [] };
                 s.limitPrev = null;
                 if (det.agent && det.agent !== s.agent) { s.agent = det.agent; if (tab) tab.agent = det.agent; }
                 // The prompt the user just submitted is what the banner rejected.
                 if (s.lastInput && now - s.lastInput.at < REJECT_WINDOW_MS) this._queueForResume(id, s, s.lastInput.text);
                 this._emit('limited', id, { detail: `${det.agent}: ${det.label}` });
+                // Capture the tab's context the moment the provider runs out, so
+                // the other agent can pick the work up (agentHandoff.js). Saved
+                // only — switching is the user's call. Lazy require: agentHandoff
+                // depends on this module.
+                try { require('./agentHandoff').autoSave(this.session, id, { detail: `${det.agent}: ${det.label}` }); } catch (_) {}
                 if (this.state.autoResume && det.resetAt != null) {
                     this.schedule(id, det.resetAt + 2 * 60_000, this.state.autoResumeText, { auto: true, agent: det.agent, queued: s.limit.queued });
                 }
@@ -1832,6 +2045,10 @@ class SessionManager {
                 effort: metadata.effort,
                 modelSource: metadata.modelSource,
                 modelObservedAt: metadata.modelObservedAt,
+                // The conversation this tab owns. Lands in every fleet snapshot
+                // (soa-channels polls /api/manager), so a restore from any
+                // point in time can reopen each tab's OWN thread.
+                sessionId: (tab && tab.sessionId) || null,
                 status: s.status,
                 ctxPct: s.ctxPct,
                 attention: s.status === 'attention',
@@ -1843,6 +2060,7 @@ class SessionManager {
                 limited: !!s.limit,
                 limitResetAt: s.limit ? s.limit.resetAt : null,
                 limitAgent: s.limit ? s.limit.agent : null,
+                limitWindow: s.limit ? (s.limit.window || null) : null,   // 'weekly' | 'session' | 'opus weekly' | 'usage' | …
                 limitQueued: s.limit && Array.isArray(s.limit.queued) ? s.limit.queued.length : 0,
                 resumeAt: sched ? sched.at : null,
             };
@@ -1954,6 +2172,7 @@ function mount(app, requireAuthed, sessions) {
     // oversight, the same way recovering your own tabs is not (see
     // /api/fleet/restore). The manager surface below stays paid.
     const qsession = (req) => (req.session && req.session.tabMgr) ? req.session : primary();
+    require('./agentTranscript').mount(app, requireAuthed, qsession);
 
     app.get('/api/queue', requireAuthed, (req, res) => {
         const s = qsession(req);
@@ -1964,16 +2183,18 @@ function mount(app, requireAuthed, sessions) {
         // The reason a queue is not moving is the most useful thing the UI can
         // show, so it ships with the list rather than needing a second call.
         const gate = Number.isFinite(tab) ? m.queueGate(tab) : null;
-        res.json({ ok: true, queue, gate });
+        res.json({ ok: true, queue, gate, taskEffort: !!m._taskControl });
     });
 
     app.post('/api/queue', requireAuthed, express.json({ limit: '32kb' }), (req, res) => {
         const s = qsession(req);
         if (!s) return res.status(503).json({ ok: false, error: 'no active session' });
-        const { id, text } = req.body || {};
+        const { id, text, effort } = req.body || {};
         const tabId = parseInt(id, 10);
         if (!Number.isFinite(tabId)) return res.status(400).json({ ok: false, error: 'tab id required' });
-        const entry = module.exports.ensure(s).queueAdd(tabId, text);
+        let entry;
+        try { entry = module.exports.ensure(s).queueAdd(tabId, text, { effort }); }
+        catch (error) { return res.status(400).json({ ok: false, error: error.message }); }
         if (!entry) return res.status(400).json({ ok: false, error: 'empty, unknown tab, or queue full' });
         res.json({ ok: true, entry });
     });
@@ -2141,7 +2362,7 @@ function mount(app, requireAuthed, sessions) {
                 // For a cohort ('all'/'limited') silently exclude self — schedule the
                 // rest of the fleet, just never a self-nudge into the manager's own tab.
                 if (self != null) targets = targets.filter(tid => tid !== self);
-                const scheduled = targets.map(tid => ({ tabId: tid, scheduleId: man.schedule(tid, at, text) }));
+                const scheduled = targets.map(tid => ({ tabId: tid, scheduleId: man.schedule(tid, at, text, { effort: body.effort }) }));
                 return res.json({ ok: true, at, text, scheduled });
             }
             if (action === 'schedules') {
@@ -2252,8 +2473,8 @@ function mount(app, requireAuthed, sessions) {
                         case 'goal': return '/goal ' + text;
                         case 'btw': return agent === 'codex' ? text : '/btw ' + text;      // Codex has no /btw — a plain aside queues fine
                         case 'clear': return agent === 'codex' ? '/new' : '/clear';
-                        case 'continue': return agent === 'codex' ? 'codex resume --last' : 'claude --continue';
-                        case 'resume': return resumeLineFor(agent, tab.cwd, { maps });
+                        case 'continue': return agent === 'codex' ? (tab.sessionId ? `codex resume ${tab.sessionId}${CODEX_NO_UPDATE}` : `codex resume --last${CODEX_NO_UPDATE}`) : 'claude --continue';
+                        case 'resume': return resumeLineFor(agent, tab.cwd, { maps, sessionId: agent === 'codex' ? tab.sessionId : null });
                         case 'raw': default: return text;
                     }
                 };
@@ -2452,7 +2673,7 @@ function mount(app, requireAuthed, sessions) {
 module.exports = {
     SessionManager, ensure, mount,
     classifyAgent, extractCtxPct, launchClaude, submitToTab, writeToTab,
-    detectLimit, parseResetTime, isStaleBanner, detectAgentKind, agentForCwd, sessionMaps, resumeLineFor,
+    detectLimit, parseResetTime, isStaleBanner, limitWindow, sameReset, detectAgentKind, agentForCwd, sessionMaps, resumeLineFor,
     resolveCohort, activeOnlyIds, makeEventFilter, isLocalRequest, autoGroupFromCwd,
     // Meeting pure helpers — exported for the same reason resolveCohort is: the
     // rules that decide who gets prompted must be testable without a daemon.
