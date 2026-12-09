@@ -664,32 +664,21 @@
 
 /* Quiet provider rows: matching session and weekly quotas, no decorative rings. */
 [data-ui="minimal"] :is(.usage-card, .usage-detail)[data-src] { --ring-a: var(--m-ring-session); --ring-b: var(--m-ring-week); }
-[data-ui="minimal"] .usage-dials { gap: 0; }
-[data-ui="minimal"] .usage-card {
-  display: grid; grid-template-columns: minmax(46px, .72fr) minmax(0, 2fr); align-items: center; gap: 8px;
-  padding: 10px 4px; border: 0; border-radius: 10px; background: transparent;
-}
-[data-ui="minimal"] .usage-card + .usage-card { border-top: 1px solid rgba(var(--m-ink-rgb), .08); border-radius: 0 0 10px 10px; }
-[data-ui="minimal"] .usage-card:hover { background: rgba(var(--m-ink-rgb), .035); }
-[data-ui="minimal"] .usage-card.open { background: rgba(var(--m-accent-rgb), .055); box-shadow: inset 0 0 0 1px rgba(var(--m-accent-rgb), .18); }
+[data-ui="minimal"] .usage-dials { gap: 6px; }
+[data-ui="minimal"] .usage-card { padding: 8px 6px; border: 1px solid transparent; border-radius: 10px; background: rgba(var(--m-ink-rgb), .03); }
+[data-ui="minimal"] .usage-card:hover { background: rgba(var(--m-ink-rgb), .05); }
+[data-ui="minimal"] .usage-card.open { border-color: rgba(var(--m-accent-rgb), .3); background: rgba(var(--m-accent-rgb), .045); box-shadow: none; }
 [data-ui="minimal"] .usage-card.open::after { content: none; }
-[data-ui="minimal"] .usage-card-heading { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 2px; align-items: center; margin-bottom: 0; }
-[data-ui="minimal"] .usage-card-name { font-size: 10px; font-weight: 650; letter-spacing: 0; }
-[data-ui="minimal"] .usage-provider-status { grid-column: 1 / -1; grid-row: 2; }
-[data-ui="minimal"] .usage-chevron { grid-column: 2; grid-row: 1; margin: 0; font-size: 14px; }
-[data-ui="minimal"] .usage-metrics { gap: 8px; }
-[data-ui="minimal"] .usage-metric { gap: 5px; }
-[data-ui="minimal"] .usage-metric + .usage-metric { border: 0; padding-left: 0; }
-[data-ui="minimal"] .usage-gauge { width: 54px; height: auto; }
-[data-ui="minimal"] .usage-card-big { font-size: 15px; font-weight: 600; letter-spacing: -.04em; }
-[data-ui="minimal"] .usage-ring circle { stroke-width: 6; }
+[data-ui="minimal"] .usage-card-name { font-size: 11px; font-weight: 650; letter-spacing: .025em; }
+[data-ui="minimal"] .usage-card-big { font-size: 12px; font-weight: 600; letter-spacing: -.04em; }
+[data-ui="minimal"] .usage-dials.solo .usage-card-big { font-size: 15px; }
 [data-ui="minimal"] :is(.usage-card-period, .usage-card-cap, .usage-sample, .usage-provider-status, .usage-health) { font-family: var(--font-display); letter-spacing: 0; }
-[data-ui="minimal"] .usage-card-period { font-size: 10px; font-weight: 500; color: var(--soa-accent-dim); }
-[data-ui="minimal"] .usage-card-cap { font-size: 9px; line-height: 1.4; text-wrap: balance; }
-[data-ui="minimal"] .usage-drive { grid-column: 1 / -1; margin-top: 1px; padding: 9px 4px 2px; border-color: rgba(var(--m-ink-rgb), .06); }
-[data-ui="minimal"] .usage-drive-label { font-family: var(--font-display); letter-spacing: 0; font-size: 10px; }
-[data-ui="minimal"] .usage-drive-value { font-size: 14px; font-weight: 550; letter-spacing: -.025em; }
-[data-ui="minimal"] .usage-drive-unit { font-size: 10px; }
+[data-ui="minimal"] .usage-card-period { font-size: 9px; font-weight: 500; }
+[data-ui="minimal"] .usage-card-cap { font-size: 8px; line-height: 1.35; }
+[data-ui="minimal"] .usage-drive { margin-top: 6px; padding: 5px 2px 0; border-color: rgba(var(--m-ink-rgb), .06); }
+[data-ui="minimal"] .usage-drive-label { font-family: var(--font-display); letter-spacing: 0; text-transform: none; font-size: 8px; }
+[data-ui="minimal"] .usage-drive-value { font-size: 10px; font-weight: 550; letter-spacing: -.025em; }
+[data-ui="minimal"] .usage-drive-unit { font-size: 8px; }
 [data-ui="minimal"] .usage-detail-in { gap: 7px; padding-top: 12px; }
 [data-ui="minimal"] .usage-leg { font-family: var(--font-display); font-size: 11px; letter-spacing: 0; }
 [data-ui="minimal"] .usage-leg .usage-leg-v { letter-spacing: 0; font-variant-numeric: tabular-nums; }
@@ -755,3 +744,13 @@
   [data-ui="minimal"] .usage-ring .track { stroke-opacity: .3; }
   [data-ui="minimal"] .minimal-switch::before { outline: 1px solid var(--soa-fg); }
 }
+
+/* Merged-card sections and Permissions (permissions-20261103): section heads
+   speak the MINIMAL voice; the '// ' prefix belongs to .widget-title only. */
+[data-ui="minimal"] .widget-sec-h { font-family: var(--font-display); font-size: 11px; font-weight: 600; letter-spacing: 0; text-transform: lowercase; color: var(--soa-accent-dim); padding-left: 12px; }
+[data-ui="minimal"] .perm-desk { font-family: var(--font-display); font-size: 12px; letter-spacing: 0; }
+[data-ui="minimal"] .perm-desk .perm-group-t { font-size: 11px; font-weight: 600; letter-spacing: 0; text-transform: lowercase; }
+[data-ui="minimal"] .perm-chip { letter-spacing: 0; text-transform: lowercase; border-radius: var(--m-r-sm); }
+[data-ui="minimal"] .perm-desk .perm-btn:not(.perm-goto) { border: 1px solid var(--soa-line); border-radius: var(--m-r-sm); color: var(--soa-fg); font-weight: 600; text-transform: lowercase; }
+[data-ui="minimal"] .perm-desk .perm-confirm { border-radius: var(--m-r-sm); }
+[data-ui="minimal"] .perm-desk .perm-confirm .perm-btn-danger { background: var(--soa-red); border-color: var(--soa-red); color: #fff; }

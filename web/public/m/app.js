@@ -31,7 +31,9 @@ import { ChatAttachments } from './chat-attachments.js';
 import { MobileFullscreen } from './fullscreen.js';
 import { mountCompanionLayout } from './layoutPrefs.js';
 import { SessionHistory, openHistory } from './session-history.js';
+import { SavedLinks, describeLink } from './saved-links.js';
 import { loadRecord, saveRecord, reconcile, isArchived, archivedIds, setArchived, archivedAt, markUsed, lastUsed, sortIds, matches, ago as agoText, SORT_MODES, SORT_LABELS, SORT_HINTS } from './tabOrganizer.js';
+import { CloudClient, readCloudConfig, saveCloudConfig, readCloudSession, saveCloudSession, CLOUD_KEY } from './cloud-account.js';
 
 // Open the Mac control page. Inside a Home Screen app on iOS, window.open
 // hands the page to an in-app browser sheet that keeps its own bars and has
@@ -476,6 +478,10 @@ function nativeBackend() {
     return null;
 }
 
+// The tab a saved-connection tap asked to land on; read once, at the first
+// snapshot of the new connection.
+const RESUME_KEY = 'soa.m.resume';
+
 function readToken() {
     const params = new URLSearchParams(location.search);
     let t = params.get('t');
@@ -526,6 +532,53 @@ function readToken() {
     return { token: null, backend: nativeBackend(), altOrigin: null };
 }
 
+// The pairing-password unlock for this device. The server also sets a cookie;
+// this copy is the one that survives a browser deciding a third-party cookie on
+// a tunnel origin has outstayed its welcome, and it is what rides on the WS URL
+// (a WebSocket handshake cannot carry a custom header).
+const UNLOCK_KEY = 'soa.m.unlock';
+// The desktop that issued the stored unlock. An unlock is only ever sent back
+// to that desktop: one device can know several, and a password for one is
+// none of another's business.
+const UNLOCK_OWNER_KEY = 'soa.m.unlock.owner';
+function originOf(url) {
+    try { return new URL(url).origin; } catch (_) { return ''; }
+}
+function unlockOwner() {
+    try { return localStorage.getItem(UNLOCK_OWNER_KEY) || ''; } catch (_) { return ''; }
+}
+// For `origin`: the stored unlock only if that desktop issued it.
+function readUnlock(origin) {
+    let token = '';
+    try { token = localStorage.getItem(UNLOCK_KEY) || ''; } catch (_) { return ''; }
+    return token && unlockOwner() && unlockOwner() === originOf(origin) ? token : '';
+}
+const readOwnedUnlock = readUnlock;
+// An unlock saved before owners were recorded belongs to the desktop this
+// device was paired with at the time — the one the saved session points at.
+// Adopt it for that desktop once; with no such desktop it is dropped.
+function adoptLegacyUnlock(backend) {
+    try {
+        if (!localStorage.getItem(UNLOCK_KEY) || unlockOwner()) return;
+        const token = localStorage.getItem(UNLOCK_KEY);
+        if (backend && originOf(backend)) saveUnlock(token, backend);
+        else saveUnlock('');
+    } catch (_) {}
+}
+function saveUnlock(token, owner) {
+    try {
+        if (token) {
+            localStorage.setItem(UNLOCK_KEY, token);
+            if (owner && originOf(owner)) localStorage.setItem(UNLOCK_OWNER_KEY, originOf(owner));
+            else localStorage.removeItem(UNLOCK_OWNER_KEY);
+        } else {
+            localStorage.removeItem(UNLOCK_KEY);
+            localStorage.removeItem(UNLOCK_OWNER_KEY);
+        }
+    } catch (_) { /* private mode — the cookie still carries it for this run */ }
+}
+
+
 function wsBaseFromHttp(origin) {
     if (origin.startsWith('https://')) return 'wss://' + origin.slice('https://'.length);
     if (origin.startsWith('http://'))  return 'ws://'  + origin.slice('http://'.length);
@@ -565,9 +618,13 @@ class App {
         this.btnOverflow     = document.getElementById('btn-overflow');
         this.overflowOverlay = document.getElementById('overflow-overlay');
         this.reconnectOverlay = document.getElementById('reconnect-overlay');
+        this.reconnectPassword = document.getElementById('reconnect-password');
+        this.reconnectPassword?.addEventListener('click', () => this._promptPasswordLogin());
         this.reconnectSub     = document.getElementById('reconnect-sub');
         this.reconnectDiag    = document.getElementById('reconnect-diag');
         this.reconnectRetry   = document.getElementById('reconnect-retry');
+        this.reconnectCloud   = document.getElementById('reconnect-cloud');
+        if (this.reconnectCloud) this.reconnectCloud.addEventListener('click', () => this._showCloudFinder());
         this.reconnectOpenBrowser = document.getElementById('reconnect-open-browser');
 
         this.settingsOverlay = document.getElementById('settings-overlay');
@@ -705,12 +762,26 @@ class App {
             }),
         });
 
+        // The desktop an ownerless (pre-upgrade) unlock came from is the one
+        // the session saved BEFORE this load — read it before readToken() can
+        // replace it with a link for some other desktop.
+        let pairedBefore = '';
+        try {
+            const prev = JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null');
+            if (prev && prev.token && prev.origin === location.origin) pairedBefore = prev.backend || location.origin;
+        } catch (_) {}
+        adoptLegacyUnlock(pairedBefore);
         const { token, backend, altOrigin } = readToken();
         const primaryOrigin = backend || location.origin;
         this._historySource = primaryOrigin;
         let historyStorage;
         try { historyStorage = localStorage; } catch (_) {}
         this._history = new SessionHistory(historyStorage);
+        this._links = new SavedLinks(historyStorage || { getItem: () => null, setItem() {} });
+        this._linkId = null;
+        // Ask the browser not to evict this origin's storage under pressure —
+        // the archive is the one thing worth keeping when the link is gone.
+        try { navigator.storage?.persist?.().catch(() => {}); } catch (_) {}
         this._historyKeys = new Map();
         this._chatDrafts = new Map();
         for (const id of ['chat-history', 'reconnect-history'])
@@ -724,42 +795,263 @@ class App {
             this._draftSaveT = setTimeout(() => this._saveHistory(), 600);
         });
         window.addEventListener('pagehide', () => this._saveHistory());
+        window.addEventListener('beforeunload', () => this._saveHistory());
         document.addEventListener('visibilitychange', () => {
             if (document.hidden) this._saveHistory();
             else { this._renderActive(); this._pollReplies(); }
         });
         this._replyTimer = setInterval(() => this._pollReplies(), 3000);
 
-        if (!token) {
-            // The QR/link arrived without a token. That's only fine if the
-            // backend isn't gating /ws on a session token — otherwise the WS
-            // upgrade would 401 forever. Probe /api/ping (which is open) to
-            // find out which case we're in.
-            this._bootWithoutToken(primaryOrigin, altOrigin);
-            return;
-        }
-
-        this._boot(primaryOrigin, altOrigin, token);
+        this._startSession(primaryOrigin, altOrigin, token);
     }
 
-    async _bootWithoutToken(primaryOrigin, altOrigin) {
-        let tokenRequired = true;
-        try {
-            const res = await fetch(primaryOrigin + '/api/ping', { cache: 'no-store', signal: AbortSignal.timeout(4000) });
-            if (res.ok) {
-                const body = await res.json().catch(() => null);
-                if (body && body.tokenRequired === false) tokenRequired = false;
-            }
-        } catch (_) { /* network failure → fall through to fatal */ }
-
-        if (tokenRequired) {
-            // Not a dead end any more: the phone can re-pair from here without
-            // leaving the app. _showFatal stays for genuinely unrecoverable
-            // states; a missing token is recoverable with the camera.
+    /**
+     * One /api/ping decides how this phone gets in, before any socket is
+     * opened: whether the backend wants a pairing token at all, and whether
+     * this device still has to clear the instance's pairing password.
+     *
+     * Asking first (rather than opening a WS and reading the 401) matters
+     * because a WS rejection carries no body — the socket would just retry
+     * forever with no way to tell "server down" from "you need the password".
+     */
+    async _startSession(primaryOrigin, altOrigin, token) {
+        const ping = await this._ping(primaryOrigin);
+        const entry = new URL(location.href);
+        if (entry.searchParams.get('account') === '1') {
+            entry.searchParams.delete('account');
+            history.replaceState(null, '', entry.pathname + entry.search + entry.hash);
+            this._accountEntry = true;
             this._showWelcome();
+            this._showCloudFinder();
+            this._accountEntry = false;
             return;
         }
-        this._boot(primaryOrigin, altOrigin, '');
+
+        if (ping && ping.passwordRequired) {
+            const unlocked = await this._promptUnlock(primaryOrigin);
+            // Back from the prompt returns to the welcome screen (saved rows,
+            // scan, password login) instead of a terminal that cannot connect.
+            if (!unlocked) { this._showWelcome(); return; }
+        }
+
+        if (token) { this._boot(primaryOrigin, altOrigin, token); return; }
+        // No token. Fine only if this backend isn't gating /ws on one.
+        if (ping && ping.tokenRequired === false) { this._boot(primaryOrigin, altOrigin, ''); return; }
+        // Not a dead end: the phone can re-pair from here without leaving the
+        // app. _showFatal stays for genuinely unrecoverable states; a missing
+        // token is recoverable with the camera.
+        this._showWelcome();
+    }
+
+    /**
+     * A reconnect loop that never lands can mean the desktop is off — or that
+     * its password was just set or rotated, which revokes this device mid-
+     * session and turns every WS upgrade into a bodiless 401. The socket alone
+     * cannot tell those apart, so on a retry we ask /api/ping (which answers
+     * without auth) and, if it says the password is wanted, prompt for it and
+     * hand the fresh unlock to the socket. Throttled: one probe per 20s, and
+     * never a second prompt on top of the one already on screen.
+     */
+    async _maybePasswordLocked() {
+        if (this._unlockPrompting || this._unlockDeclined) return;
+        const now = Date.now();
+        if (this._lastLockProbe && now - this._lastLockProbe < 20000) return;
+        this._lastLockProbe = now;
+
+        const origin = (this.socket && this.socket.baseUrl || '').replace(/^ws(s?):\/\//, 'http$1://');
+        if (!origin) return;
+        const ping = await this._ping(origin);
+        if (!ping || !ping.passwordRequired) return;
+
+        this._unlockPrompting = true;
+        try {
+            const ok = await this._promptUnlock(origin);
+            // Back means "not now": stop re-prompting on every retry. RETRY
+            // NOW (or a reload) asks again.
+            if (!ok) this._unlockDeclined = true;
+            if (ok && this.socket) {
+                this.socket.unlock = readUnlock(this._unlockOwnerFor(origin));
+                this.socket.retryNow();
+                this._rememberLink();
+            }
+        } finally { this._unlockPrompting = false; }
+    }
+
+    /**
+     * /api/ping (unauthenticated) → its JSON body, or null if unreachable.
+     *
+     * Hard-capped: boot waits on this, and an unreachable desktop must NOT
+     * mean a phone staring at a blank screen. On a timeout we return null and
+     * boot anyway — the socket's own reconnect overlay is the right UI for
+     * "the desktop is not answering".
+     */
+    async _ping(origin, timeoutMs = 2500) {
+        const ctl = new AbortController();
+        const timer = setTimeout(() => ctl.abort(), timeoutMs);
+        try {
+            const u = new URL(origin + '/api/ping');
+            const unlock = readUnlock(this._unlockOwnerFor(origin));
+            if (unlock) u.searchParams.set('u', unlock);
+            const res = await fetch(u.toString(), { cache: 'no-store', credentials: 'include', signal: ctl.signal });
+            if (!res.ok) return null;
+            const data = await res.json().catch(() => null);
+            // Remember the account project while the desktop is reachable, so
+            // it can be used precisely when the desktop no longer is.
+            if (data && data.cloud) saveCloudConfig(data.cloud);
+            return data;
+        } catch (_) { return null; }
+        finally { clearTimeout(timer); }
+    }
+
+    /**
+     * The pairing-password prompt. Resolves true once this device is unlocked.
+     *
+     * The unlock is kept BOTH as a cookie (set by the server, covers ordinary
+     * fetches) and as a token in localStorage (appended as `u=`), because the
+     * one context this app lives in most — a home-screen PWA pointed at a
+     * tunnel origin — is also the one where iOS is most willing to throw the
+     * cookie away.
+     */
+    /**
+     * Connect with the desktop's link + its pairing password — no QR, no old
+     * token. Works only when the desktop has turned on "password can replace
+     * the QR" (login mode): /api/pair/unlock then hands back the pairing token
+     * and this device stores it exactly as a scan would have.
+     */
+    _promptPasswordLogin(prefill) {
+        let saved = null;
+        try { saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null'); } catch (_) {}
+        const guess = prefill || (saved && (saved.backend || saved.origin)) || this._historySource
+            || (location.origin.startsWith('http') ? location.origin : '');
+        if (this._welcomeEl) { this._welcomeEl.remove(); this._welcomeEl = null; }
+        const el = document.createElement('div');
+        el.className = 'welcome-overlay';
+        el.innerHTML = `
+            <div class="welcome-card" role="dialog" aria-labelledby="login-title">
+                <button class="welcome-back login-back" type="button">Back</button>
+                <h1 class="welcome-title" id="login-title">Connect with the pairing password</h1>
+                <p class="welcome-sub">Use your computer's address and its pairing password. This works when the computer allows password login (in Mobile link).</p>
+                <label class="welcome-label">Computer's address
+                    <input class="welcome-url login-link" type="url" inputmode="url" autocapitalize="off" autocorrect="off"
+                           spellcheck="false" placeholder="https://your-computer.example" />
+                </label>
+                <label class="welcome-label">Pairing password
+                    <input class="welcome-url login-pw" type="password" autocapitalize="off" autocorrect="off"
+                           spellcheck="false" autocomplete="current-password" />
+                </label>
+                <button class="welcome-scan login-go" type="button">Connect</button>
+                <div class="welcome-err" role="alert" hidden></div>
+            </div>`;
+        document.body.appendChild(el);
+        this._welcomeEl = el;
+        const link = el.querySelector('.login-link');
+        const pw = el.querySelector('.login-pw');
+        const btn = el.querySelector('.login-go');
+        const errEl = el.querySelector('.welcome-err');
+        link.value = guess || '';
+        const fail = (m) => { errEl.textContent = m; errEl.hidden = false; btn.disabled = false; };
+        el.querySelector('.login-back').addEventListener('click', () => {
+            el.remove(); this._welcomeEl = null;
+            if (!this._booted) this._showWelcome();
+        });
+        const go = async () => {
+            const p = parsePairingPayload(link.value);
+            if (!p) return fail('Enter the computer\'s address (the link its code opens, or its host).');
+            const password = pw.value;
+            if (!password) return fail('Enter the pairing password.');
+            btn.disabled = true; errEl.hidden = true;
+            const backend = (p.backend || p.origin).replace(/\/+$/, '');
+            const ping = await this._ping(backend);
+            if (!ping) return fail('Could not reach that computer. Check the address and that the computer is online.');
+            if (!ping.passwordLogin) return fail('That computer has not allowed password login. On it, open Mobile link and allow password login, or scan its code.');
+            let body = null;
+            try {
+                const res = await fetch(backend + '/api/pair/unlock', {
+                    method: 'POST', credentials: 'include',
+                    headers: { 'Content-Type': 'application/json', 'ngrok-skip-browser-warning': 'true' },
+                    body: JSON.stringify({ password }),
+                });
+                body = await res.json().catch(() => null);
+                if (!res.ok || !body || !body.ok) return fail((body && body.error) || 'Wrong password.');
+            } catch (_) { return fail('Could not reach that computer.'); }
+            if (!body.pairToken) return fail('The password is right, but password login is off. On the computer, open Mobile link and allow password login, then try again.');
+            saveUnlock(body.unlockToken || '', backend);
+            try {
+                localStorage.setItem(STORAGE_KEY, JSON.stringify({
+                    token: body.pairToken,
+                    origin: location.origin,
+                    backend: backend === location.origin.replace(/\/+$/, '') ? null : backend,
+                    altOrigin: null,
+                    ts: Date.now(),
+                }));
+            } catch (_) { /* private mode — this session still works */ }
+            el.remove(); this._welcomeEl = null;
+            if (this.socket) { try { this.socket.close(); } catch (_) {} this.socket = null; }
+            if (this._booted) { location.reload(); return; }
+            this._boot(backend, null, body.pairToken);
+        };
+        btn.addEventListener('click', go);
+        pw.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
+        setTimeout(() => { try { (link.value ? pw : link).focus(); } catch (_) {} }, 80);
+    }
+
+    _promptUnlock(origin) {
+        return new Promise((resolve) => {
+            if (this._welcomeEl) { this._welcomeEl.remove(); this._welcomeEl = null; }
+            const el = document.createElement('div');
+            el.className = 'welcome-overlay';
+            el.innerHTML = `
+                <div class="welcome-card" role="dialog" aria-labelledby="unlock-title">
+                    <button class="welcome-back unlock-back" type="button">Back</button>
+                    <h1 class="welcome-title" id="unlock-title">Enter the pairing password</h1>
+                    <p class="welcome-sub">This computer is protected by a password. Enter its pairing password to connect this device.</p>
+                    <label class="welcome-label">Pairing password
+                        <input class="welcome-url unlock-pw" type="password" autocapitalize="off" autocorrect="off"
+                               spellcheck="false" autocomplete="current-password" />
+                    </label>
+                    <button class="welcome-scan unlock-go" type="button">Unlock</button>
+                    <div class="welcome-err" role="alert" hidden></div>
+                </div>`;
+            document.body.appendChild(el);
+            this._welcomeEl = el;
+            el.querySelector('.unlock-back').addEventListener('click', () => {
+                el.remove(); this._welcomeEl = null; resolve(false);
+            });
+
+            const input = el.querySelector('.unlock-pw');
+            const errEl = el.querySelector('.welcome-err');
+            const btn = el.querySelector('.unlock-go');
+            const fail = (m) => { errEl.textContent = m; errEl.hidden = false; btn.disabled = false; input.select(); };
+
+            const go = async () => {
+                const password = input.value;
+                if (!password) return fail('Enter the password.');
+                btn.disabled = true;
+                errEl.hidden = true;
+                try {
+                    const res = await fetch(origin + '/api/pair/unlock', {
+                        method: 'POST', credentials: 'include',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ password }),
+                    });
+                    const body = await res.json().catch(() => null);
+                    if (!res.ok || !body || !body.ok) {
+                        return fail((body && body.error) || 'Wrong password.');
+                    }
+                    saveUnlock(body.unlockToken || '', this._unlockOwnerFor(origin));
+                    el.remove();
+                    this._welcomeEl = null;
+                    resolve(true);
+                } catch (_) {
+                    fail('Could not reach the computer.');
+                }
+            };
+
+            btn.addEventListener('click', go);
+            input.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
+            // Shown at boot, not from a tap: let the user tap the field.
+            setTimeout(() => maybeFocus(input), 80);
+        });
     }
 
 
@@ -786,6 +1078,7 @@ class App {
         el.innerHTML = `
             <div class="welcome-card welcome-pair">
                 <div class="welcome-brand">Son of Anton</div>
+                <div class="welcome-saved" hidden></div>
                 <h1 class="welcome-title">Pair with your computer</h1>
                 <p class="welcome-sub">${escapeHtml(message || 'Scan the code your computer shows.')}</p>
                 <button class="welcome-qr welcome-vf" type="button">
@@ -809,12 +1102,15 @@ class App {
                             <button class="welcome-go" type="button">Connect</button>
                         </div>
                     </details>
+                    <button class="welcome-password welcome-way" type="button">Use the pairing password</button>
+                    <button class="welcome-cloud welcome-way" type="button">Find it with my account</button>
                 </div>
                 <div class="welcome-err" role="alert" hidden></div>
                 <button class="welcome-history welcome-link" type="button">Read history saved on this phone</button>
             </div>`;
         document.body.appendChild(el);
         this._welcomeEl = el;
+        this._mountSavedLinks(el.querySelector('.welcome-saved'));
 
         const err = el.querySelector('.welcome-err');
         this._welcomeError = (m) => {
@@ -824,6 +1120,8 @@ class App {
 
         el.querySelector('.welcome-qr').addEventListener('click', () => this._openScanner());
         el.querySelector('.welcome-history').addEventListener('click', () => this._openHistory());
+        el.querySelector('.welcome-password').addEventListener('click', () => this._promptPasswordLogin());
+        el.querySelector('.welcome-cloud').addEventListener('click', () => this._showCloudFinder());
         el.querySelector('.welcome-auto input').addEventListener('change', (e) => {
             this._autoScanPref(e.target.checked);
         });
@@ -839,10 +1137,192 @@ class App {
         // The opt-in the user sets once: land here, camera already open. Only
         // on a genuine cold start — never when we got here from an error, or
         // the camera would reopen in a loop the user can't escape.
-        if (auto && !message && !noAuto && QrScanner.supported) {
+        if (auto && !message && !noAuto && !this._accountEntry && !this._cloudEl && QrScanner.supported) {
             setTimeout(() => this._openScanner(), 150);
         }
         return el;
+    }
+
+    // ── Find my desktop (the account fallback) ───────────────────────────
+    // Reads the desktop's row from the account and hands the result to the
+    // ordinary pairing flow (_connectFromScan), so nothing downstream changes.
+    _showCloudFinder({ setup = false } = {}) {
+        this._dismissCloudFinder();
+        const el = document.createElement('div');
+        el.className = 'welcome-overlay cloud-overlay';
+        document.body.appendChild(el);
+        this._cloudEl = el;
+
+        const cfg = readCloudConfig();
+        const sess = readCloudSession();
+        const client = cfg ? new CloudClient(cfg) : null;
+        // Every screen opens with the same Back control, top-left.
+        const render = (html) => { if (this._cloudEl === el) el.innerHTML = `<div class="welcome-card"><button class="welcome-back cloud-close" type="button">Back</button>${html}</div>`; };
+        const setErr = (m) => { const e = el.querySelector('.welcome-err'); if (e) { e.textContent = m || ''; e.hidden = !m; } };
+        const bind = (sel, fn) => { const n = el.querySelector(sel); if (n) n.addEventListener('click', fn); };
+        const closeBtn = '';
+        const bindClose = () => bind('.cloud-close', () => this._dismissCloudFinder());
+
+        const showProject = () => {
+            render(`<h1 class="welcome-title">Connect your account</h1>
+                <p class="welcome-sub">Use the same project as your computer’s Account settings.</p>
+                <input class="welcome-url cloud-url" type="url" inputmode="url" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Project URL" aria-label="Project URL">
+                <input class="welcome-url cloud-key" type="text" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Publishable or anon key" aria-label="Publishable or anon key">
+                <button class="welcome-scan cloud-save" type="button">Save</button>
+                ${closeBtn}<div class="welcome-err" hidden></div>`);
+            bind('.cloud-save', () => {
+                const url = el.querySelector('.cloud-url').value.trim().replace(/\/+$/, '');
+                const key = el.querySelector('.cloud-key').value.trim();
+                try { saveCloudConfig({ url, anonKey: key }); } catch (e) { setErr(e.message); return; }
+                this._showCloudFinder();
+            });
+            bindClose();
+        };
+
+        let emailDraft = sess?.email || '';
+        const showSignIn = (msg, signup = false) => {
+            if (this._cloudEl !== el) return;
+            render(`<h1 class="welcome-title">${signup ? 'Create an account' : 'Find my computer'}</h1>
+                <p class="welcome-sub">${escapeHtml(msg || 'Sign in with the account your computer uses.')}</p>
+                <form class="cloud-form">
+                    <input class="welcome-url cloud-email" name="email" type="email" inputmode="email" autocomplete="username" autocapitalize="off" placeholder="Email" aria-label="Email" required value="${escapeHtml(emailDraft)}">
+                    <input class="welcome-url cloud-pass" name="password" type="password" autocomplete="${signup ? 'new-password' : 'current-password'}" placeholder="Password" aria-label="Password" required minlength="${signup ? 6 : 1}">
+                    <button class="welcome-scan cloud-signin" type="submit">${signup ? 'Create account' : 'Sign in'}</button>
+                    <button class="welcome-go cloud-signup" type="button">${signup ? 'Back to sign in' : 'Create account'}</button>
+                    <div class="welcome-err" role="status" aria-live="polite" hidden></div>
+                </form>
+                ${closeBtn}
+                <details class="welcome-manual"><summary>Account settings</summary>
+                    <button class="welcome-go cloud-reset" type="button">Change project</button>
+                </details>`);
+            const form = el.querySelector('.cloud-form');
+            let busy = false;
+            form.addEventListener('submit', async e => {
+                e.preventDefault();
+                if (busy) return;
+                emailDraft = el.querySelector('.cloud-email').value.trim();
+                const pass = el.querySelector('.cloud-pass').value;
+                busy = true;
+                form.setAttribute('aria-busy', 'true');
+                form.querySelectorAll('button').forEach(b => { b.disabled = true; });
+                setErr('');
+                try {
+                    const r = await client.signIn(emailDraft, pass, signup);
+                    if (this._cloudEl !== el) return;
+                    if (r.pending) { showSignIn('Check your email to confirm your account, then sign in.'); return; }
+                    await showList();
+                } catch (e) { setErr(e.message); }
+                finally {
+                    busy = false;
+                    form.removeAttribute('aria-busy');
+                    form.querySelectorAll('button').forEach(b => { b.disabled = false; });
+                }
+            });
+            bind('.cloud-signup', () => {
+                emailDraft = el.querySelector('.cloud-email').value.trim();
+                showSignIn('', !signup);
+            });
+            bind('.cloud-reset', () => {
+                try { localStorage.removeItem(CLOUD_KEY); } catch (_) {}
+                saveCloudSession(null);
+                this._showCloudFinder({ setup: true });
+            });
+            bindClose();
+        };
+
+        const showList = async () => {
+            render(`<h1 class="welcome-title">Your computers</h1><p class="welcome-sub">Looking up your computers…</p>${closeBtn}<div class="welcome-err" hidden></div>`);
+            bindClose();
+            let list;
+            try { list = await client.instances(); }
+            catch (e) {
+                if (this._cloudEl !== el) return;
+                if (e.signedOut) { showSignIn(e.message); return; }
+                render(`<h1 class="welcome-title">Your computers</h1><div class="welcome-err" role="alert">${escapeHtml(e.message)}</div><button class="welcome-scan cloud-refresh" type="button">Retry</button>${closeBtn}`);
+                bind('.cloud-refresh', showList); bindClose(); return;
+            }
+            if (this._cloudEl !== el) return;
+            const who = readCloudSession();
+            const rows = list.map((inst, i) => {
+                const lan = Array.isArray(inst.lan_urls) ? inst.lan_urls : [];
+                const door = inst.public_url || lan[0] || '';
+                const ageMin = Math.max(0, Math.round((Date.now() - Date.parse(inst.updated_at || 0)) / 60000));
+                const seen = ageMin < 1 ? 'just now' : ageMin < 60 ? ageMin + ' min ago'
+                    : ageMin < 1440 ? Math.round(ageMin / 60) + ' h ago' : Math.round(ageMin / 1440) + ' d ago';
+                // The row is a heartbeat too: the desktop republishes every 10 min.
+                const flags = [ageMin > 15 ? 'May be offline' : '', inst.public_url ? '' : 'Same network only',
+                               inst.password_required ? 'Asks for its password' : '',
+                               inst.pair_token ? '' : 'Not sharing its pairing token'].filter(Boolean).join(' · ');
+                return `<button class="welcome-way cloud-inst" type="button" data-i="${i}"${door ? '' : ' disabled'}>
+                    <span class="cloud-inst-host">${escapeHtml(inst.host || 'computer')}</span>
+                    <span class="cloud-inst-sub">${escapeHtml(door.replace(/^https?:\/\//, '') || 'no address')} · seen ${seen}</span>
+                    ${flags ? `<span class="cloud-inst-note">${escapeHtml(flags)}</span>` : ''}
+                </button>`;
+            }).join('');
+            render(`<h1 class="welcome-title">Your computers</h1>
+                <p class="welcome-sub">${list.length ? 'Tap a computer to connect.' : 'No computers yet. On your computer, sign in under Account.'}</p>
+                ${rows ? `<div class="welcome-ways">${rows}</div>` : ''}
+                <button class="welcome-go cloud-refresh" type="button">Refresh</button>
+                ${closeBtn}
+                <div class="welcome-err" hidden></div>
+                <p class="welcome-note cloud-who">${escapeHtml((who && who.email) || '')} · <a href="#" class="cloud-signout">Sign out</a></p>`);
+            el.querySelectorAll('.cloud-inst').forEach(b => b.addEventListener('click', () => this._connectFromCloud(list[Number(b.dataset.i)], setErr)));
+            bind('.cloud-refresh', showList);
+            bind('.cloud-signout', async (e) => { e.preventDefault(); try { await client.signOut(); showSignIn('Signed out.'); } catch (err) { setErr(err.message); } });
+            bindClose();
+        };
+
+        if (!cfg || setup) showProject();
+        else if (sess) showList();
+        else showSignIn();
+        return el;
+    }
+
+    _dismissCloudFinder() {
+        if (this._cloudEl) { this._cloudEl.remove(); this._cloudEl = null; }
+    }
+
+    /** Hand a row from the account to the ordinary pairing flow. */
+    _connectFromCloud(inst, setErr = () => {}) {
+        let saved = null;
+        try { saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null'); } catch (_) {}
+        // A desktop that keeps its token off the row still works for a phone
+        // that paired once: the session token survives daemon restarts.
+        const lan = Array.isArray(inst.lan_urls) ? inst.lan_urls : [];
+        const knownDoor = saved && [inst.public_url, ...lan].filter(Boolean).some(door => {
+            try { return new URL(door).origin === new URL(saved.backend || saved.origin).origin; } catch (_) { return false; }
+        });
+        const token = inst.pair_token || (knownDoor && saved.token) || '';
+        const primary = String(inst.public_url || lan[0] || '').replace(/\/+$/, '');
+        if (!primary) { setErr('That desktop has no reachable address right now.'); return false; }
+        if (!token) { setErr('That desktop is not sharing its pairing token. Scan its QR once; after that the account alone is enough.'); return false; }
+        let u, sameOrigin;
+        try {
+            u = new URL('/m/', primary);
+            if (!['http:', 'https:'].includes(u.protocol) || u.username || u.password) throw new Error('Invalid desktop address');
+            // After '#', not in the query: a fragment is never sent to a
+            // server or a tunnel's logs, and readToken() erases it on arrival.
+            const frag = new URLSearchParams({ backend: primary, t: token });
+            const alt = inst.public_url ? lan[0] : lan[1];
+            if (alt) frag.set('alt', alt);
+            u.hash = frag.toString();
+            sameOrigin = new URL(primary).origin === location.origin;
+        } catch (_) { setErr('That desktop published an address this phone cannot use.'); return false; }
+
+        this._dismissCloudFinder();
+        // Same origin, or the native shell (whose page is never the backend's
+        // origin): connect in place, exactly like a scan. A page served from a
+        // DEAD tunnel origin cannot connect cross-origin to the new one — the
+        // daemon trusts only its own origins on /ws and CORS — so there the
+        // honest move is to walk through the new door itself.
+        // The public site is one of the daemon's trusted origins, so it can
+        // connect in place too, and a Home Screen app keeps its own address.
+        const inPlace = !/^https?:$/.test(location.protocol) || sameOrigin
+            || (/^(www\.)?s0a\.app$/.test(location.hostname)
+                && !(location.protocol === 'https:' && /^http:/.test(primary)));
+        if (inPlace) return this._connectFromScan(u.toString());
+        location.replace(u.toString());
+        return true;
     }
 
     _dismissWelcome() {
@@ -872,13 +1352,13 @@ class App {
                 if (!this._connectFromScan(value) && this._scanner === scanner) { scanner.stop(); this._scanner = null; }
             },
             // A refused or missing camera keeps the overlay open on its own
-            // panel (Try again · Paste the link), so
+            // panel (Try again · Paste the link · Use the pairing password), so
             // it is never a dead end; the welcome line records why for later.
             onError: (e) => { if (this._welcomeError) this._welcomeError(e.message); },
             actions: {
                 paste: () => this._openWelcomeManual(),
+                password: () => this._promptPasswordLogin(),
             },
-            labels: { nocamText: 'Paste the link from your computer.' },
             fromRect,
         });
         this._scanner = scanner;
@@ -952,8 +1432,124 @@ class App {
         this.fullscreen.showHint(force);
     }
 
+    // A desktop answers on its primary door and, often, a LAN alt. Its unlock
+    // is owned by the primary, whichever door was used to enter it.
+    _unlockOwnerFor(origin) {
+        const o = originOf(origin);
+        if (!this._historySource) return o;
+        // Every door this connection knows: the QR's alt plus any the desktop
+        // reported since (socket.js adds them from /api/ping).
+        const doors = [this._altOrigin, ...((this.socket && this.socket._endpoints) || [])]
+            .filter(Boolean).map(d => originOf(String(d).replace(/^ws(s?):\/\//, 'http$1://')));
+        return doors.includes(o) ? originOf(this._historySource) : o;
+    }
+
+    // ── Saved connections ────────────────────────────────────────────────
+    // Every connection that authenticates is kept on this device (saved-links.js)
+    // so a dropped one is a tap away, landing on the tab that was open.
+    _rememberLink() {
+        const token = this.socket && this.socket.token;
+        if (!token) return;
+        if (this._forgottenToken === token) return;
+        const link = this._links.remember({ backend: this._historySource, token,
+            altOrigin: this._altOrigin || null, unlock: readOwnedUnlock(this._historySource) });
+        this._linkId = link && link.id;
+    }
+
+    // The tab a saved-connection tap asked for, if it was for THIS backend.
+    // Kept until a snapshot with tabs arrives (a rehydrating desktop can send
+    // an empty one first); a record for another backend is dropped.
+    _takeResume(rawTabs) {
+        try {
+            const r = JSON.parse(sessionStorage.getItem(RESUME_KEY) || 'null');
+            if (!r) return null;
+            if (r.backend !== this._historySource || !(Date.now() - (r.ts || 0) < 120000)) { sessionStorage.removeItem(RESUME_KEY); return null; }
+            if (!rawTabs.length) return null;
+            sessionStorage.removeItem(RESUME_KEY);
+            return r.tabId != null ? r : null;
+        } catch (_) { return null; }
+    }
+
+    _savedLinksHtml() {
+        if (!this._links.links.length) return '';
+        const rows = this._links.links.map(l => {
+            const d = describeLink(l);
+            const here = l.id === this._linkId && this.socket && this.socket.state === SocketState.CONNECTED;
+            return `<li class="saved-link-row">
+                <button class="saved-link" type="button" data-link="${escapeHtml(l.id)}">
+                    <span class="saved-link-host">${escapeHtml(d.host)}${here ? ' <em>connected</em>' : ''}</span>
+                    <span class="saved-link-meta">${escapeHtml([d.tab, d.ago].filter(Boolean).join(' · '))}</span>
+                </button>
+                <button class="saved-link-forget" type="button" data-forget="${escapeHtml(l.id)}" aria-label="Forget ${escapeHtml(d.host)}">✕</button>
+            </li>`;
+        }).join('');
+        return `<section class="saved-links" aria-label="Saved connections">
+            <div class="saved-links-head">Reconnect</div>
+            <ul>${rows}</ul>
+            <button class="saved-links-clear" type="button">Forget all on this device</button>
+        </section>`;
+    }
+
+    // Render into `host`, re-rendering after a forget so the list stays true.
+    _mountSavedLinks(host) {
+        if (!host) return;
+        host.innerHTML = this._savedLinksHtml();
+        host.hidden = !host.innerHTML;
+        host.onclick = (e) => {
+            const go = e.target.closest('[data-link]');
+            const forget = e.target.closest('[data-forget]');
+            if (go) this._connectSaved(go.dataset.link);
+            else if (forget) { this._forgetLinks([this._links.get(forget.dataset.forget)]); this._mountSavedLinks(host); }
+            else if (e.target.closest('.saved-links-clear')) { this._forgetLinks(this._links.links.slice()); this._mountSavedLinks(host); }
+        };
+    }
+
+    // Forgetting a row removes its token from this device, including the
+    // copy the next reload would reconnect with; a connection already open
+    // stays up until the page closes, and is not saved again meanwhile.
+    _forgetLinks(links) {
+        let saved = null;
+        try { saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null'); } catch (_) {}
+        for (const link of links.filter(Boolean)) {
+            this._links.forget(link.id);
+            if (saved && saved.token === link.token) {
+                try { localStorage.removeItem(STORAGE_KEY); } catch (_) {}
+            }
+            // This desktop's unlock goes with it.
+            if (unlockOwner() === originOf(link.backend)) saveUnlock('');
+            if (this.socket && this.socket.token === link.token) this._forgottenToken = link.token;
+            if (link.id === this._linkId) this._linkId = null;
+        }
+    }
+
+    // Reconnect in place, the same way a scan does. A saved row only exists
+    // because THIS page connected to that backend from here, so its origin is
+    // already one the daemon accepts — and the token never goes into a URL,
+    // where browser history (and history sync) would keep it.
+    _connectSaved(id) {
+        const link = this._links.get(id);
+        if (!link) return;
+        const sameOrigin = link.backend === location.origin;
+        try { sessionStorage.setItem(RESUME_KEY, JSON.stringify({ backend: link.backend, tabId: link.tabId ?? null, tabTitle: link.tabTitle || '', ts: Date.now() })); } catch (_) {}
+        // Another desktop's unlock can stay: readUnlock() never offers it here.
+        if (link.unlock) saveUnlock(link.unlock, link.backend);
+        try {
+            localStorage.setItem(STORAGE_KEY, JSON.stringify({
+                token: link.token, origin: location.origin,
+                backend: sameOrigin ? null : link.backend,
+                altOrigin: link.altOrigin || null, ts: Date.now(),
+            }));
+        } catch (_) {}
+        this._forgottenToken = null;
+        if (this.socket) { try { this.socket.close(); } catch (_) {} this.socket = null; }
+        if (this._booted) { location.reload(); return; }
+        this._dismissWelcome();
+        this._startSession(link.backend, link.altOrigin, link.token);
+    }
+
     _boot(primaryOrigin, altOrigin, token) {
         this._historySource = primaryOrigin;
+        this._altOrigin = altOrigin || null;
         this._booted = true;
         // Fullscreen setup is always available from the top-right control.
         try {
@@ -969,6 +1565,7 @@ class App {
             url: wsBaseFromHttp(startDoor || primaryOrigin),
             altUrls: [startDoor && primaryOrigin, altOrigin].filter(Boolean).map(wsBaseFromHttp),
             token,
+            unlock: readUnlock(primaryOrigin),
         });
         // A health notification's deep link: health is plain HTTP through the
         // proxy, so it need not wait for the terminal socket.
@@ -1023,28 +1620,42 @@ class App {
         // refit here would otherwise size the font for the old width.
         window.addEventListener('resize', () => { this._metricCache = null; this._fitTerminalFont(); });
 
+        // A repaint replaces the terminal's HTML and would drop a selection
+        // the moment the agent's spinner ticks; hold paints while text is
+        // selected so it can be copied, then catch up once it is released.
+        document.addEventListener('selectionchange', () => {
+            if (this._paintHeld && !this._termSelected()) {
+                this._paintHeld = false;
+                this._renderActive();
+            }
+        });
+
         this.termEl.addEventListener('scroll', () => {
             this._userScrolledUp = !this._isAtBottom();
             this._updateTermJump();
         }, { passive: true });
         // Paints are held while a finger is down on a scrolled-up terminal (see
         // _renderActive); release always clears the hold — touchcancel too, or
-        // the terminal would freeze until the next touch. touchend goes to the
-        // element the touch STARTED on; when that row is rewritten or removed
-        // mid-gesture it no longer bubbles to termEl, so the release is also
-        // listened for on the touch's own target, which still receives it.
-        const touchUp = (e) => {
-            if (e && e.touches && e.touches.length) return;   // another finger still down
-            if (!this._termTouch) return;                       // already released
-            this._termTouch = false;
-            if (this._paintHeld) { this._paintHeld = false; this._renderActive(); }
-        };
+        // the terminal would freeze until the next touch.
+        // touchend goes to the element the touch STARTED on; when that row is
+        // rewritten or removed mid-gesture it no longer bubbles to termEl, so
+        // the release is also listened for on the touch's own target, which
+        // still receives it while detached.
         const touchDown = (e) => {
             this._termTouch = true;
             const t = e.target;
             if (t && t !== this.termEl) {
                 t.addEventListener('touchend', touchUp, { once: true, passive: true });
                 t.addEventListener('touchcancel', touchUp, { once: true, passive: true });
+            }
+        };
+        const touchUp = (e) => {
+            if (e && e.touches && e.touches.length) return;   // another finger still down
+            if (!this._termTouch) return;                       // already released
+            this._termTouch = false;
+            if (this._paintHeld && !this._termSelected()) {
+                this._paintHeld = false;
+                this._renderActive();
             }
         };
         this.termEl.addEventListener('touchstart', touchDown, { passive: true });
@@ -1057,7 +1668,7 @@ class App {
             this.termJump.addEventListener('click', () => {
                 // Also a way out of any paint hold, whatever caused it.
                 this._termTouch = false;
-                if (this._paintHeld) { this._paintHeld = false; this._renderActive(); }
+                if (this._paintHeld && !this._termSelected()) { this._paintHeld = false; this._renderActive(); }
                 this._userScrolledUp = false;
                 this._scrollTermBottom();
                 this._updateTermJump();
@@ -1230,6 +1841,22 @@ class App {
         this._refreshModelAccess();
     }
 
+    // A localhost URL printed on the Mac, as this device can reach it: the
+    // daemon itself directly, any other port via /preview/<port>/. null when
+    // the address is not the Mac's loopback.
+    _macUrl(href) {
+        let u;
+        try { u = new URL(href); } catch (_) { return null; }
+        if (!/^(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])$/i.test(u.hostname)) return null;
+        const port = u.port || (u.protocol === 'https:' ? '443' : '80');
+        const daemon = this.socket?.baseUrl ? new URL(this.socket.baseUrl.replace(/^ws/, 'http')).port : location.port;
+        const path = port === '4010' || port === daemon ? u.pathname : `/preview/${port}${u.pathname}`;
+        const url = new URL(this._proxyUrl(path));
+        for (const [k, v] of u.searchParams) if (k !== 't' && k !== 'u') url.searchParams.append(k, v);
+        url.hash = u.hash;
+        return url.toString();
+    }
+
     // Use the same credentials as the socket, even when third-party cookies are blocked.
     _apiUrl(path) {
         const base = (this.socket && this.socket.baseUrl)
@@ -1238,7 +1865,7 @@ class App {
         const url = new URL(base + path, location.origin);
         if (tok) url.searchParams.set('t', tok);
         let unlock = this.socket?.unlock || '';
-        try { unlock = unlock || localStorage.getItem('soa.m.unlock') || ''; } catch (_) {}
+        unlock = unlock || readUnlock(this._unlockOwnerFor(url.origin));
         if (unlock) url.searchParams.set('u', unlock);
         return url.toString();
     }
@@ -1725,6 +2352,7 @@ class App {
                     // a server that predates it ignores the unknown input kind
                     // and keeps sending term-data, which is still handled.
                     this.socket.sendInput('client-caps', { caps: { termBatch: true } });
+                    if (this._desktopMode && this._currentView === 'web-view') this.socket.sendInput('desktop-subscribe');
                     this._setStatus('connected', 'paired');
                     this._hideReconnect();
                     this._acquireWakeLock();        // keep the screen on while streaming
@@ -1747,6 +2375,7 @@ class App {
             this.reconnectSub.textContent = secs > 0
                 ? `retrying in ${secs}s`
                 : 'retrying now…';
+            this._maybePasswordLocked();
         });
 
         this._msgCounts = { hello: 0, snapshot: 0, 'term-data': 0, notice: 0, other: 0 };
@@ -1789,6 +2418,8 @@ class App {
                 case 'notice':    this._showNotice(msg.d); break;
                 case 'tts':       if (this._onAgentMessage(msg.d)) this._onTTS(msg.d); break;
                 case 'browser-frame': this._onBrowserFrame(msg.d); break;
+                case 'desktop-frame': this._onDesktopFrame(msg.d); break;
+                case 'desktop-status': this._onDesktopStatus(msg.d); break;
                 case 'manager':   this._onManager(msg.d); break;
                 // MSG.MEETING — pushed the instant a line is said, ahead of the
                 // 3s manager snapshot. This client switches on msg.t by hand, so
@@ -1936,6 +2567,15 @@ class App {
             const fit = () => {
                 const vv = window.visualViewport;
                 appEl.style.height = vv.height + 'px';
+                // Matching the visual viewport's HEIGHT alone is not enough on
+                // iOS: raising the keyboard also scrolls the layout viewport, so
+                // without cancelling that offset the whole strip (and the code
+                // editor) slides out from under the keyboard. Rounded because a
+                // fractional translate blurs text on the bar, and iOS reports
+                // sub-pixel offsets mid-animation.
+                appEl.style.transform = vv.offsetTop
+                    ? `translateY(${Math.round(vv.offsetTop)}px)`
+                    : '';
                 // Keep the prompt in view as the keyboard animates — but ONLY if
                 // the user is already parked at the bottom. If they've scrolled up
                 // to read, yanking them back to the bottom on every keyboard
@@ -1972,13 +2612,34 @@ class App {
         // Tapping the terminal is the explicit "I want to type" gesture — this
         // is the ONLY place that raises the keyboard. Switching views (incl. from
         // the dashboard) never engages it on its own.
-        this.termEl.addEventListener('click', () => {
+        this.termEl.addEventListener('click', (e) => {
+            // A link opens in the browser; the anchor's own default does it —
+            // except a localhost address, which on this device means the
+            // phone. Those go through the daemon's port proxy to the Mac.
+            const link = e.target.closest?.('a.ansi-link');
+            if (link) {
+                const mac = this._macUrl(link.getAttribute('href'));
+                if (mac) {
+                    // In the app's own BROWSER view: the session token rides only
+                    // inside its frame, never into a browser tab's history.
+                    e.preventDefault();
+                    this._showView('web-view');
+                    if (this._webUrlInp) this._webUrlInp.value = link.getAttribute('href');
+                    this._openWeb(mac);
+                }
+                return;
+            }
+            // Ending a long-press selection is not a request to type.
+            const sel = document.getSelection();
+            if (sel && !sel.isCollapsed && this.termEl.contains(sel.anchorNode)) return;
             this._showView('terminal-view');
             this.kbd.show();
             this.kbd.focus();
         });
 
         this.reconnectRetry.addEventListener('click', () => {
+            this._unlockDeclined = false;
+            this._lastLockProbe = 0;
             this.reconnectSub.textContent = 'retrying now…';
             this.socket.retryNow();
         });
@@ -2038,12 +2699,21 @@ class App {
             this._renderMeet();
             setTimeout(() => maybeFocus(this.meetInput), 60);
         }
+        // Notes: built on first entry (the markup is static, the logic lazy).
+        if (target === 'notes-view') {
+            if (!this._notes) { try { this._notes = new SoaNotes(this); } catch (e) { console.warn('[notes]', e); } }
+            if (this._notes) this._notes.onShow();
+        } else if (this._notes) {
+            this._notes.onHide();
+        }
         if (target === 'web-view') {
             this._refreshWebPorts();
             if (this._agentMode) this.socket.sendInput('browser-subscribe');
+            if (this._desktopMode) this.socket.sendInput('desktop-subscribe');
         } else if (this._agentMode) {
             this.socket.sendInput('browser-unsubscribe');   // pause stream when away
         }
+        if (target !== 'web-view' && this._desktopMode) this.socket.sendInput('desktop-unsubscribe');
         // Dashboard: render immediately, then keep the terminal-tail previews
         // live with a 1s tick while the view is open (cheap; stopped on leave).
         if (target === 'tiles-view') {
@@ -2785,16 +3455,33 @@ class App {
 
     _wireVoiceChat() {
         const mic = document.getElementById('chat-mic');
+        const view = document.getElementById('chat-view');
+        // The draft drives whether Send is on screen at all, so it is kept in
+        // sync from both directions: speech writing into the field, and the
+        // user typing or clearing it by hand.
+        const syncDraft = () => view.classList.toggle('vc-has-draft', !!this.chatInput.value.trim());
+        this.chatInput.addEventListener('input', syncDraft);
+        this._syncVoiceDraft = syncDraft;
         this._voiceChat = new VoiceChat({
             onDraft: text => { this.chatInput.value = text; this.chatInput.dispatchEvent(new Event('input')); },
             onState: state => {
                 const active = this._voiceChat.active;
-                mic.textContent = active ? 'Done' : 'Talk';
+                // The glyph never changes — the button's STATE does (colour,
+                // halo, pulse). Swapping the icon mid-turn is what made the old
+                // Talk/Done control read as two different buttons.
                 mic.setAttribute('aria-pressed', String(active));
-                this._voiceStatus(({ starting: 'Opening microphone…', listening: 'Listening… Tap Done when finished.',
-                    finishing: 'Finishing…', review: 'Review your message, then Send.', idle: 'Tap Talk, review your message, then Send.' })[state]);
+                mic.setAttribute('aria-label', active ? 'Stop listening' : 'Speak a message');
+                view.classList.toggle('vc-listening', state === 'listening');
+                view.classList.toggle('vc-starting', state === 'starting');
+                if (!active) view.style.setProperty('--mic', '0');
+                this._voiceStatus(({ starting: 'Opening the microphone…', listening: 'Listening — tap the mic when you are done.',
+                    finishing: 'Finishing…', review: 'Check it reads right, then send.', idle: 'Tap the mic and speak.' })[state]);
+                syncDraft();
             },
             onError: text => this._voiceStatus(text),
+            // Written straight to the custom property: the ring, the halo and
+            // the status dot all read it, so they can never fall out of step.
+            onLevel: v => view.style.setProperty('--mic', v.toFixed(3)),
         });
         mic.addEventListener('click', () => {
             if (this._voiceChat.active) this._voiceChat.stop();
@@ -2815,6 +3502,7 @@ class App {
             if (document.hidden) { this._voiceChat.cancel(); window.speechSynthesis?.cancel(); }
         });
         if (!this._voiceChat.supported) this._voiceStatus('Use your keyboard’s dictation microphone to speak a message.');
+        syncDraft();
     }
 
     // Dictation (⋯ sheet → Dictate): speech typed into whichever field has
@@ -2883,7 +3571,7 @@ class App {
             this._voiceManagerId = r.tab.id;
             this._applySnapshot({ ...this._snapshot, tabs: r.tabs });
             this._switchTabLocal(r.tab.id);
-            this._voiceStatus(r.created ? 'Manager terminal opened. Finish any sign-in or approval in TERM, then Talk.' : 'Ready. Tap Talk, review, then Send.');
+            this._voiceStatus(r.created ? 'Manager terminal opened — finish any sign-in in TERM first.' : 'Tap the mic and speak.');
         } catch (err) { this._voiceStatus(err.message); }
         finally { this._openingVoiceManager = false; }
     }
@@ -3670,6 +4358,10 @@ class App {
         this._webEmpty = document.getElementById('web-empty');
         this._agentFrame = document.getElementById('agent-frame');
         this._agentToggle = document.getElementById('agent-toggle');
+        this._desktopFrame = document.getElementById('desktop-frame');
+        this._desktopEmpty = document.getElementById('desktop-empty');
+        this._desktopToggle = document.getElementById('desktop-toggle');
+        this._desktopRetry = document.getElementById('desktop-retry');
         const go = document.getElementById('web-go');
         const reload = document.getElementById('web-reload');
         if (!this._webFrame) return;
@@ -3677,6 +4369,7 @@ class App {
         const openUrl = (raw) => {
             const u = (raw || '').trim();
             if (!u) return;
+            if (this._desktopMode) this._setDesktopMode(false);
             if (this._agentMode) { this._agentNavigate(u); return; }
             this._openWeb(this._resolveWebTarget(u));
         };
@@ -3684,6 +4377,7 @@ class App {
         this._webPortSel.addEventListener('change', () => {
             const p = this._webPortSel.value;
             if (!p) return;
+            if (this._desktopMode) this._setDesktopMode(false);
             this._webUrlInp.value = '';
             if (this._agentMode) this._agentNavigate('localhost:' + p);
             else this._openWeb(this._proxyUrl(`/preview/${p}/`));
@@ -3693,10 +4387,12 @@ class App {
         if (reload) reload.addEventListener('click', () => { if (!this._agentMode && this._webFrame.src) this._webFrame.src = this._webFrame.src; });
 
         if (this._agentToggle) this._agentToggle.addEventListener('click', () => this._setAgentMode(!this._agentMode));
-        // Full control of the Mac (tap, scroll, type) is a separate page served
-        // by the soa-desktop-remote service through the preview proxy, so it
-        // rides the same tunnel and pairing. Opened as its own tab: it wants the
-        // whole viewport and its own gesture handling.
+        if (this._desktopToggle) this._desktopToggle.addEventListener('click', () => this._setDesktopMode(!this._desktopMode));
+        if (this._desktopRetry) this._desktopRetry.addEventListener('click', () => this.socket.sendInput('desktop-restart'));
+        // Full control (tap, scroll, type) is a separate page served by the
+        // soa-desktop-remote service through the preview proxy, so it rides the
+        // same tunnel and pairing. Opened as its own tab: it wants the whole
+        // viewport and its own gesture handling.
         const control = document.getElementById('desktop-control');
         if (control) control.addEventListener('click', () => {
             openMacControl(this._proxyUrl('/preview/6081/'));
@@ -3721,6 +4417,13 @@ class App {
         // via /preview/6085/, scoped to this tab's project or to all of them.
         const artifactsTile = document.getElementById('btn-artifacts');
         if (artifactsTile) artifactsTile.addEventListener('click', () => this._openArtifacts());
+        // ⋯ → Permissions: what can reach this Mac and what this phone allows,
+        // from soa-permissions via /preview/6086/ plus the daemon's own status.
+        const permissionsTile = document.getElementById('btn-permissions');
+        if (permissionsTile) permissionsTile.addEventListener('click', () => this._openPermissions());
+        // Settings → Permissions opens the same sheet.
+        const permissionsSetting = document.getElementById('btn-settings-permissions');
+        if (permissionsSetting) permissionsSetting.addEventListener('click', () => { this._closeSettings?.(); this._openPermissions(); });
         // A second notification tapped while this page is already open.
         window.addEventListener('hashchange', () => {
             const f = parseHealthLink(location.hash);
@@ -3745,6 +4448,7 @@ class App {
     }
 
     _setAgentMode(on) {
+        if (on && this._desktopMode) this._setDesktopMode(false);
         this._agentMode = on;
         if (this._agentToggle) this._agentToggle.setAttribute('aria-pressed', on ? 'true' : 'false');
         if (this._agentFrame) this._agentFrame.hidden = !on;
@@ -3752,6 +4456,46 @@ class App {
         if (this._webEmpty) this._webEmpty.style.display = on ? 'none' : '';
         if (this._webUrlInp) this._webUrlInp.placeholder = on ? 'agent browser — type a URL' : 'localhost:3000 or https://…';
         this.socket.sendInput(on ? 'browser-subscribe' : 'browser-unsubscribe');
+    }
+
+    _setDesktopMode(on) {
+        if (on && this._agentMode) this._setAgentMode(false);
+        this._desktopMode = on;
+        this._desktopToggle?.setAttribute('aria-pressed', on ? 'true' : 'false');
+        this._desktopToggle?.closest('.web-bar')?.classList.toggle('desktop-mode', on);
+        if (this._desktopRetry) this._desktopRetry.hidden = !on;
+        if (this._desktopFrame) {
+            this._desktopFrame.hidden = !on || !this._desktopFrame.src;
+            if (!on) this._desktopFrame.removeAttribute('src');
+        }
+        if (this._desktopEmpty) {
+            this._desktopEmpty.hidden = !on;
+            if (on) this._desktopEmpty.textContent = 'Start screen sharing from ⋯ MORE on the Mac.';
+        }
+        if (this._webFrame) this._webFrame.style.display = on ? 'none' : (this._webFrame.src ? 'block' : '');
+        if (this._webEmpty) this._webEmpty.style.display = on ? 'none' : '';
+        this.socket.sendInput(on ? 'desktop-subscribe' : 'desktop-unsubscribe');
+    }
+
+    _onDesktopFrame(d) {
+        if (!this._desktopMode || this._currentView !== 'web-view' || !d?.data || !this._desktopFrame) return;
+        this._desktopFrame.src = 'data:image/jpeg;base64,' + d.data;
+        this._desktopFrame.hidden = false;
+        if (this._desktopEmpty) this._desktopEmpty.hidden = true;
+    }
+
+    _onDesktopStatus(d) {
+        if (!this._desktopMode || !this._desktopEmpty || !d) return;
+        if (d.state === 'live' || d.state === 'ready') {
+            if (this._desktopFrame?.src) return;
+            this._desktopEmpty.textContent = 'Connecting to the Mac display…';
+        } else {
+            if (this._desktopFrame) { this._desktopFrame.hidden = true; this._desktopFrame.removeAttribute('src'); }
+            this._desktopEmpty.textContent = d.state === 'error'
+                ? (d.message || 'Screen capture unavailable.')
+                : 'Start screen sharing from ⋯ MORE on the Mac.';
+        }
+        this._desktopEmpty.hidden = false;
     }
 
     async _agentCmd(action, args) {
@@ -3866,6 +4610,28 @@ class App {
         openArtifactsSheet({ urlFor, tab, fallback: home ? { href: home } : null });
     }
 
+    // ⋯ → Permissions. Same origin rules as Health: never call this page's own
+    // origin when it is not the Mac; on another origin call the paired Mac's
+    // /preview/6086/ and /api/ cross-origin, with its own companion as the way
+    // out if that is refused. The module is shared with the dashboard and
+    // loaded on first use, so a missing or stale copy can never stop the
+    // companion itself from starting.
+    async _openPermissions() {
+        let mod;
+        try { mod = await import('./permissions.js'); } catch (e) {
+            this._toast?.('Permissions could not load. Reload and try again.');
+            return;
+        }
+        const svcFor = p => this._proxyUrl('/preview/6086' + p);
+        const apiFor = p => this._apiUrl(p);
+        const postFor = (p, b) => this._api(p, b || {});
+        const paired = !!(this.socket && this.socket.baseUrl);
+        const local = sameOrigin(svcFor('/permissions'));
+        if (!paired && !local) return mod.openPermissionsSheet({ svcFor, apiFor, postFor, away: { href: null } });
+        const home = paired && !local ? this._healthHomeUrl(null) : null;
+        mod.openPermissionsSheet({ svcFor, apiFor, postFor, fallback: home ? { href: home } : null });
+    }
+
     _openPendingHealth() {
         const f = PENDING_HEALTH;
         if (!f) return;
@@ -3913,17 +4679,13 @@ class App {
         try {
             const mod = await import('/assets/codePanel.js?v=code-20261106b');
             // The same origin + credentials as _apiUrl / _proxyUrl: the paired
-            // Mac's http(s) origin, its token, and its unlock. Passed as
-            // functions so a reconnect through another door is picked up.
+            // Mac's http(s) origin, its token, and the unlock it issued. Passed
+            // as functions so a reconnect through another door is picked up.
             const backend = () => ((this.socket && this.socket.baseUrl)
                 ? this.socket.baseUrl.replace(/^ws(s?):\/\//, 'http$1://').replace(/\/+$/, '')
                 : location.origin);
             const token = () => (this.socket && this.socket.token) || '';
-            const unlock = () => {
-                let u = this.socket?.unlock || '';
-                try { u = u || localStorage.getItem('soa.m.unlock') || ''; } catch (_) {}
-                return u;
-            };
+            const unlock = () => this.socket?.unlock || readUnlock(this._unlockOwnerFor(backend())) || '';
             section.textContent = '';
             this._code = mod.mountCodePanel(section, {
                 layout: 'phone', backend, token, unlock,
@@ -3964,6 +4726,10 @@ class App {
         const tok = this.socket && this.socket.token;
         let url = base + path;
         if (tok) url += (url.includes('?') ? '&' : '?') + 't=' + encodeURIComponent(tok);
+        // This desktop's own unlock, for when iOS has dropped the cookie. The
+        // frame URL never becomes a top-level history entry.
+        const unlock = readUnlock(this._unlockOwnerFor(base));
+        if (unlock) url += (url.includes('?') ? '&' : '?') + 'u=' + encodeURIComponent(unlock);
         return url;
     }
 
@@ -4141,7 +4907,11 @@ class App {
         if (this._reconnectTimer) { clearTimeout(this._reconnectTimer); this._reconnectTimer = null; }
         this.reconnectOverlay.hidden = false;
         if (text) this.reconnectSub.textContent = text;
+        this._mountSavedLinks(document.getElementById('reconnect-saved'));
         this.reconnectRetry.hidden = false;
+        // The way back in that needs neither the QR nor the old token: the
+        // desktop's link + its pairing password (when the desktop allows it).
+        if (this.reconnectPassword) this.reconnectPassword.hidden = false;
     }
     _hideReconnect() {
         if (this._reconnectTimer) { clearTimeout(this._reconnectTimer); this._reconnectTimer = null; }
@@ -4149,12 +4919,15 @@ class App {
         this.reconnectDiag.hidden = true;
         this.reconnectRetry.hidden = true;
         this.reconnectOpenBrowser.hidden = true;
+        if (this.reconnectCloud) this.reconnectCloud.hidden = true;
+        if (this.reconnectPassword) this.reconnectPassword.hidden = true;
     }
 
     _showDiagnosis(diag) {
         if (diag === Diagnosis.CONNECTED || diag === Diagnosis.NONE) {
             this.reconnectDiag.hidden = true;
             this.reconnectOpenBrowser.hidden = true;
+            if (this.reconnectCloud) this.reconnectCloud.hidden = true;
             return;
         }
         // A real diagnosis (captive portal, server unreachable, offline) is a
@@ -4171,10 +4944,14 @@ class App {
                     'WiFi login required — complete the WiFi sign-in page, then tap RETRY.';
                 this.reconnectOpenBrowser.hidden = false;
                 break;
-            case Diagnosis.SERVER_UNREACHABLE:
+            case Diagnosis.SERVER_UNREACHABLE: {
+                const cloud = !!readCloudConfig();
                 this.reconnectDiag.textContent =
-                    'Desktop not reachable on this network. Public WiFi often blocks local connections — re-scan the PUB (tunnel) QR code from the desktop.';
+                    'Desktop not reachable on this network. Public WiFi often blocks local connections — re-scan the PUB (tunnel) QR code from the desktop.'
+                    + (cloud ? ' Or tap FIND MY DESKTOP to look up its current address with your account.' : '');
+                if (this.reconnectCloud) this.reconnectCloud.hidden = !cloud;
                 break;
+            }
             case Diagnosis.NETWORK_OFFLINE:
                 this.reconnectDiag.textContent =
                     'No internet connection. Connect to a network and tap RETRY.';
@@ -4306,6 +5083,7 @@ class App {
             const savedTab = recent && rawTabs.find(t => this._history.key(this._historySource, t) === recent.key);
             activeId = savedTab ? savedTab.id : idList.includes(snap.activeId) ? snap.activeId
                 : (idList.includes(this._activeTabId) ? this._activeTabId : (idList[0] || 0));
+            this._rememberLink();
         } else if (this._adoptNewTabIds && idList.includes(snap.activeId) && !this._adoptNewTabIds.has(snap.activeId)) {
             this._adoptNewTabIds = null;
             activeId = snap.activeId;
@@ -4313,6 +5091,16 @@ class App {
             // Keep the device-local active tab; fall back to the first tab only if
             // the one we were viewing is gone (e.g. it was just closed).
             activeId = idList.includes(this._activeTabId) ? this._activeTabId : (idList[0] || 0);
+        }
+        // A saved-connection tap's tab: taken from the first snapshot that has
+        // tabs (a rehydrating desktop may send an empty one first), then gone.
+        // Same id first — titles get renumbered, ids don't; a title stands in
+        // only when that id is gone and the title is unique.
+        const resume = this._takeResume(rawTabs);
+        if (resume) {
+            const byTitle = resume.tabTitle ? rawTabs.filter(t => String(t.title || '').slice(0, 120) === resume.tabTitle) : [];
+            const wanted = rawTabs.find(t => t.id === resume.tabId) || (byTitle.length === 1 ? byTitle[0] : null);
+            if (wanted) activeId = wanted.id;
         }
         // A fresh load does not land on a tab this device archived (it would
         // be missing from the strip) while any other tab is still on it.
@@ -4348,6 +5136,7 @@ class App {
         this._activeTab = newActiveTab;
         this._activeTabId = activeId;
         this._codeFollowCwd();
+        if (this._linkId) this._links.setTab(this._linkId, rawTabs.find(t => t.id === activeId));
         pushLog(`snapshot: raw=${JSON.stringify(snap.activeId)} → resolved activeId=${activeId} tabs=[${idList.join(',')}]`);
         console.log('%c[app] snapshot activeId=' + activeId + ' (type: ' + typeof activeId + ')', 'color:#ff9');
 
@@ -4392,6 +5181,7 @@ class App {
             const el = document.createElement('button');
             el.type = 'button';
             el.className = 'tab' + (t.active ? ' active' : '');
+            if (t.active) el.setAttribute('aria-current', 'true');
             el.dataset.tabIndex = String(t.index);
             el.dataset.tabId = String(t.id);
             // Prefer our locally-detected agent status (server sends none);
@@ -4425,6 +5215,15 @@ class App {
         this._tabsSig = sig;
         this.tabsEl.innerHTML = '';
         this.tabsEl.appendChild(frag);
+        // Bring the current tab into view when it changes (a switch from
+        // another device, a resumed session) — not on every repaint, which
+        // would fight the user scrolling the strip.
+        const active = tabs.find(t => t.active);
+        if (active && active.id !== this._tabsScrolledTo) {
+            this._tabsScrolledTo = active.id;
+            const el = this.tabsEl.querySelector('.tab.active');
+            if (el) requestAnimationFrame(() => { try { el.scrollIntoView({ inline: 'center', block: 'nearest', behavior: 'smooth' }); } catch (_) {} });
+        }
     }
 
     /* ── Overflow actions sheet ── */
@@ -5185,9 +5984,15 @@ class App {
 
     // Re-render the active tab's grid buffer into the DOM. Coalesced via rAF so
     // a burst of frames produces at most one paint per animation frame.
+    _termSelected() {
+        const sel = document.getSelection();
+        return !!(sel && !sel.isCollapsed && sel.rangeCount && this.termEl.contains(sel.getRangeAt(0).commonAncestorContainer));
+    }
+
     _renderActive() {
         this._flushScheduled = false;
         if (this._activeTabId == null || this._currentView !== 'terminal-view' || document.hidden) return;
+        if (this._termSelected()) { this._paintHeld = true; return; }
         // A finger is on a terminal the user has scrolled up to read: replacing
         // rows under it steals the drag. Hold, and catch up on touchend.
         if (this._termTouch && this._userScrolledUp) { this._paintHeld = true; return; }
@@ -5537,4 +6342,286 @@ function showVersionMismatchBanner(mobileVersion, desktopVersion) {
     el.textContent = `VERSION MISMATCH — mobile ${mobileVersion} · desktop ${desktopVersion}. Please update both to the same release.`;
     el.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:9999;padding:8px 12px;background:#3a0a0a;color:#ffb3b3;font:12px/1.4 monospace;text-align:center;border-bottom:1px solid #ff5d6f;letter-spacing:.08em;';
     document.body.appendChild(el);
+}
+
+/* ── NOTES — the notepad view ────────────────────────────────────────────────
+   The phone side of the same store the desktop rail's NOTES tab uses
+   (/api/notes → notes.json + lastgood + bak ring + notes.md in the state dir,
+   plus a copy inside every Time Machine snapshot). Apple-Notes-shaped: list →
+   editor, first line is the title, `[ ] `/`[x] ` lines are todos you tap to
+   toggle. The editor is a textarea with an aligned backdrop painting the boxes
+   — the textarea keeps the caret and the truth. */
+const NOTES_BOX_RE = /^(\s*)\[( |x)\] ?/;
+
+class SoaNotes {
+    constructor(app) {
+        this.app = app;
+        this.notes = [];
+        this.openId = null;
+        this._dirty = false;
+        this._saveTimer = null;
+        this.$list = document.getElementById('notes-list');
+        this.$listScreen = document.getElementById('notes-list-screen');
+        this.$editScreen = document.getElementById('notes-edit-screen');
+        this.$search = document.getElementById('notes-search');
+        this.$ta = document.getElementById('notes-ta');
+        this.$bd = document.getElementById('notes-bd');
+        this.$pin = document.getElementById('notes-pin');
+        this.$del = document.getElementById('notes-del');
+        this.$dot = document.getElementById('notes-savedot');
+
+        document.getElementById('notes-new').addEventListener('click', () => this._create());
+        document.getElementById('notes-back').addEventListener('click', () => this._close());
+        document.getElementById('notes-box').addEventListener('click', () => { this._makeChecklist(); this.$ta.focus(); });
+        this.$pin.addEventListener('click', () => this._togglePin());
+        this.$del.addEventListener('click', () => this._delete());
+        this.$search.addEventListener('input', () => this._renderList());
+        this.$ta.addEventListener('input', () => this._onInput());
+        this.$ta.addEventListener('scroll', () => { this.$bd.scrollTop = this.$ta.scrollTop; });
+        this.$ta.addEventListener('click', () => this._onTap());
+        this.$ta.addEventListener('keydown', (e) => this._onKey(e));
+        this.$ta.addEventListener('blur', () => this._flush());
+        document.addEventListener('visibilitychange', () => { if (document.hidden) this._flush(); });
+        window.addEventListener('pagehide', () => this._flush());
+    }
+
+    _url(path) {
+        const s = this.app.socket;
+        const base = (s && s.baseUrl) ? s.baseUrl.replace(/^ws(s?):\/\//, 'http$1://').replace(/\/+$/, '') : '';
+        const tok = s && s.token;
+        return base + path + (tok ? (path.includes('?') ? '&' : '?') + 't=' + encodeURIComponent(tok) : '');
+    }
+
+    async _req(path, { method = 'GET', body } = {}) {
+        const res = await fetch(this._url(path), {
+            method, credentials: 'include', cache: 'no-store',
+            headers: body ? { 'content-type': 'application/json' } : undefined,
+            body: body ? JSON.stringify(body) : undefined,
+        });
+        if (!res.ok) throw new Error(String(res.status));
+        return res.json();
+    }
+
+    onShow() { if (!this.openId) this.refresh(); }
+    onHide() { this._flush(); }
+
+    async refresh() {
+        try {
+            const d = await this._req('/api/notes');
+            this.notes = Array.isArray(d.notes) ? d.notes : [];
+            if (!this.openId) this._renderList();
+        } catch (_) {}
+    }
+
+    _title(text) {
+        const line = (text || '').split('\n').find(l => l.trim().length);
+        return line ? (line.replace(NOTES_BOX_RE, '').trim().slice(0, 80) || 'New note') : 'New note';
+    }
+
+    _meta(text) {
+        let total = 0, done = 0, sawTitle = false, snippet = '';
+        for (const l of (text || '').split('\n')) {
+            const m = l.match(NOTES_BOX_RE);
+            if (m) { total++; if (m[2] === 'x') done++; }
+            if (!sawTitle && l.trim().length) { sawTitle = true; continue; }
+            if (sawTitle && !snippet && l.trim().length) snippet = l.replace(NOTES_BOX_RE, '').trim();
+        }
+        return { total, done, snippet: snippet.slice(0, 120) };
+    }
+
+    _ago(ms) {
+        if (!ms) return '';
+        const s = Math.max(0, Math.round((Date.now() - ms) / 1000));
+        if (s < 60) return 'now';
+        if (s < 3600) return Math.round(s / 60) + 'm';
+        if (s < 86400) return Math.round(s / 3600) + 'h';
+        return Math.round(s / 86400) + 'd';
+    }
+
+    _renderList() {
+        const q = (this.$search.value || '').trim().toLowerCase();
+        const rows = this.notes.filter(n => !q || (n.text || '').toLowerCase().includes(q));
+        this.$list.replaceChildren();
+        if (!rows.length) {
+            const p = document.createElement('p');
+            p.className = 'notes-empty';
+            p.textContent = q ? 'no matches' : 'no notes yet — press + NEW';
+            this.$list.appendChild(p);
+            return;
+        }
+        for (const n of rows) {
+            const meta = this._meta(n.text);
+            const b = document.createElement('button');
+            b.type = 'button';
+            b.className = 'notes-row' + (n.pinned ? ' pinned' : '');
+            const t = document.createElement('span');
+            t.className = 'notes-row-t';
+            t.textContent = (n.pinned ? '▸ ' : '') + this._title(n.text);
+            b.appendChild(t);
+            if (meta.snippet) {
+                const sn = document.createElement('span');
+                sn.className = 'notes-row-s';
+                sn.textContent = meta.snippet;
+                b.appendChild(sn);
+            }
+            const m = document.createElement('span');
+            m.className = 'notes-row-m';
+            m.textContent = this._ago(n.updatedAt) + (meta.total ? ` · ☑ ${meta.done}/${meta.total}` : '');
+            b.appendChild(m);
+            b.addEventListener('click', () => this._open(n.id));
+            this.$list.appendChild(b);
+        }
+    }
+
+    _paint() {
+        const frag = document.createDocumentFragment();
+        const lines = this.$ta.value.split('\n');
+        lines.forEach((line, i) => {
+            const m = line.match(NOTES_BOX_RE);
+            if (m) {
+                const row = document.createElement('span');
+                row.className = 'notes-l ' + (m[2] === 'x' ? 'notes-done' : 'notes-todo');
+                const box = document.createElement('span');
+                box.className = 'notes-boxg';
+                box.textContent = m[1] + '[' + m[2] + ']';
+                row.appendChild(box);
+                row.appendChild(document.createTextNode(line.slice(m[1].length + 3)));
+                frag.appendChild(row);
+            } else {
+                frag.appendChild(document.createTextNode(line));
+            }
+            if (i < lines.length - 1) frag.appendChild(document.createTextNode('\n'));
+        });
+        frag.appendChild(document.createTextNode('\n'));
+        this.$bd.replaceChildren(frag);
+        this.$bd.scrollTop = this.$ta.scrollTop;
+    }
+
+    _note() { return this.notes.find(n => n.id === this.openId) || null; }
+
+    _open(id) {
+        this._flush();
+        this.openId = id;
+        const n = this._note();
+        this.$ta.value = n ? (n.text || '') : '';
+        this._paint();
+        this.$pin.textContent = n && n.pinned ? '▾ unpin' : '▴ pin';
+        this.$del.classList.remove('armed');
+        this.$del.textContent = '×';
+        this.$dot.className = 'notes-savedot';
+        this.$listScreen.hidden = true;
+        this.$editScreen.hidden = false;
+    }
+
+    _close() {
+        this._flush();
+        this.openId = null;
+        this.$editScreen.hidden = true;
+        this.$listScreen.hidden = false;
+        this.refresh();
+    }
+
+    async _create() {
+        try {
+            const d = await this._req('/api/notes', { method: 'POST', body: { text: '' } });
+            if (d && d.note) { this.notes.unshift(d.note); this._open(d.note.id); this.$ta.focus(); }
+        } catch (_) {}
+    }
+
+    _onInput() {
+        this._paint();
+        this._dirty = true;
+        this.$dot.className = 'notes-savedot dirty';
+        clearTimeout(this._saveTimer);
+        this._saveTimer = setTimeout(() => this._flush(), 600);
+    }
+
+    _onTap() {
+        const t = this.$ta.value, pos = this.$ta.selectionStart;
+        const start = t.lastIndexOf('\n', pos - 1) + 1;
+        let end = t.indexOf('\n', start);
+        if (end < 0) end = t.length;
+        const line = t.slice(start, end);
+        const m = line.match(NOTES_BOX_RE);
+        if (!m || (pos - start) > m[1].length + 4) return;
+        const flipped = m[1] + '[' + (m[2] === 'x' ? ' ' : 'x') + '] ' + line.slice(m[0].length);
+        this.$ta.value = t.slice(0, start) + flipped + t.slice(end);
+        this.$ta.setSelectionRange(pos, pos);
+        this._onInput();
+    }
+
+    _onKey(e) {
+        if (e.key !== 'Enter' || e.shiftKey || e.metaKey || e.ctrlKey || e.altKey) return;
+        const t = this.$ta.value, pos = this.$ta.selectionStart;
+        const start = t.lastIndexOf('\n', pos - 1) + 1;
+        const line = t.slice(start, pos);
+        const m = line.match(NOTES_BOX_RE);
+        if (!m) return;
+        e.preventDefault();
+        if (!line.slice(m[0].length).trim()) {
+            this.$ta.value = t.slice(0, start) + t.slice(pos);
+            this.$ta.setSelectionRange(start, start);
+        } else {
+            const ins = '\n' + m[1] + '[ ] ';
+            this.$ta.value = t.slice(0, pos) + ins + t.slice(this.$ta.selectionEnd);
+            const p = pos + ins.length;
+            this.$ta.setSelectionRange(p, p);
+        }
+        this._onInput();
+    }
+
+    _makeChecklist() {
+        const t = this.$ta.value, pos = this.$ta.selectionStart;
+        const start = t.lastIndexOf('\n', pos - 1) + 1;
+        let end = t.indexOf('\n', start);
+        if (end < 0) end = t.length;
+        const line = t.slice(start, end);
+        const m = line.match(NOTES_BOX_RE);
+        const next = m ? line.replace(NOTES_BOX_RE, '$1') : '[ ] ' + line;
+        this.$ta.value = t.slice(0, start) + next + t.slice(end);
+        const p = start + next.length;
+        this.$ta.setSelectionRange(p, p);
+        this._onInput();
+    }
+
+    async _togglePin() {
+        const n = this._note();
+        if (!n) return;
+        n.pinned = !n.pinned;
+        this.$pin.textContent = n.pinned ? '▾ unpin' : '▴ pin';
+        try { await this._req('/api/notes', { method: 'POST', body: { id: n.id, pinned: n.pinned } }); } catch (_) {}
+    }
+
+    _delete() {
+        if (!this.$del.classList.contains('armed')) {
+            this.$del.classList.add('armed');
+            this.$del.textContent = 'sure?';
+            setTimeout(() => { this.$del.classList.remove('armed'); this.$del.textContent = '×'; }, 2500);
+            return;
+        }
+        const id = this.openId;
+        this.notes = this.notes.filter(n => n.id !== id);
+        this.openId = null;
+        this._dirty = false;
+        this.$editScreen.hidden = true;
+        this.$listScreen.hidden = false;
+        this._renderList();
+        this._req('/api/notes/' + encodeURIComponent(id), { method: 'DELETE' }).catch(() => {});
+    }
+
+    async _flush() {
+        clearTimeout(this._saveTimer);
+        this._saveTimer = null;
+        if (!this._dirty || !this.openId) return;
+        this._dirty = false;
+        const n = this._note();
+        if (n) n.text = this.$ta.value;
+        try {
+            await this._req('/api/notes', { method: 'POST', body: { id: this.openId, text: this.$ta.value } });
+            this.$dot.className = 'notes-savedot';
+        } catch (_) {
+            this._dirty = true;
+            this.$dot.className = 'notes-savedot err';
+        }
+    }
 }

@@ -55,13 +55,37 @@ function normalizeBackend(backend) {
     return backend.replace(/\/+$/, '');
 }
 
+// A backend must be an absolute http(s) origin with a real host. Anything else
+// is junk we should never probe: a hostless string like "https://" survives
+// normalizeBackend() as "https:", and `new URL('https:' + '/api/ping')` quietly
+// re-parses into `https://api/ping` — a request to a host named "api" that
+// fails ERR_NAME_NOT_RESOLVED on every single page load. Reject it at the door
+// (and, for a saved pairing, purge it) so the probe never runs.
+function usableBackend(backend) {
+    const s = normalizeBackend(String(backend || ''));
+    if (!s) return null;
+    let u;
+    try { u = new URL(s); } catch (_) { return null; }
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+    if (!u.host) return null;
+    return s;
+}
+
 function loadSaved() {
     try {
         const raw = localStorage.getItem(LS_KEY);
         if (!raw) return null;
         const j = JSON.parse(raw);
         if (!j || typeof j.backend !== 'string') return null;
-        return { backend: normalizeBackend(j.backend), token: j.token || '', unlock: typeof j.unlock === 'string' ? j.unlock : '' };
+        const backend = usableBackend(j.backend);
+        if (!backend) {
+            // Unreachable pairings are kept (a daemon restart must not un-pair
+            // the browser) — but a MALFORMED one can never come back, so drop it.
+            console.warn('[soa-web] discarding malformed saved backend:', j.backend);
+            try { localStorage.removeItem(LS_KEY); } catch (_) {}
+            return null;
+        }
+        return { backend, token: j.token || '', unlock: typeof j.unlock === 'string' ? j.unlock : '' };
     } catch (_) { return null; }
 }
 
@@ -106,10 +130,18 @@ function pickBackendFromURL() {
     const cleanQuery = q.toString();
     const cleanUrl = location.pathname + (cleanQuery ? '?' + cleanQuery : '') + location.hash;
     history.replaceState(null, '', cleanUrl);
-    return { backend: normalizeBackend(backend), token };
+    const usable = usableBackend(backend);
+    if (!usable) {
+        console.warn('[soa-web] ignoring malformed ?backend=:', backend);
+        return null;
+    }
+    return { backend: usable, token };
 }
 
 async function probePing(backend, token, timeoutMs = 2500) {
+    // Last line of defence: every caller validates first, but a hostless
+    // backend here would fire a doomed cross-origin request on every load.
+    if (!usableBackend(backend)) return null;
     const ctl = new AbortController();
     const timer = setTimeout(() => ctl.abort(), timeoutMs);
     try {
@@ -1723,7 +1755,7 @@ class Shell {
             tmBtn.addEventListener('click', async () => {
                 this.audio.play('panels');
                 try {
-                    const tm = await import('/assets/timemachine.js?v=4');
+                    const tm = await import('/assets/timemachine.js?v=5');
                     tm.openTimemachineModal(this);
                 } catch (err) {
                     console.warn('[timemachine] open failed', err);
@@ -1757,6 +1789,11 @@ class Shell {
         // Confirm first, then POST; the WS drops during the restart and the client
         // auto-reconnects on its own.
         const restartBtn = $('#restart-daemon');
+        const desktopShareBtn = $('#desktop-share');
+        if (desktopShareBtn) desktopShareBtn.addEventListener('click', () => {
+            this.bridge.input(desktopShareBtn.getAttribute('aria-pressed') === 'true'
+                ? INPUT_KIND.DESKTOP_STOP : INPUT_KIND.DESKTOP_START);
+        });
         if (restartBtn) {
             restartBtn.addEventListener('click', async () => {
                 this.audio.play('panels');
@@ -2152,6 +2189,7 @@ class Shell {
         bridge.addEventListener('term-size', e => this._onTermSize(e.detail));
         bridge.addEventListener('term-exit', e => this._onTermExit(e.detail));
         bridge.addEventListener('status',    e => this._onStatus(e.detail));
+        bridge.addEventListener('desktop-status', e => this._onDesktopStatus(e.detail));
         bridge.addEventListener('tts',       e => { this._onTTS(e.detail); this._onAgentMessage(e.detail); });
         bridge.addEventListener('manager',   e => this._onManager(e.detail));
         // bridge.js re-emits every frame as a DOM event named after msg.t, so a
@@ -2184,6 +2222,8 @@ class Shell {
     }
 
     _onStatus({ state, attempt, retryIn }) {
+        if (state === 'open') this.bridge.input(INPUT_KIND.DESKTOP_STATUS);
+        if (state === 'closed') this._onDesktopStatus({ state: 'off' });
         // The moment the link drops is the moment the archive must be current.
         if (state === 'closed') this._archiveTabs();
         this._updateRecovery(state, attempt, retryIn);
@@ -2197,6 +2237,18 @@ class Shell {
             if (state === 'open')   this.audio.play('granted');
         }
         this._prevConnState = state;
+    }
+
+    _onDesktopStatus({ state, message }) {
+        const button = $('#desktop-share');
+        if (!button) return;
+        const on = state === 'ready' || state === 'live';
+        button.setAttribute('aria-pressed', on ? 'true' : 'false');
+        button.classList.toggle('active', on);
+        button.dataset.label = on ? 'Stop sharing' : state === 'error' ? 'Retry sharing' : 'Share screen';
+        button.title = on ? 'Stop sharing this Mac display' : state === 'error'
+            ? 'Retry screen capture' : "Share this Mac's display with paired devices";
+        if (state === 'error' && message) console.warn('[desktop share]', message);
     }
 
     // ── Recovery panel ──────────────────────────────────────────────────
@@ -8444,8 +8496,8 @@ async function resolveBackend() {
             }
         }
     }
-    if (CFG.backend) {
-        const cfgBackend = String(CFG.backend).replace(/\/+$/, '');
+    const cfgBackend = usableBackend(CFG.backend);
+    if (cfgBackend) {
         const probed = await probePing(cfgBackend, '', 2000);
         if (probed && (probed.ok || probed.loginOffered)) {
             const acc = await ensureAccess(cfgBackend, '', probed);
@@ -8525,6 +8577,8 @@ async function bootServerMode({ backend, token }) {
         token,
         unlock: UNLOCK,
         showPanel: () => { if (shell._setContextOff && $('#context')?.closest('.stage')?.classList.contains('no-context')) shell._setContextOff(false); },
+        // RECALL (the rail's retrieval tab) restores snapshots through the shell.
+        shell,
         getCwd: () => shell._tabCwd.get(shell.activeId) || null,
         // The message queue is per TAB, not per workspace: three tabs on one
         // repo are three agents, each with its own turn to wait for.
@@ -8544,7 +8598,7 @@ async function bootServerMode({ backend, token }) {
         audio.play('theme');
     }, s0.nointro ? 0 : 250);
 
-    import('/assets/timemachine.js?v=4')
+    import('/assets/timemachine.js?v=5')
         .then(tm => tm.startTimemachine(shell))
         .catch(err => console.warn('[timemachine] boot failed', err));
 }

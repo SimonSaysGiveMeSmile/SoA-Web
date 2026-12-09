@@ -8,7 +8,7 @@
  *
  * Engines, best first:
  *
- *   1. MAC WHISPER. soa-dictate on the Mac, reached
+ *   1. MAC WHISPER. soa-dictate (scripts/soa-dictate) on the Mac, reached
  *      through the daemon's /preview/6082/ proxy: GET /token mints a socket
  *      token, the socket takes PCM16 16 kHz mono and answers with finals. The
  *      audio stays on the user's own machines. A fresh token is fetched on

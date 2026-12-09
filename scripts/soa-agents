@@ -1,0 +1,285 @@
+#!/usr/bin/env node
+/**
+ * soa-agents — join Claude Code's own view of its sessions onto SoA's tabs.
+ *
+ * The supervisor reads each tab's state off the SCREEN, and the daemon learns a
+ * tab's conversation id only when it appears on the agent's command line
+ * (`claude --resume <id>`). A Claude started bare or with `--continue` carries
+ * no id there, so the tab is saved with none and a restart re-guesses it from
+ * the cwd — the guess that once handed several tabs on one directory the same
+ * thread. Claude Code itself knows better: `claude agents --json` lists every
+ * live session with its pid, its exact session id and its own idle/busy state.
+ *
+ * Every SoA shell exports SOA_WEB_TAB=<id>. A pid maps to its tab EXACTLY by
+ * walking up to the tab shell the daemon spawned and reading the id there —
+ * never matched on cwd or recency. Claude processes outside a tab shell (SDK
+ * hosts, detached apps, other terminals) are counted, not guessed at.
+ *
+ *   soa-agents                 every tab: supervisor vs claude state, live vs saved id
+ *   soa-agents --flags         only the rows that need attention
+ *   soa-agents --json          the joined rows, for scripting
+ *   soa-agents sid <tab>       the exact live session id of one tab (exit 3 if none)
+ *   soa-agents hints           save the live ids for the NEXT daemon boot (run just
+ *                              before a restart; boot applies them once, ≤30 min old)
+ *
+ * Flags:
+ *   UNSAVED   live id known, tabs.json has none → a restart would guess
+ *   STALE     tabs.json holds a different id than the live process
+ *   SHARED    two tabs are attached to the same conversation
+ *   IDLE?     supervisor says working/stuck, claude says idle (likely a false STUCK)
+ *   BUSY?     supervisor says idle/done, claude says busy
+ *   WAITING   claude is waiting on input but the supervisor has no attention flag
+ *
+ * Read-only apart from `hints`: it never writes tabs.json, never types into a
+ * tab and needs no daemon restart. Loopback only.
+ */
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const http = require('http');
+const { execFileSync } = require('child_process');
+
+function base() {
+    if (process.env.SOA_WEB_TTS_URL) return process.env.SOA_WEB_TTS_URL.replace(/\/api\/tts$/, '');
+    try {
+        const j = JSON.parse(fs.readFileSync(path.join(os.homedir(), '.soa-web', 'bridge.json'), 'utf8'));
+        if (j && j.port) return 'http://127.0.0.1:' + j.port;
+    } catch (_) {}
+    return 'http://127.0.0.1:' + (process.env.SOA_WEB_PORT || '4010');
+}
+
+function stateDir() {
+    if (process.env.SOA_WEB_STATE_DIR) return process.env.SOA_WEB_STATE_DIR;
+    const local = path.join(os.homedir(), '.soa-web-local');
+    return fs.existsSync(local) ? local : path.join(os.homedir(), '.soa-web');
+}
+
+function request(method, pathname, body) {
+    return new Promise((resolve) => {
+        const u = new URL(base() + pathname);
+        const data = body ? JSON.stringify(body) : null;
+        const headers = data ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data) } : {};
+        if (process.env.SOA_WEB_LOCAL_KEY) headers['x-soa-local-key'] = process.env.SOA_WEB_LOCAL_KEY;
+        const req = http.request({ hostname: u.hostname, port: u.port, path: u.pathname, method, headers, timeout: 8000 }, (res) => {
+            let b = ''; res.on('data', d => b += d);
+            res.on('end', () => { try { resolve(JSON.parse(b)); } catch (_) { resolve(null); } });
+        });
+        req.on('error', () => resolve(null));
+        req.on('timeout', () => { req.destroy(); resolve(null); });
+        if (data) req.write(data);
+        req.end();
+    });
+}
+
+function claudeBin() {
+    const cands = [process.env.CLAUDE_BIN, path.join(os.homedir(), '.local', 'bin', 'claude'),
+        '/opt/homebrew/bin/claude', '/usr/local/bin/claude'].filter(Boolean);
+    return cands.find(p => { try { fs.accessSync(p, fs.constants.X_OK); return true; } catch (_) { return false; } }) || 'claude';
+}
+
+/** Claude Code's live sessions: [{pid, cwd, sessionId, status, waitingFor, startedAt}]. */
+function claudeAgents() {
+    try {
+        const out = execFileSync(claudeBin(), ['agents', '--json'], { encoding: 'utf8', timeout: 15000, maxBuffer: 8 << 20 });
+        const list = JSON.parse(out);
+        return Array.isArray(list) ? list : [];
+    } catch (_) {
+        return null;
+    }
+}
+
+// Headless claude runs (`claude -p`, Agent SDK hosts) are tools, not a tab's
+// conversation; same rule as the daemon's sessionIdentity.idFromCommand.
+const HEADLESS_RE = /(?:^|\s)(?:-p|--print|--output-format|--input-format|--sdk-url)(?:\s|=|$)|claude_agent_sdk\//;
+
+function daemonPid() {
+    try {
+        const raw = fs.readFileSync(path.join(stateDir(), 'daemon.lock'), 'utf8');
+        const j = raw.trim().startsWith('{') ? JSON.parse(raw) : { pid: parseInt(raw, 10) };
+        return Number.isInteger(j.pid) ? j.pid : null;
+    } catch (_) { return null; }
+}
+
+function psRun(args) {
+    try { return execFileSync('ps', args, { encoding: 'utf8', maxBuffer: 32 << 20, timeout: 8000 }); }
+    catch (e) { return (e && e.stdout) || ''; }   // ps exits 1 if a pid has gone; keep the rest
+}
+
+/**
+ * pid -> tab id, exactly. Two conditions, both required: the agent descends
+ * from a shell the daemon spawned (a direct child of the daemon), and its own
+ * environment carries SOA_WEB_TAB. The env var alone is not enough — an app
+ * launched from a tab and since detached still inherits it (and tab ids restart
+ * with the daemon) — but its ancestry no longer reaches the daemon. (The tab
+ * id is read from the agent, not the shell: macOS `ps eww` does not show a
+ * login shell's environment.) Headless claude runs are left out.
+ */
+function tabOfPids(pids) {
+    const map = new Map();
+    const daemon = daemonPid();
+    if (!pids.length || !daemon) return map;
+    const parent = new Map(), cmd = new Map();
+    for (const line of psRun(['-ax', '-o', 'pid=,ppid=,command=']).split('\n')) {
+        const m = /^\s*(\d+)\s+(\d+)\s(.*)$/.exec(line);
+        if (m) { parent.set(+m[1], +m[2]); cmd.set(+m[1], m[3]); }
+    }
+    const inTab = (pid) => {
+        let p = pid;
+        for (let hops = 0; p && p !== 1 && hops < 32; hops++) {
+            const pp = parent.get(p);
+            if (pp === daemon) return true;
+            p = pp;
+        }
+        return false;
+    };
+    const keep = pids.filter(pid => !HEADLESS_RE.test(cmd.get(pid) || '') && inTab(pid));
+    if (!keep.length) return map;
+    for (const line of psRun(['eww', '-o', 'pid=,command=', '-p', keep.join(',')]).split('\n')) {
+        const m = /^\s*(\d+)\s(.*)$/.exec(line);
+        const t = m && /(?:^|\s)SOA_WEB_TAB=(\d+)(?:\s|$)/.exec(m[2]);
+        if (t) map.set(+m[1], +t[1]);
+    }
+    return map;
+}
+
+/** The saved session id per live tab id, aligned by position + cwd. */
+function savedIds(liveTabs) {
+    const out = new Map();
+    let saved;
+    try { saved = JSON.parse(fs.readFileSync(path.join(stateDir(), 'tabs.json'), 'utf8')).tabs; } catch (_) { return out; }
+    if (!Array.isArray(saved)) return out;
+    // tabs.json is written in tab order without ids. Trust the position only
+    // where the cwd agrees; otherwise fall back to a cwd that is unique on both
+    // sides. Anything else is left unknown rather than misattributed.
+    const used = new Set();
+    liveTabs.forEach((t, i) => {
+        const s = saved[i];
+        if (s && s.cwd === t.cwd) { out.set(t.id, s.sessionId || null); used.add(i); }
+    });
+    for (const t of liveTabs) {
+        if (out.has(t.id)) continue;
+        const live = liveTabs.filter(x => x.cwd === t.cwd);
+        const idx = saved.map((s, i) => [s, i]).filter(([s, i]) => s.cwd === t.cwd && !used.has(i));
+        if (live.length === 1 && idx.length === 1) { out.set(t.id, idx[0][0].sessionId || null); used.add(idx[0][1]); }
+    }
+    return out;
+}
+
+/** One agent per tab: the one Claude itself reports a state for, then the oldest. */
+function pickAgent(list) {
+    return list.slice().sort((a, b) => (!!b.status - !!a.status) || ((a.startedAt || 0) - (b.startedAt || 0)))[0];
+}
+
+function flagsFor(row, sharedIds) {
+    const f = [];
+    if (row.liveSession && row.savedSession === null) f.push('UNSAVED');
+    if (row.liveSession && row.savedSession && row.savedSession !== row.liveSession) f.push('STALE');
+    if (row.liveSession && sharedIds.has(row.liveSession)) f.push('SHARED');
+    const sup = row.supervisor || {};
+    if (row.claudeStatus === 'idle' && (sup.stuck || sup.status === 'working')) f.push('IDLE?');
+    if (row.claudeStatus === 'busy' && (sup.status === 'idle' || sup.status === 'done')) f.push('BUSY?');
+    if (row.claudeStatus === 'waiting' && !sup.attention) f.push('WAITING');
+    return f;
+}
+
+async function collect() {
+    const agents = claudeAgents();
+    if (!agents) { process.stderr.write('soa-agents: `claude agents --json` failed (is Claude Code ≥ 2.1 on PATH? set CLAUDE_BIN)\n'); process.exit(2); }
+    const snap = await request('POST', '/api/sessions', { action: 'list' });
+    let tabs = snap && snap.ok && Array.isArray(snap.sessions) ? snap.sessions : null;
+    if (!tabs) {
+        const t = await request('GET', '/api/tabs');
+        tabs = t && Array.isArray(t.tabs) ? t.tabs.map(x => ({ id: x.id, title: x.title, cwd: x.cwd })) : null;
+    }
+    if (!tabs) { process.stderr.write('soa-agents: cannot reach the SoA daemon at ' + base() + '\n'); process.exit(2); }
+
+    const tabOf = tabOfPids(agents.map(a => a.pid).filter(Boolean));
+    const byTab = new Map();
+    let unowned = 0;
+    for (const a of agents) {
+        const tab = tabOf.get(a.pid);
+        if (tab == null) { unowned++; continue; }
+        if (!byTab.has(tab)) byTab.set(tab, []);
+        byTab.get(tab).push(a);
+    }
+    const saved = savedIds(tabs);
+    const rows = tabs.map(t => {
+        const list = byTab.get(t.id) || [];
+        const a = list.length ? pickAgent(list) : null;
+        return {
+            tab: t.id, title: t.title || '', cwd: t.cwd || '',
+            agent: t.agent || null,
+            supervisor: t.status !== undefined ? {
+                status: t.status, stuck: !!t.stuck, attention: !!t.attention, idle: !!t.idle,
+                limited: !!t.limited, ctxPct: t.ctxPct ?? null,
+            } : null,
+            pid: a ? a.pid : null,
+            claudeStatus: a ? (a.status || null) : null,
+            waitingFor: a ? (a.waitingFor || null) : null,
+            liveSession: a ? (a.sessionId || null) : null,
+            savedSession: saved.has(t.id) ? saved.get(t.id) : undefined,
+            extraAgents: Math.max(0, list.length - 1),
+        };
+    });
+    const counts = new Map();
+    for (const r of rows) if (r.liveSession) counts.set(r.liveSession, (counts.get(r.liveSession) || 0) + 1);
+    const shared = new Set([...counts].filter(([, n]) => n > 1).map(([id]) => id));
+    for (const r of rows) r.flags = flagsFor(r, shared);
+    return { rows, unowned, total: agents.length };
+}
+
+const pad = (s, n) => { s = String(s ?? ''); return s.length > n ? s.slice(0, n - 1) + '…' : s.padEnd(n); };
+const short = id => id ? id.slice(0, 8) : '—';
+
+(async () => {
+    const argv = process.argv.slice(2);
+    if (argv[0] === '-h' || argv[0] === '--help' || argv[0] === 'help') {
+        const src = fs.readFileSync(__filename, 'utf8');
+        process.stdout.write(src.slice(src.indexOf('/**') + 3, src.indexOf('*/')).replace(/^ \* ?/gm, '') + '\n');
+        return;
+    }
+    const { rows, unowned, total } = await collect();
+
+    if (argv[0] === 'sid') {
+        const id = Number(argv[1]);
+        const r = rows.find(x => x.tab === id);
+        if (!r) { process.stderr.write(`soa-agents: no tab #${argv[1]}\n`); process.exit(3); }
+        if (!r.liveSession) { process.stderr.write(`soa-agents: tab #${id} has no live Claude session\n`); process.exit(3); }
+        process.stdout.write(r.liveSession + '\n');
+        return;
+    }
+    if (argv[0] === 'hints') {
+        // Rows are in tab order (the supervisor lists tabMgr.order, which is
+        // also how tabs.json is written), so boot can match by position + cwd.
+        const tabs = rows.map((r, index) => ({
+            index, tab: r.tab, cwd: r.cwd,
+            // Only an agent Claude reports a live state for: a stateless one is
+            // not a TUI the user is in, and a hint is written into identity.
+            sessionId: r.agent === 'codex' || !r.claudeStatus ? null : (r.liveSession || null),
+        }));
+        const file = path.join(stateDir(), 'session-hints.json');
+        const tmp = file + '.tmp-' + process.pid;
+        fs.writeFileSync(tmp, JSON.stringify({ savedAt: Date.now(), note: 'one-shot: applied by the next daemon boot if under 30 min old', tabs }, null, 2));
+        fs.renameSync(tmp, file);
+        const fixes = rows.filter(r => r.liveSession && r.savedSession !== undefined && r.savedSession !== r.liveSession);
+        console.log(`wrote ${file}: ${tabs.filter(t => t.sessionId).length} live id(s); the next boot corrects ${fixes.length} tab(s)`
+            + (fixes.length ? ': ' + fixes.map(r => '#' + r.tab).join(' ') : ''));
+        return;
+    }
+    if (argv.includes('--json')) {
+        process.stdout.write(JSON.stringify({ ok: true, rows, unownedClaudeProcesses: unowned, claudeProcesses: total }, null, 2) + '\n');
+        return;
+    }
+    const onlyFlags = argv.includes('--flags');
+    const shown = onlyFlags ? rows.filter(r => r.flags.length) : rows;
+    console.log(pad('TAB', 5) + pad('TITLE', 18) + pad('SUPERVISOR', 12) + pad('CLAUDE', 9) + pad('LIVE', 10) + pad('SAVED', 10) + 'FLAGS');
+    for (const r of shown) {
+        const sup = r.supervisor ? (r.supervisor.stuck ? 'stuck' : r.supervisor.attention ? 'attention' : r.supervisor.status) : '?';
+        const savedTxt = r.savedSession === undefined ? '?' : short(r.savedSession);
+        const cl = r.agent === 'codex' ? 'codex' : (r.claudeStatus || (r.pid ? '—' : 'none'));
+        console.log(pad('#' + r.tab, 5) + pad(r.title, 18) + pad(sup, 12) + pad(cl, 9) + pad(short(r.liveSession), 10) + pad(savedTxt, 10)
+            + r.flags.join(' ') + (r.extraAgents ? ` (+${r.extraAgents} nested)` : ''));
+    }
+    const flagged = rows.filter(r => r.flags.length).length;
+    console.log(`\n${rows.length} tabs · ${rows.filter(r => r.pid).length} with a live Claude · ${flagged} flagged · ${unowned}/${total} Claude processes belong to no tab`);
+})();

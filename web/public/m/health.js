@@ -266,6 +266,12 @@ function sparkline(samples) {
     return wrap;
 }
 
+function fmtBytes(n) {
+    if (num(n) == null) return '—';
+    const u = [['TB', 1e12], ['GB', 1e9], ['MB', 1e6]];
+    for (const [k, v] of u) if (n >= v) { const x = n / v; return `${x >= 100 ? Math.round(x) : x.toFixed(1)} ${k}`; }
+    return `${Math.round(n / 1e3)} KB`;
+}
 function meter(label, pct, detail, warn) {
     const v = num(pct);
     const fill = h('span', { class: 'hl-meter-fill' });
@@ -427,6 +433,7 @@ export class HealthPanel {
         out.push(this._headView(st));
         out.push(sparkline(this.hist));
         out.push(this._metersView(st));
+        out.push(this._storageView(st));
         out.push(this._procsView(st));
         if (this.msg && Date.now() - this.msg.at < 60000) {
             out.push(h('div', { class: 'hl-msg' + (this.msg.tone ? ' ' + this.msg.tone : ''), role: 'status', 'aria-live': 'polite', text: this.msg.text }));
@@ -575,6 +582,33 @@ export class HealthPanel {
             meter('Memory', mem.usedPct, press + swap, mem.pressure && mem.pressure !== 'normal'),
             extra.length ? h('div', { class: 'hl-extra', text: extra.join(' · ') }) : null,
         ]);
+    }
+
+    // Disk space, SSD wear and how much is being written. Older services
+    // send no storage block; the section is simply left out.
+    _storageView(st) {
+        const g = st.storage;
+        if (!g || (!g.disk && !g.smart && !g.sinceBoot)) return null;
+        const d = g.disk, sm = g.smart, b = g.sinceBoot;
+        const rows = [h('div', { class: 'hl-sec' }, [h('span', { text: 'Storage' })])];
+        if (d) {
+            const free = d.freeBytes;
+            rows.push(meter('Disk', d.usedPct, `${fmtBytes(free)} free of ${fmtBytes(d.totalBytes)}`, free < 20e9));
+            if (free < 20e9) rows.push(h('div', { class: 'hl-hot', role: 'status', text: 'Disk is nearly full. macOS slows down below about 20 GB free.' }));
+        }
+        if (sm && sm.wearPct != null) {
+            const bad = (sm.mediaErrors || 0) > 0 || (sm.sparePct != null && sm.sparePct < 50) || sm.wearPct >= 80;
+            const bits = [];
+            if (sm.sparePct != null) bits.push(`spare ${sm.sparePct}%`);
+            if (sm.mediaErrors != null) bits.push(sm.mediaErrors === 1 ? '1 error' : `${sm.mediaErrors} errors`);
+            rows.push(meter('SSD wear', sm.wearPct, bits.join(' · '), bad));
+        }
+        const lines = [];
+        if (sm && sm.writtenBytes != null) lines.push(`${fmtBytes(sm.writtenBytes)} written · ${fmtBytes(sm.readBytes)} read, lifetime`);
+        if (b && b.writtenPerDay != null) lines.push(`≈ ${fmtBytes(b.writtenPerDay)} written a day over the last ${b.days < 2 ? Math.round(b.days * 24) + ' h' : Math.round(b.days) + ' days'}`);
+        if (lines.length) rows.push(h('div', { class: 'hl-extra hl-num', text: lines.join('\n') }));
+        else if (!g.smartctl && d) rows.push(h('div', { class: 'hl-extra', text: 'Install smartmontools for SSD wear.' }));
+        return h('div', { class: 'hl-storage' }, rows);
     }
 
     _procsView(st) {

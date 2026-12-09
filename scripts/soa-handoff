@@ -1,0 +1,117 @@
+#!/usr/bin/env node
+/**
+ * soa-handoff — save a tab's working context in a provider-neutral document and
+ * move the work between Claude Code and Codex CLI when one runs out of usage.
+ *
+ *   soa-handoff save [id]                 # write <state>/handoff/<id>.md now
+ *   soa-handoff show [id]                 # print the latest saved handoff
+ *   soa-handoff status [id]               # agent, limited?, when it was last saved
+ *   soa-handoff switch <id> --to codex    # save, quit the agent in that tab,
+ *   soa-handoff switch <id> --to claude   #   launch the other one on the handoff
+ *
+ * `id` defaults to YOUR tab (SOA_WEB_TAB, else `soa-sessions whoami`). The
+ * supervisor also saves a handoff automatically the moment a tab hits its usage
+ * limit, so `show` after a limit banner already has the context.
+ *
+ * Talks to the local daemon over loopback (same discovery as soa-ctx). Nothing
+ * leaves the machine.
+ */
+
+const http = require('http');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { execFileSync } = require('child_process');
+
+function port() {
+    if (process.env.SOA_WEB_PORT) return Number(process.env.SOA_WEB_PORT);
+    for (const dir of [process.env.SOA_WEB_STATE_DIR, path.join(os.homedir(), '.soa-web-local'),
+                       path.join(os.homedir(), '.s0a-local', 'state'), path.join(os.homedir(), '.soa-web')]) {
+        if (!dir) continue;
+        try {
+            const j = JSON.parse(fs.readFileSync(path.join(dir, 'bridge.json'), 'utf8'));
+            if (j && j.port) return Number(j.port);
+        } catch (_) { /* next candidate */ }
+    }
+    return 4010;
+}
+
+function req(method, p, body) {
+    const data = body ? JSON.stringify(body) : null;
+    const headers = { 'x-soa-local-key': process.env.SOA_WEB_LOCAL_KEY || '' };
+    if (data) { headers['content-type'] = 'application/json'; headers['content-length'] = Buffer.byteLength(data); }
+    return new Promise((resolve, reject) => {
+        const r = http.request({ host: '127.0.0.1', port: port(), path: p, method, headers, timeout: 20000 }, res => {
+            let b = '';
+            res.on('data', c => b += c);
+            res.on('end', () => {
+                try { resolve(JSON.parse(b)); }
+                catch (_) { reject(new Error(`${res.statusCode} ${b.slice(0, 200)}`)); }
+            });
+        });
+        r.on('error', reject);
+        r.on('timeout', () => { r.destroy(); reject(new Error('daemon did not answer')); });
+        if (data) r.write(data);
+        r.end();
+    });
+}
+
+function selfId() {
+    const env = Number(process.env.SOA_WEB_TAB);
+    if (Number.isInteger(env) && env > 0) return env;
+    try {
+        const out = execFileSync('soa-sessions', ['whoami'], { encoding: 'utf8', timeout: 8000 });
+        const j = JSON.parse(out.trim().split('\n').pop());
+        if (j && Number.isInteger(j.self)) return j.self;
+    } catch (_) {}
+    return null;
+}
+
+function usage(code = 0) {
+    process.stdout.write(fs.readFileSync(__filename, 'utf8').split('\n').slice(1, 17).map(l => l.replace(/^ \* ?/, '')).join('\n') + '\n');
+    process.exit(code);
+}
+
+const ago = ms => {
+    const s = Math.max(0, Math.round((Date.now() - ms) / 1000));
+    return s < 60 ? `${s}s ago` : s < 3600 ? `${Math.round(s / 60)}m ago` : `${Math.round(s / 3600)}h ago`;
+};
+
+(async () => {
+    const argv = process.argv.slice(2);
+    const cmd = argv.shift() || 'status';
+    if (cmd === '-h' || cmd === '--help' || cmd === 'help') usage(0);
+    const toIdx = argv.indexOf('--to');
+    const to = toIdx >= 0 ? argv.splice(toIdx, 2)[1] : null;
+    const id = argv.length && /^\d+$/.test(argv[0]) ? Number(argv.shift()) : selfId();
+    if (!id) { console.error('soa-handoff: no tab id (pass one, or run inside a SoA tab)'); process.exit(2); }
+
+    try {
+        if (cmd === 'save') {
+            const r = await req('POST', `/api/tabs/${id}/handoff`, { reason: 'cli' });
+            if (!r.ok) throw new Error(r.error || 'save failed');
+            console.log(`saved ${r.path}  (from ${r.saved.fromAgent}; ${r.saved.counts.prompts} prompts, ${r.saved.counts.todos} open to-dos)`);
+        } else if (cmd === 'show') {
+            const r = await req('GET', `/api/tabs/${id}/handoff?doc=1`);
+            if (!r.ok) throw new Error(r.error || 'read failed');
+            if (!r.saved) { console.log(`no handoff saved for tab #${id} yet — run: soa-handoff save ${id}`); process.exit(1); }
+            process.stdout.write(r.doc);
+        } else if (cmd === 'status') {
+            const r = await req('GET', `/api/tabs/${id}/handoff`);
+            if (!r.ok) throw new Error(r.error || 'read failed');
+            const s = r.saved;
+            console.log(`tab #${id}: agent=${r.agent || 'unknown'}${r.limited ? ' LIMITED' : ''}${r.exited ? ' exited' : ''}`);
+            console.log(s ? `handoff: ${s.path} · saved ${ago(s.savedAt)} · from ${s.fromAgent} · reason: ${s.reason}` : 'handoff: none saved');
+        } else if (cmd === 'switch') {
+            if (to && to !== 'claude' && to !== 'codex') throw new Error('--to must be claude or codex');
+            const r = await req('POST', `/api/tabs/${id}/handoff/switch`, { to });
+            if (!r.ok) throw new Error(r.error || 'switch failed');
+            console.log(`tab #${id}: ${r.from} → ${r.to} · handoff ${r.path}${r.submitted ? '' : ' (launch line NOT submitted — tab exited?)'}`);
+        } else {
+            usage(2);
+        }
+    } catch (e) {
+        console.error(`soa-handoff: ${e.message}`);
+        process.exit(1);
+    }
+})();

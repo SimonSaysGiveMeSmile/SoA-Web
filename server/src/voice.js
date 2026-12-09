@@ -526,7 +526,7 @@ function typeIntoTab(sessions, tabId, text, submit, prefer) {
             ? (s.activeTab && mgr.get(s.activeTab) ? s.activeTab : mgr.order[0])
             : Number(tabId);
         const tab = mgr.get(id);
-        if (!tab) return false;
+        if (!tab || tab.exited) return false;
         // Through sessionManager's per-tab FIFO, not a bare timer: two hands to
         // the same tab inside the Enter delay (two photos 40ms apart, or a
         // manager /compact overlapping an ingest) otherwise glue into one
@@ -568,6 +568,7 @@ function mount(app, requireAuthed, sessions, opts = {}) {
         res.status(403).json({ ok: false, error: 'request origin not allowed' });
     }
     const watcher = new VisionWatcher(sessions);
+    require('./voiceChat').mount(app, requireAuthed, browserAllowed);
 
     // Restore a configured watch on boot.
     const boot = loadConfig();

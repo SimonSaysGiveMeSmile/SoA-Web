@@ -156,3 +156,7 @@
 
 /* A health widget with nowhere to point (no paired daemon) is hidden. */
 .health-widget[hidden] { display: none !important; }
+
+/* Storage: disk space, SSD wear, write rate (storage-20261123). */
+.hl-desk .hl-storage { display: flex; flex-direction: column; gap: 7px; }
+.hl-storage .hl-extra { white-space: pre-line; }

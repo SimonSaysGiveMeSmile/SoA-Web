@@ -1,6 +1,57 @@
 {
   "notes": [
     {
+      "id": "2026-11-24-permissions-low",
+      "date": "2026-11-24",
+      "kind": "change",
+      "title": "Permissions moved down",
+      "body": "The Permissions card now sits near the bottom of the sidebar and starts collapsed. Click its title to open it; the full list is also in Settings → Permissions.",
+      "where": "Sidebar → PERMISSIONS",
+      "surfaces": [
+        "desktop"
+      ]
+    },
+    {
+      "id": "2026-11-23-storage-health",
+      "date": "2026-11-23",
+      "kind": "feature",
+      "title": "Disk and SSD health",
+      "body": "System Health now shows free disk space, SSD wear and how much is written each day. It warns when the disk drops below 20 GB free, the point where macOS slows down.",
+      "where": "Sidebar → SYSTEM HEALTH → Storage",
+      "where_phone": "⋯ → Health",
+      "surfaces": [
+        "desktop",
+        "phone"
+      ]
+    },
+    {
+      "id": "2026-11-21-permissions-settings",
+      "date": "2026-11-21",
+      "kind": "feature",
+      "title": "Permissions in Settings",
+      "body": "Permissions now has its own tab in Settings, and the sidebar card folds down to one line. The count of items needing attention stays visible while it's folded.",
+      "where": "Settings → PERMISSIONS",
+      "where_phone": "Settings → Permissions",
+      "surfaces": [
+        "desktop",
+        "phone"
+      ]
+    },
+    {
+      "id": "2026-11-19-phone-sync",
+      "date": "2026-11-19",
+      "kind": "feature",
+      "title": "Phone and desktop now match",
+      "body": "The phone Usage sheet shows burn, cost and range the same way as the desktop card. Pairing-password login, saved links, Find my desktop, Notes, Artifacts and Permissions are now in every copy of the app.",
+      "detail": "Connection, health and dictation fixes are included too.",
+      "where": "Sidebar → TOKEN USAGE",
+      "where_phone": "⋯ → Usage",
+      "surfaces": [
+        "desktop",
+        "phone"
+      ]
+    },
+    {
       "id": "2026-11-16-burn-steady",
       "date": "2026-11-16",
       "kind": "fix",
@@ -9,8 +60,10 @@
       "detail": "The small bar chart still shows each minute, so short spikes stay visible.",
       "where": "Sidebar → TOKEN USAGE",
       "surfaces": [
-        "desktop"
-      ]
+        "desktop",
+        "phone"
+      ],
+      "where_phone": "⋯ → Usage"
     },
     {
       "id": "2026-11-15-usage-live",
@@ -21,8 +74,10 @@
       "detail": "Only the display runs at screen rate. The weekly and session rings still refresh as often as Anthropic allows, about once a minute.",
       "where": "Sidebar → TOKEN USAGE",
       "surfaces": [
-        "desktop"
-      ]
+        "desktop",
+        "phone"
+      ],
+      "where_phone": "⋯ → Usage"
     },
     {
       "id": "2026-11-12-broadcast-agent",

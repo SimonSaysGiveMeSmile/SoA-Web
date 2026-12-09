@@ -432,3 +432,44 @@
 :is([data-ui="macos27"],[data-ui="windows11"],[data-ui="neumorphism"]) .tab:is([data-agent="attention"],[data-agent="error"]) { --tab-status: var(--soa-red); }
 :is([data-ui="macos27"],[data-ui="windows11"],[data-ui="neumorphism"]) .tab[data-agent="idle"] { --tab-status: var(--soa-blue); }
 :is([data-ui="macos27"],[data-ui="windows11"],[data-ui="neumorphism"]) .tab:is([data-agent="working"],[data-agent="delegating"],[data-agent="done"],[data-agent="attention"],[data-agent="error"]):not(.active) { color: var(--tab-status); }
+
+/* ── Permissions + merged-card sections (permissions-20261103) ──
+   Chips, section heads, the two-step confirm and the panel's buttons take each
+   pack's own control face; the switches are .minimal-switch, painted above. */
+:is([data-ui="macos27"],[data-ui="windows11"],[data-ui="neumorphism"]) .widget-sec-h { font-family: var(--font-display); font-size: 11px; font-weight: 600; letter-spacing: 0; text-transform: none; color: var(--desk-text-2); padding-left: 12px; min-height: 30px; }
+:is([data-ui="macos27"],[data-ui="windows11"],[data-ui="neumorphism"]) .widget-sec-h:hover { color: var(--soa-fg); }
+:is([data-ui="macos27"],[data-ui="windows11"],[data-ui="neumorphism"]) .perm-desk { font-family: var(--font-display); font-size: 12px; letter-spacing: 0; }
+:is([data-ui="macos27"],[data-ui="windows11"],[data-ui="neumorphism"]) .perm-desk .perm-group-t { font-size: 11px; font-weight: 600; letter-spacing: 0; text-transform: none; color: var(--desk-text-2); }
+:is([data-ui="macos27"],[data-ui="windows11"],[data-ui="neumorphism"]) .perm-desk .perm-explain { color: var(--desk-text-2); }
+:is([data-ui="macos27"],[data-ui="windows11"],[data-ui="neumorphism"]) .perm-chip { font-family: var(--font-display); font-weight: 600; letter-spacing: 0; text-transform: none; font-size: 10px; }
+:is([data-ui="macos27"],[data-ui="windows11"],[data-ui="neumorphism"]) .perm-desk .perm-btn:not(.perm-goto) { border-radius: var(--desk-control-radius); border-color: var(--desk-control-line); background: var(--desk-control); box-shadow: var(--desk-control-shadow); color: var(--soa-fg); font-size: 12px; font-weight: 500; }
+:is([data-ui="macos27"],[data-ui="windows11"],[data-ui="neumorphism"]) .perm-desk .perm-btn:not(.perm-goto):hover { background: var(--desk-control-hover); }
+:is([data-ui="macos27"],[data-ui="windows11"],[data-ui="neumorphism"]) .perm-desk .perm-btn-danger { color: var(--soa-red); }
+:is([data-ui="macos27"],[data-ui="windows11"],[data-ui="neumorphism"]) .perm-desk .perm-confirm .perm-btn-danger { background: var(--soa-red); border-color: var(--soa-red); color: #fff; }
+:is([data-ui="macos27"],[data-ui="windows11"],[data-ui="neumorphism"]) .perm-desk .perm-confirm { border-radius: var(--desk-radius); }
+:is([data-ui="macos27"],[data-ui="windows11"],[data-ui="neumorphism"]) .perm-desk :is(.perm-cmd code, .perm-copy) { border-radius: 4px; }
+:is([data-ui="macos27"],[data-ui="windows11"],[data-ui="neumorphism"]) .perm-desk .perm-switch { width: 48px; height: 36px; margin: -4px 0; }
+/* macOS 27: capsules in systemBlue. */
+[data-ui="macos27"] .perm-chip { border-radius: 999px; }
+[data-ui="macos27"] .perm-chip[data-state="on"] { --c: var(--soa-accent); background: color-mix(in srgb, var(--soa-accent) 12%, transparent); border-color: transparent; }
+[data-ui="macos27"] .perm-desk .perm-btn:not(.perm-goto) { border-radius: 999px; }
+/* Windows 11: 4 px pills, the accent, the Fluent focus ring. */
+[data-ui="windows11"] .perm-chip { border-radius: 4px; }
+[data-ui="windows11"] .perm-chip[data-state="on"] { --c: var(--soa-accent); }
+[data-ui="windows11"] .perm-desk .perm-btn:not(.perm-goto) { border-radius: 4px; border-bottom-color: var(--desk-control-line-b, var(--desk-control-line)); }
+[data-ui="windows11"] .perm-desk .perm-confirm { border-radius: 4px; }
+[data-ui="windows11"] :is(.perm-desk .perm-btn, .perm-desk .perm-switch, .widget-sec-h, .perm-group-t):focus-visible { outline: 2px solid var(--desk-focus); outline-offset: 1px; border-radius: 4px; }
+/* Neumorphism: pressed pills, no strokes anywhere. */
+[data-ui="neumorphism"] .perm-chip { border: 0; border-radius: 50px; background: var(--soa-bg); box-shadow: var(--desk-inset-sm); padding: 2px 9px; }
+[data-ui="neumorphism"] .perm-chip[data-state="attention"] { background: var(--soa-bg); color: var(--soa-yellow); }
+[data-ui="neumorphism"] .perm-chip[data-state="unknown"] { opacity: .75; }
+[data-ui="neumorphism"] .perm-desk .perm-btn:not(.perm-goto) { border: 0; border-radius: 50px; font-weight: 700; }
+[data-ui="neumorphism"] .perm-desk .perm-btn:not(.perm-goto):active { box-shadow: var(--desk-inset-sm); }
+[data-ui="neumorphism"] .perm-desk .perm-confirm { border: 0; background: var(--soa-bg); box-shadow: var(--desk-inset-sm); border-radius: 16px; }
+[data-ui="neumorphism"] .perm-desk :is(.perm-row, .perm-group + .perm-group) { border-top: 0; }
+[data-ui="neumorphism"] .perm-desk .perm-detail { border-left: 0; box-shadow: var(--desk-inset-sm); border-radius: 10px; }
+[data-ui="neumorphism"] .perm-desk :is(.perm-cmd code, .perm-copy) { border: 0; background: var(--soa-bg); box-shadow: var(--desk-inset-sm); border-radius: 8px; }
+[data-ui="neumorphism"] .widget-sec-slot + .widget-sec-slot { border-top: 0; }
+@media (forced-colors: active) {
+  :is([data-ui="macos27"],[data-ui="windows11"],[data-ui="neumorphism"]) .perm-chip { border: 1px solid GrayText; box-shadow: none; }
+}

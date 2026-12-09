@@ -17,6 +17,8 @@ import { AnimatedWorldView } from '/assets/animated-world-view.js?v=world-view-a
 import { perfStart, perfStop, perfSnapshot, perfVerdict } from '/assets/perf.js?v=2';
 import { Dictation, isEditable } from '/m/dictation.js?v=web-20261102';
 import { HealthClient, HealthPanel, HEALTH_PREFIX, sameOrigin } from '/m/health.js?v=web-20261102';
+import { PermissionsClient, PermissionsPanel, PERMS_PREFIX, flash as permFlash } from '/m/permissions.js?v=permissions-20261103';
+import { loadLayout, saveLayout } from '/assets/sidebarLayout.js?v=perms-low-20261124';
 
 const $el = (tag, props = {}, children = []) => {
     const n = document.createElement(tag);
@@ -140,12 +142,95 @@ export function setSidebarHidden(hidden) {
     _applyWidgetActivity();
 }
 
+// Collapsed sections of merged widgets, { "<widgetId>/<sectionKey>": true }.
+const SECTIONS_KEY = 'soa-web:sidebar-sections';
+function _readSections() {
+    try { const v = JSON.parse(localStorage.getItem(SECTIONS_KEY) || '{}'); return v && typeof v === 'object' ? v : {}; } catch (_) { return {}; }
+}
+function _writeSection(id, collapsed) {
+    try {
+        const v = _readSections();
+        if (collapsed) v[id] = true; else delete v[id];
+        localStorage.setItem(SECTIONS_KEY, JSON.stringify(v));
+    } catch (_) {}
+}
+
 class Widget {
-    constructor({ title, titleKey, helpKey, parent, intervalMs }) {
+    /**
+     * embedded: render as one section of a merged card (CompositeWidget)
+     * instead of a card of its own — a collapsible head and the same body.
+     * A widget built into a CompositeWidget slot is embedded automatically,
+     * and takes the slot's section title, so no body class needs to know.
+     */
+    constructor({ title, titleKey, helpKey, parent, intervalMs, embedded }) {
+        const slot = parent && parent.classList && parent.classList.contains('widget-sec-slot') ? parent : null;
+        this.embedded = !!(embedded || slot);
+        if (slot && slot.dataset.titleKey) titleKey = slot.dataset.titleKey;
         this.titleKey = titleKey || null;
         this.helpKey = helpKey || null;   // instructional prose, hidden behind the ⓘ button
         this.title = titleKey ? tr(titleKey) : title;
         this.intervalMs = intervalMs || 0;
+        this._timer = null;
+        this._destroyed = false;
+        this._langOff = null;
+        if (this.embedded) this._buildSection(slot);
+        else this._buildCard();
+        parent.appendChild(this.root);
+        if (this.titleKey) {
+            const retitle = () => {
+                this.title = tr(this.titleKey);
+                this._titleEl.textContent = this.title;
+                if (this._infoEl) this._infoEl.textContent = tr(this.helpKey);
+                if (this._infoBtn) this._infoBtn.setAttribute('aria-label', `${tr('widget.info')}: ${this.title}`);
+                if (typeof this.onLangChange === 'function') this.onLangChange();
+            };
+            window.addEventListener('soa:lang', retitle);
+            this._langOff = () => window.removeEventListener('soa:lang', retitle);
+        }
+    }
+
+    // A section of a merged card: no pulse, the ⓘ inline in the section head,
+    // collapsible. A collapsed section stops polling until it is opened.
+    _buildSection(slot) {
+        this._secId = (slot && slot.dataset.secId) || '';
+        this._collapsed = !!(this._secId && _readSections()[this._secId]);
+        this._titleEl = $el('span', { class: 'widget-sec-n', text: this.title });
+        const bodyId = 'wsec-' + (this._secId || Math.random().toString(36).slice(2)).replace(/[^A-Za-z0-9_-]/g, '-');
+        this._secBtn = $el('button', {
+            type: 'button', class: 'widget-sec-h', 'aria-expanded': String(!this._collapsed), 'aria-controls': bodyId,
+            onclick: () => this._setCollapsed(!this._collapsed),
+        }, [this._titleEl]);
+        const head = $el('div', { class: 'widget-sec-head' }, [this._secBtn]);
+        this.body = $el('div', { class: 'widget-body', id: bodyId });
+        this.body.hidden = this._collapsed;
+        this.root = $el('section', { class: 'widget-sec' + (this._collapsed ? ' collapsed' : '') }, [head]);
+        if (slot && slot.dataset.sec) this.root.dataset.section = slot.dataset.sec;
+        this.root._soaWidget = this;
+        if (this.helpKey) {
+            this._infoEl = $el('div', { class: 'widget-info widget-sec-info', text: tr(this.helpKey) });
+            this._infoEl.hidden = true;
+            this._infoBtn = $el('button', {
+                type: 'button', class: 'widget-info-btn', title: tr('widget.info'), 'aria-label': `${tr('widget.info')}: ${this.title}`,
+                text: 'ⓘ', onclick: () => this._toggleInfo(),
+            });
+            head.appendChild(this._infoBtn);
+            this.root.appendChild(this._infoEl);
+        }
+        this.root.appendChild(this.body);
+    }
+
+    _setCollapsed(collapsed) {
+        if (!this.embedded || collapsed === this._collapsed) return;
+        this._collapsed = !!collapsed;
+        this.body.hidden = this._collapsed;
+        this.root.classList.toggle('collapsed', this._collapsed);
+        this._secBtn.setAttribute('aria-expanded', String(!this._collapsed));
+        if (this._secId) _writeSection(this._secId, this._collapsed);
+        if (this._collapsed) this._suspend();
+        else if (_widgetsActive()) this._resume();
+    }
+
+    _buildCard() {
         // The '// ' prefix is applied via CSS ::before (sidebar.css) so the
         // MINIMAL UI language can drop it without touching this text node.
         this._titleEl = $el('span', { class: 'widget-title', text: this.title });
@@ -156,6 +241,7 @@ class Widget {
         const header = $el('header', { class: 'widget-h' }, [this._titleEl, this._headCtl]);
         this.root = $el('section', { class: 'widget' }, [header, $el('div', { class: 'widget-body' })]);
         this.body = this.root.querySelector('.widget-body');
+        this._header = header;
         // ⓘ — a per-widget help toggle. Keeps instructions out of the body
         // (less clutter) until the user asks for them.
         if (this.helpKey) {
@@ -168,20 +254,6 @@ class Widget {
             this._headCtl.insertBefore(this._infoBtn, this._pulseEl);
             header.after(this._infoEl);
         }
-        parent.appendChild(this.root);
-        this._timer = null;
-        this._destroyed = false;
-        this._langOff = null;
-        if (this.titleKey) {
-            const retitle = () => {
-                this.title = tr(this.titleKey);
-                this._titleEl.textContent = this.title;
-                if (this._infoEl) this._infoEl.textContent = tr(this.helpKey);
-                if (typeof this.onLangChange === 'function') this.onLangChange();
-            };
-            window.addEventListener('soa:lang', retitle);
-            this._langOff = () => window.removeEventListener('soa:lang', retitle);
-        }
     }
 
     _toggleInfo() {
@@ -193,6 +265,9 @@ class Widget {
     start() {
         _liveWidgets.add(this);
         _bindWidgetVisibility();
+        // A folded section that polls waits until it is opened; one that
+        // renders once (intervalMs 0) still renders, so opening it is instant.
+        if (this._collapsed && this.intervalMs) return;
         this.tick();
         // Don't arm a polling timer while the page is hidden — _resume starts it
         // when the tab is foregrounded again.
@@ -213,7 +288,7 @@ class Widget {
     }
 
     _resume() {
-        if (this._destroyed || this._timer || !this.intervalMs) return;
+        if (this._destroyed || this._collapsed || this._timer || !this.intervalMs) return;
         this.tick();
         this._timer = setInterval(() => this.tick(), this.intervalMs);
     }
@@ -1241,9 +1316,12 @@ class ClaudeUsageWidget extends Widget {
         const trend = !windows.length ? 'unknown' : windows.every(({ pace }) => pace?.state === 'steady') ? 'steady' : 'warming';
         card.range.heading.textContent = 'Range';
         card.range.value.textContent = '—';
-        card.range.el.title = !windows.length ? 'No current quota reading is available to estimate range.' :
+        const rateLimited = quota?.official?.error === 'rate limited' ? 'The usage endpoint is rate limited' +
+            (Number.isFinite(quota.official.retryAt) ? `; retrying at ${new Date(quota.official.retryAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}.` : '.') : '';
+        card.range.el.title = !windows.length ? (rateLimited || 'No current quota reading is available to estimate range.') :
             trend === 'steady' ? 'The reported percentage has not moved. An unchanged percentage cannot establish unlimited range.' :
-            'Range uses up to 10 minutes of official quota changes, with at least 2 minutes of observations.';
+            'Range uses the last 10 minutes of official quota changes when readings are frequent, otherwise up to the last hour of readings, with at least 2 minutes of observations.' +
+            (rateLimited ? ' ' + rateLimited : '');
         card.range.el.dataset.state = choice?.pace.state || trend;
         card.range.el.dataset.rangeWindow = choice?.key || '';
         if (choice) {
@@ -1869,7 +1947,7 @@ class AutoPilotWidget extends Widget {
         }
     }
     _renderActions(paused) {
-        let actions = this.el.querySelector('.autopilot-actions');
+        let actions = this.body.querySelector('.autopilot-actions');
         if (!actions) {
             actions = $el('div', { class: 'autopilot-actions' });
             this.body.appendChild(actions);
@@ -1893,7 +1971,7 @@ class AutoPilotWidget extends Widget {
 // ── DEVICE STATUS ────────────────────────────────────────────────────────
 class DeviceStatusWidget extends Widget {
     constructor({ parent }) {
-        super({ titleKey: 'widget.device', parent, intervalMs: 10_000 });
+        super({ titleKey: 'widget.section.power', parent, intervalMs: 10_000 });
     }
     async tick() {
         if (isSandbox()) { this._renderSandbox(); return; }
@@ -1908,7 +1986,7 @@ class DeviceStatusWidget extends Widget {
             }
             if (data.batteryHealth != null) rows.push(['BAT HEALTH', `${data.batteryHealth}%`, data.batteryHealth < 80 ? 'warn' : '']);
             if (data.batteryCycles != null) rows.push(['CYCLES', data.batteryCycles]);
-            if (data.cpuTemp != null) rows.push(['CPU TEMP', `${data.cpuTemp}°C`, data.cpuTemp > 90 ? 'warn' : '']);
+            // Thermals live in SYSTEM HEALTH, with their trend and history.
             this.setRows(rows);
         } catch (e) { this.setRows([['ERR', e.message]]); }
     }
@@ -3662,22 +3740,26 @@ function _daemonServesPage() {
 
 // ── SYSTEM HEALTH ─────────────────────────────────────────────────────
 // Temperature, CPU/memory and runaway processes from the Mac's soa-health
-// service, reached through the daemon's /preview/6084/ proxy. The panel itself
-// (m/health.js) is shared with the phone's ⋯ → Health sheet; this only gives
-// it a widget frame and a polling cadence. Its switch carries .minimal-switch
-// so the desktop packs paint it as their own.
+// service, a loopback service reached through the daemon's /preview/6084/
+// proxy. The panel itself (m/health.js) is shared with the phone's ⋯ → Health
+// sheet; this only gives it a widget frame and a polling cadence. Its switch
+// carries .minimal-switch so the desktop packs paint it as their own.
 //
 // The service refuses cross-site requests and its replies carry no CORS, so a
-// page on another origin than the daemon (this public site, paired over the
+// page on another origin than the daemon (the public site, paired over the
 // tunnel) cannot use it: the widget then says so briefly and links to the
-// daemon's own dashboard (the ?backend=&t= deep link), and with no daemon at
-// all it stays hidden.
+// daemon's own dashboard (the ?backend=&t= deep link). In sandbox mode it
+// says a desktop backend is needed; on a same-origin page with no daemon
+// behind it, it stays hidden.
 class HealthWidget extends Widget {
     constructor({ parent }) {
-        super({ title: 'SYSTEM HEALTH', parent, intervalMs: 15000 });
+        super({ titleKey: 'widget.health', parent, intervalMs: 15000 });
         this.root.classList.add('health-widget');
         this._panel = null;
-        if (isSandbox()) { this.root.hidden = true; return; }
+        if (isSandbox()) {
+            this.body.appendChild($el('div', { class: 'widget-note', text: 'Install the desktop backend to watch this Mac’s health.' }));
+            return;
+        }
         let away = null;
         const statusUrl = api(HEALTH_PREFIX + '/status');
         if (!sameOrigin(statusUrl)) away = { href: _daemonDashboardUrl() };
@@ -3751,68 +3833,217 @@ function _daemonDashboardUrl() {
     } catch (_) { return null; }
 }
 
-class VoiceLauncherWidget extends Widget {
-    constructor({ parent, ctx }) {
-        super({ titleKey: 'widget.voice', parent, intervalMs: 0 });
-        this.body.appendChild($el('button', { type: 'button', class: 'voice-btn',
-            text: 'Open voice controls', onclick: () => ctx.voiceToolbar?.open() }));
-        this.body.appendChild($el('div', { class: 'voice-hint',
-            text: 'Also available from the microphone button at the top right.' }));
+// ── MERGED CARDS ─────────────────────────────────────────────────────
+// One card, several sections. Every section is an ordinary widget built into
+// a slot (so it keeps its own body, polling cadence and background pause) and
+// fails alone: a section that throws says so instead of taking the card down.
+class CompositeWidget extends Widget {
+    constructor({ id, titleKey, helpKey, parent, parts }) {
+        super({ titleKey, helpKey, parent, intervalMs: 0 });
+        this.root.classList.add('widget-composite');
+        this.parts = [];
+        for (const part of parts) {
+            if (!part) continue;
+            const slot = $el('div', {
+                class: 'widget-sec-slot', 'data-sec': part.key, 'data-sec-id': `${id}/${part.key}`, 'data-title-key': part.titleKey,
+            });
+            this.body.appendChild(slot);
+            try { this.parts.push(part.make(slot)); }
+            catch (err) {
+                console.warn('[soa-web] section failed to mount:', `${id}/${part.key}`, err);
+                slot.replaceChildren($el('div', { class: 'widget-note widget-note-warn', text: `${tr(part.titleKey)} · ${tr('widget.section_failed')}` }));
+            }
+        }
     }
+    start() {
+        super.start();
+        for (const w of this.parts) {
+            try { w.start(); } catch (err) { console.warn('[soa-web] section failed to start:', err); }
+        }
+    }
+    destroy() {
+        for (const w of this.parts) { try { w.destroy(); } catch (_) {} }
+        this.parts = [];
+        super.destroy();
+    }
+}
+
+// ── PERMISSIONS ──────────────────────────────────────────────────────────
+// What can reach this Mac, what runs without asking, what this browser allows
+// and what data leaves the machine (m/permissions.js, shared with the phone's
+// ⋯ → Permissions sheet). Its own switches carry .minimal-switch so the packs
+// paint them; a control another widget owns is a "Go to" that lands on it.
+const _JUMPS = {
+    'connect.pair': { widget: 'mobile', section: 'pair', sel: '.mqr-actions' },
+    'connect.password': { widget: 'mobile', section: 'pair', sel: '.mqr-pw' },
+    'connect.account': { widget: 'mobile', section: 'account' },
+    manager: { widget: 'manager' },
+    autopilot: { widget: 'autopilot' },
+    health: { widget: 'health' },
+};
+function _sidebarJump(target, ctx) {
+    if (target === 'voice') {
+        if (ctx && ctx.voiceToolbar && typeof ctx.voiceToolbar.open === 'function') { ctx.voiceToolbar.open(); return true; }
+        return false;
+    }
+    const j = _JUMPS[target];
+    if (!j) return false;
+    const card = document.querySelector(`.sidebar-widgets > [data-widget="${j.widget}"]`);
+    if (!card) return false;
+    let el = card;
+    if (j.section) {
+        const sec = card.querySelector(`.widget-sec[data-section="${j.section}"]`);
+        if (!sec) return false;
+        if (sec._soaWidget) sec._soaWidget._setCollapsed(false);
+        el = sec;
+    }
+    if (j.sel) el = el.querySelector(j.sel) || el;
+    let smooth = true;
+    try { smooth = !matchMedia('(prefers-reduced-motion: reduce)').matches; } catch (_) {}
+    el.scrollIntoView({ block: 'center', behavior: smooth ? 'smooth' : 'auto' });
+    permFlash(el);
+    const first = el.querySelector('button, [href], input');
+    if (first) { try { first.focus({ preventScroll: true }); } catch (_) {} }
+    return true;
+}
+const _loopbackHost = h => /^(localhost|127(?:\.\d+){3}|\[::1\]|::1)$/i.test(h || '');
+
+// v2 (2026-11-24): every device starts folded once more, whatever it saved before.
+const PERM_OPEN_KEY = 'card:permissions:open:v2';
+class PermissionsWidget extends Widget {
+    constructor({ parent, ctx }) {
+        super({ titleKey: 'widget.permissions', helpKey: 'widget.permissions.help', parent, intervalMs: 20000 });
+        this.root.classList.add('perm-widget');
+        // The card folds to its header (the attention chip stays live), and
+        // the full list also lives in Settings → PERMISSIONS. Folded by
+        // default; the choice is remembered on this device.
+        this._fold = $el('button', {
+            type: 'button', class: 'widget-fold', 'aria-controls': 'perm-widget-body',
+            onclick: () => this._setFolded(!this._folded),
+        });
+        this._titleEl.replaceWith(this._fold);
+        this._fold.appendChild(this._titleEl);
+        this.body.id = 'perm-widget-body';
+        this._setFolded(!_readSections()[PERM_OPEN_KEY], false);
+        // The header's summary: how many rows want a look, when any do.
+        this._chip = $el('span', { class: 'perm-chip perm-head-chip', 'data-state': 'attention' });
+        this._chip.hidden = true;
+        this._headCtl.insertBefore(this._chip, this._headCtl.firstChild);
+        const sandbox = isSandbox();
+        let host = '';
+        try { host = new URL(currentBackend()).hostname === location.hostname ? location.hostname : 'remote'; } catch (_) {}
+        this._panel = new PermissionsPanel({
+            client: new PermissionsClient({
+                svc: p => api(PERMS_PREFIX + p), api: p => api(p), post: jpost, sandbox,
+                // Until the service says how this page arrived, a dashboard
+                // that is not on this Mac's loopback is treated as remote.
+                modelOpts: { assumeProxied: !_loopbackHost(host) },
+            }),
+            root: $el('div', { class: 'perm-panel' }),
+            switchClass: 'minimal-switch', variant: 'desk', t: tr,
+            onJump: target => _sidebarJump(target, ctx),
+            onSummary: m => {
+                const n = m && m.attention;
+                this._chip.hidden = !n;
+                this._chip.textContent = n ? String(n) : '';
+                this._chip.setAttribute('aria-label', n ? tr('perm.attention_n', { n }) : '');
+                this._chip.title = n ? tr('perm.attention_n', { n }) : '';
+            },
+        });
+        this.body.appendChild(this._panel.root);
+    }
+    _setFolded(folded, save = true) {
+        this._folded = !!folded;
+        this.body.hidden = this._folded;
+        if (this._infoEl && this._folded) this._infoEl.hidden = true;
+        this.root.classList.toggle('folded', this._folded);
+        this._fold.setAttribute('aria-expanded', String(!this._folded));
+        if (save) _writeSection(PERM_OPEN_KEY, !this._folded);
+    }
+    onLangChange() { this._panel.render(); }
+    tick() { return this._panel.refresh(); }
+    destroy() { this._panel.destroy(); super.destroy(); }
+}
+
+// Settings → PERMISSIONS: the same panel as the sidebar card, mounted into a
+// settings pane. A "Go to" closes Settings first so the target is visible.
+let _sidebarCtx = null;
+export function mountPermissionsPane(root, { close } = {}) {
+    let host = '';
+    try { host = new URL(currentBackend()).hostname === location.hostname ? location.hostname : 'remote'; } catch (_) {}
+    const panel = new PermissionsPanel({
+        client: new PermissionsClient({
+            svc: p => api(PERMS_PREFIX + p), api: p => api(p), post: jpost, sandbox: isSandbox(),
+            modelOpts: { assumeProxied: !_loopbackHost(host) },
+        }),
+        root: $el('div', { class: 'perm-panel' }),
+        switchClass: 'minimal-switch', variant: 'desk', t: tr,
+        onJump: target => {
+            if (typeof close === 'function') close();
+            return _sidebarJump(target, _sidebarCtx);
+        },
+    });
+    root.appendChild(panel.root);
+    panel.refresh();
+    const timer = setInterval(() => { if (!document.hidden) panel.refresh(); }, 20000);
+    const onLang = () => panel.render();
+    window.addEventListener('soa:lang', onLang);
+    return () => { clearInterval(timer); window.removeEventListener('soa:lang', onLang); panel.destroy(); };
 }
 
 function _widgetRegistry() {
     return [
         { id: 'clock',     titleKey: 'widget.clock',       make: p => new ClockWidget({ parent: p }) },
         { id: 'claude',    titleKey: 'widget.claude',      make: p => new ClaudeUsageWidget({ parent: p }) },
-        { id: 'health',    title: 'SYSTEM HEALTH',         make: p => new HealthWidget({ parent: p }) },
+        { id: 'health',    titleKey: 'widget.health',      make: p => new HealthWidget({ parent: p }) },
         { id: 'vms',       title: 'VMs',                   make: p => new VmWidget({ parent: p }) },
+        { id: 'mobile',    titleKey: 'widget.connect',     make: (p, c) => new CompositeWidget({ id: 'mobile', titleKey: 'widget.connect', parent: p, parts: [
+            { key: 'pair',    titleKey: 'widget.mobile_link', make: s => new MobileQRWidget({ parent: s, audio: c.audio }) },
+            { key: 'account', titleKey: 'widget.account',     make: s => new CloudAccountWidget({ parent: s }) },
+        ] }) },
         { id: 'globe',     titleKey: 'widget.globe',       make: p => new LocationGlobeWidget({ parent: p }) },
-        { id: 'mobile',    titleKey: 'widget.mobile_link', make: (p, c) => new MobileQRWidget({ parent: p, audio: c.audio }) },
-        { id: 'account',  titleKey: 'widget.account',     make: p => new CloudAccountWidget({ parent: p }) },
-        { id: 'sysinfo',   titleKey: 'widget.system',      make: p => new SysInfoWidget({ parent: p }) },
-        { id: 'device',    titleKey: 'widget.device',      make: p => new DeviceStatusWidget({ parent: p }) },
-        { id: 'cpu',       titleKey: 'widget.cpu',         make: p => new CpuInfoWidget({ parent: p }) },
-        { id: 'memory',    titleKey: 'widget.memory',      make: p => new RamWatcherWidget({ parent: p }) },
+        { id: 'sysinfo',   titleKey: 'widget.system',      make: p => _systemCard(p) },
+        { id: 'network',   titleKey: 'widget.network',     make: p => _networkCard(p) },
         { id: 'autopilot', titleKey: 'widget.autopilot',   make: p => new AutoPilotWidget({ parent: p }) },
         { id: 'manager',   titleKey: 'widget.manager',     make: p => new ManagerPanelWidget({ parent: p }) },
         { id: 'console',   titleKey: 'widget.console',     make: p => new ConsoleLogWidget({ parent: p }) },
-        { id: 'network',   titleKey: 'widget.network',     make: p => new NetStatWidget({ parent: p }) },
-        { id: 'netchart',  titleKey: 'widget.net_chart',   make: p => new NetChartWidget({ parent: p }) },
         { id: 'commits',   titleKey: 'widget.commits',     make: p => new GitCommitsWidget({ parent: p }) },
-        { id: 'contribute', titleKey: 'widget.contribute', make: p => new ContributeWidget({ parent: p }) },
         { id: 'perf',      titleKey: 'widget.perf',        make: p => new PerfWidget({ parent: p }) },
-        { id: 'voice',     titleKey: 'widget.voice',       make: (p, c) => new VoiceLauncherWidget({ parent: p, ctx: c }) },
-        // Last by default (2026-09-29): a setup tool, not something watched.
-        { id: 'installer', titleKey: 'widget.installer',   make: p => new InstallerWidget({ parent: p }) },
+        // Low in the list: looked at now and then, not watched.
+        { id: 'permissions', titleKey: 'widget.permissions', make: (p, c) => new PermissionsWidget({ parent: p, ctx: c }) },
+        // Last by default: setup and the project, not something watched.
+        { id: 'about',     titleKey: 'widget.about',       make: p => new CompositeWidget({ id: 'about', titleKey: 'widget.about', parent: p, parts: [
+            { key: 'update',     titleKey: 'widget.installer',  make: s => new InstallerWidget({ parent: s }) },
+            { key: 'contribute', titleKey: 'widget.contribute', make: s => new ContributeWidget({ parent: s }) },
+        ] }) },
     ];
+}
+
+// SYSTEM and NETWORK are the same cards in both sidebars; each section takes
+// its browser-only path in sandbox mode.
+function _systemCard(p) {
+    return new CompositeWidget({ id: 'sysinfo', titleKey: 'widget.system', parent: p, parts: [
+        { key: 'machine', titleKey: 'widget.section.machine', make: s => new SysInfoWidget({ parent: s }) },
+        { key: 'cpu',     titleKey: 'widget.cpu',             make: s => new CpuInfoWidget({ parent: s }) },
+        { key: 'memory',  titleKey: 'widget.memory',          make: s => new RamWatcherWidget({ parent: s }) },
+        { key: 'power',   titleKey: 'widget.section.power',   make: s => new DeviceStatusWidget({ parent: s }) },
+    ] });
+}
+function _networkCard(p) {
+    return new CompositeWidget({ id: 'network', titleKey: 'widget.network', parent: p, parts: [
+        { key: 'pulse',     titleKey: 'widget.net_chart',         make: s => new NetChartWidget({ parent: s }) },
+        { key: 'addresses', titleKey: 'widget.section.addresses', make: s => new NetStatWidget({ parent: s }) },
+    ] });
 }
 
 const SIDEBAR_LAYOUT_KEY = 'soa-web:sidebar-layout';
 const SANDBOX_LAYOUT_KEY = 'soa-web:sidebar-layout-sandbox';   // sandbox keeps its own arrangement
-// Merge the saved layout with the registry: keep saved order + on/off, drop
-// unknown ids, and append any NEW widgets (on by default) at the end — so a
-// new release's widget shows up without wiping the user's arrangement.
-function _loadLayout(key, ids) {
-    let saved = [];
-    try { saved = JSON.parse(localStorage.getItem(key)) || []; } catch (_) {}
-    const known = new Set(ids), seen = new Set(), out = [];
-    for (const e of Array.isArray(saved) ? saved : []) {
-        if (e && known.has(e.id) && !seen.has(e.id)) { out.push({ id: e.id, on: e.on !== false }); seen.add(e.id); }
-    }
-    for (const id of ids) if (!seen.has(id)) out.push({ id, on: true });
-    return _migrateLayout(key, out);
-}
-// Default-order changes reach saved layouts once, then the user's own
-// arrangement is respected again. Each migration runs a single time per key.
-const LAYOUT_MIGRATIONS = [
-    { id: 'installer-last-20260929', apply: (l) => { const i = l.findIndex(e => e.id === 'installer'); if (i !== -1) l.push(...l.splice(i, 1)); } },
-    // SYSTEM HEALTH (2026-10-30) sits right under TOKEN USAGE, not at the end.
-    { id: 'health-after-usage-20261030', apply: (l) => {
-        const i = l.findIndex(e => e.id === 'health'); if (i === -1) return;
-        const [h] = l.splice(i, 1); const u = l.findIndex(e => e.id === 'claude');
-        l.splice(u === -1 ? 0 : u + 1, 0, h);
-    } },
+// The saved order + on/off, migrated and reconciled with the registry
+// (assets/sidebarLayout.js — pure, so the merges are unit-tested).
+const _storage = (() => { try { return window.localStorage; } catch (_) { return null; } })();
+// Order migrations for widgets added on this side after sidebarLayout.js's
+// list was cut. They share its `<key>:migrations` record and run once each.
+const LOCAL_LAYOUT_MIGRATIONS = [
     // VMs (2026-12-08) sits right under SYSTEM HEALTH.
     { id: 'vms-after-health-20261208', apply: (l) => {
         const i = l.findIndex(e => e.id === 'vms'); if (i === -1) return;
@@ -3820,22 +4051,24 @@ const LAYOUT_MIGRATIONS = [
         l.splice(h === -1 ? l.length : h + 1, 0, v);
     } },
 ];
-function _migrateLayout(key, layout) {
+function _loadLayout(key, ids) {
+    const layout = loadLayout(_storage, key, ids);
     let done = [];
-    try { done = JSON.parse(localStorage.getItem(key + ':migrations')) || []; } catch (_) {}
+    try { done = JSON.parse(_storage && _storage.getItem(key + ':migrations')) || []; } catch (_) {}
+    if (!Array.isArray(done)) done = [];
     let changed = false;
-    for (const m of LAYOUT_MIGRATIONS) {
+    for (const m of LOCAL_LAYOUT_MIGRATIONS) {
         if (done.includes(m.id)) continue;
         try { m.apply(layout); } catch (_) {}
         done.push(m.id); changed = true;
     }
     if (changed) {
-        try { localStorage.setItem(key + ':migrations', JSON.stringify(done)); } catch (_) {}
+        try { _storage && _storage.setItem(key + ':migrations', JSON.stringify(done)); } catch (_) {}
         _saveLayout(key, layout);
     }
     return layout;
 }
-function _saveLayout(key, layout) { try { localStorage.setItem(key, JSON.stringify(layout)); } catch (_) {} }
+function _saveLayout(key, layout) { saveLayout(_storage, key, layout); }
 
 // Shared composition for both sidebars: a persistent tools row (CUSTOMIZE
 // button) + a host the widgets rebuild into whenever the layout changes.
@@ -3869,7 +4102,12 @@ function _composeSidebar(parent, reg, layoutKey, ctx) {
         for (const e of layout.filter(x => x.on)) {
             const def = byId[e.id];
             if (!def) continue;              // a widget that no longer exists
-            try { widgets.push(def.make(host, ctx)); }
+            try {
+                const w = def.make(host, ctx);
+                // The card's id, for "Go to" jumps (Permissions) and tests.
+                if (w && w.root) w.root.dataset.widget = e.id;
+                widgets.push(w);
+            }
             catch (err) { console.warn('[soa-web] widget failed to mount:', e.id, err); }
         }
         for (const w of widgets) {
@@ -3887,6 +4125,7 @@ function _composeSidebar(parent, reg, layoutKey, ctx) {
 }
 
 export function mountSidebar(parent, ctx = {}) {
+    _sidebarCtx = ctx;
     const voiceToolbar = mountVoiceToolbar(ctx);
     const sidebar = _composeSidebar(parent, _widgetRegistry(), SIDEBAR_LAYOUT_KEY, { ...ctx, voiceToolbar });
     return { ...sidebar, destroy() { sidebar.destroy(); voiceToolbar?.destroy(); } };
@@ -4019,27 +4258,32 @@ class LocalSetupWidget extends Widget {
 function _sandboxRegistry() {
     return [
         { id: 'clock',    titleKey: 'widget.clock',       make: p => new ClockWidget({ parent: p }) },
-        { id: 'local',    titleKey: 'widget.local',       make: (p, c) => new LocalSetupWidget({ parent: p, onInstall: c.onInstall, onConnect: c.onConnect }) },
+        { id: 'local',    titleKey: 'widget.local',       make: (p, c) => new CompositeWidget({ id: 'local', titleKey: 'widget.local', parent: p, parts: [
+            { key: 'setup',   titleKey: 'widget.section.setup', make: s => new LocalSetupWidget({ parent: s, onInstall: c.onInstall, onConnect: c.onConnect }) },
+            { key: 'sandbox', titleKey: 'widget.sandbox', make: s => new SandboxInfoWidget({ parent: s }) },
+        ] }) },
+        { id: 'mobile',   titleKey: 'widget.connect',     make: (p, c) => new CompositeWidget({ id: 'mobile', titleKey: 'widget.connect', parent: p, parts: [
+            { key: 'pair',    titleKey: 'widget.mobile_link', make: s => new MobileQRWidget({ parent: s, audio: c.audio }) },
+            { key: 'account', titleKey: 'widget.account',     make: s => new CloudAccountWidget({ parent: s }) },
+        ] }) },
         { id: 'globe',    titleKey: 'widget.globe',       make: p => new LocationGlobeWidget({ parent: p }) },
-        { id: 'mobile',   titleKey: 'widget.mobile_link', make: (p, c) => new MobileQRWidget({ parent: p, audio: c.audio }) },
-        { id: 'account',  titleKey: 'widget.account',     make: p => new CloudAccountWidget({ parent: p }) },
-        { id: 'sysinfo',  titleKey: 'widget.system',      make: p => new SysInfoWidget({ parent: p }) },
-        { id: 'device',   titleKey: 'widget.device',      make: p => new DeviceStatusWidget({ parent: p }) },
-        { id: 'cpu',      titleKey: 'widget.cpu',         make: p => new CpuInfoWidget({ parent: p }) },
-        { id: 'memory',   titleKey: 'widget.memory',      make: p => new RamWatcherWidget({ parent: p }) },
-        { id: 'network',  titleKey: 'widget.network',     make: p => new NetStatWidget({ parent: p }) },
-        { id: 'netchart', titleKey: 'widget.net_chart',   make: p => new NetChartWidget({ parent: p }) },
-        { id: 'sandbox',  titleKey: 'widget.sandbox',     make: p => new SandboxInfoWidget({ parent: p }) },
-        { id: 'contribute', titleKey: 'widget.contribute', make: p => new ContributeWidget({ parent: p }) },
+        { id: 'sysinfo',  titleKey: 'widget.system',      make: p => _systemCard(p) },
+        { id: 'network',  titleKey: 'widget.network',     make: p => _networkCard(p) },
+        { id: 'permissions', titleKey: 'widget.permissions', make: (p, c) => new PermissionsWidget({ parent: p, ctx: c }) },
+        // No installer here: LOCAL SETUP already offers the install.
+        { id: 'about',    titleKey: 'widget.about',       make: p => new CompositeWidget({ id: 'about', titleKey: 'widget.about', parent: p, parts: [
+            { key: 'contribute', titleKey: 'widget.contribute', make: s => new ContributeWidget({ parent: s }) },
+        ] }) },
     ];
 }
 
 export function mountSandboxSidebar(parent, ctx = {}) {
+    _sidebarCtx = ctx;
     // Flag the page as sandbox so every widget's tick() takes its browser-only
     // path and never pokes /api/*. Same customize/reorder/hide + ⓘ machinery as
     // server mode, under its own layout key.
     (window.__SOA_WEB__ = window.__SOA_WEB__ || {})._sandbox = true;
     const voiceToolbar = mountVoiceToolbar(ctx);
-    const sidebar = _composeSidebar(parent, _sandboxRegistry(), SANDBOX_LAYOUT_KEY, ctx);
+    const sidebar = _composeSidebar(parent, _sandboxRegistry(), SANDBOX_LAYOUT_KEY, { ...ctx, voiceToolbar });
     return { ...sidebar, destroy() { sidebar.destroy(); voiceToolbar?.destroy(); } };
 }
