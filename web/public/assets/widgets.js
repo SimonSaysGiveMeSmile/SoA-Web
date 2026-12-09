@@ -3696,6 +3696,47 @@ class HealthWidget extends Widget {
     destroy() { if (this._panel) this._panel.destroy(); super.destroy(); }
 }
 
+// ── VMs ──────────────────────────────────────────────────────────────────
+// Connect to, monitor and control cloud VMs. The panel lives in its own module
+// (assets/vmPanel.js) and talks only to scripts/soa-vms behind the daemon's
+// authenticated /preview/6087/ proxy; it is loaded lazily so a missing or
+// broken panel never takes the rest of the sidebar down with it.
+class VmWidget extends Widget {
+    constructor({ parent }) {
+        super({ title: 'VMs', parent, intervalMs: 10000 });
+        this.root.classList.add('vm-widget');
+        this._panel = null;
+        if (isSandbox()) { this.root.hidden = true; return; }
+        import('/assets/vmPanel.js?v=vms-20261208b').then(({ mountVmPanel, VMS_PREFIX }) => {
+            if (this._destroyed) return;
+            this._panel = mountVmPanel(this.body, {
+                urlFor: p => api(VMS_PREFIX + p),
+                openShell: async (title, line) => {
+                    // Mark the tabs we have now, so the snapshot that names the
+                    // new one is adopted and the view switches to it (the same
+                    // intent the NEW_TAB button sets; app.js _onSnapshot).
+                    const shell = (window.__SOA_WEB__ || {})._shell;
+                    if (shell && shell.tabs) shell._adoptNewTabIds = new Set(shell.tabs.keys());
+                    const r = await jpost('/api/tabs', { title });
+                    const id = r && r.tab && r.tab.id;
+                    if (id == null) throw new Error('could not open a tab');
+                    await jpost(`/api/tabs/${id}/exec`, { line });
+                    // Fallback if the snapshot raced ahead of the marker.
+                    setTimeout(() => {
+                        try { if (shell && shell.tabs.has(id) && shell.activeId !== id) shell._activate(id); } catch (_) {}
+                    }, 600);
+                },
+            });
+            // start() ticked before the module arrived; fetch now.
+            this._panel.refresh();
+        }).catch(e => {
+            this.body.replaceChildren($el('div', { class: 'widget-note', text: 'VM panel failed to load: ' + e.message }));
+        });
+    }
+    tick() { if (this._panel) return this._panel.refresh(); }
+    destroy() { if (this._panel) this._panel.destroy(); super.destroy(); }
+}
+
 // The paired daemon's own dashboard, as the desktop deep link (?backend=&t=)
 // that boots it straight into server mode. Null without a remote backend.
 function _daemonDashboardUrl() {
@@ -3725,6 +3766,7 @@ function _widgetRegistry() {
         { id: 'clock',     titleKey: 'widget.clock',       make: p => new ClockWidget({ parent: p }) },
         { id: 'claude',    titleKey: 'widget.claude',      make: p => new ClaudeUsageWidget({ parent: p }) },
         { id: 'health',    title: 'SYSTEM HEALTH',         make: p => new HealthWidget({ parent: p }) },
+        { id: 'vms',       title: 'VMs',                   make: p => new VmWidget({ parent: p }) },
         { id: 'globe',     titleKey: 'widget.globe',       make: p => new LocationGlobeWidget({ parent: p }) },
         { id: 'mobile',    titleKey: 'widget.mobile_link', make: (p, c) => new MobileQRWidget({ parent: p, audio: c.audio }) },
         { id: 'account',  titleKey: 'widget.account',     make: p => new CloudAccountWidget({ parent: p }) },
@@ -3770,6 +3812,12 @@ const LAYOUT_MIGRATIONS = [
         const i = l.findIndex(e => e.id === 'health'); if (i === -1) return;
         const [h] = l.splice(i, 1); const u = l.findIndex(e => e.id === 'claude');
         l.splice(u === -1 ? 0 : u + 1, 0, h);
+    } },
+    // VMs (2026-12-08) sits right under SYSTEM HEALTH.
+    { id: 'vms-after-health-20261208', apply: (l) => {
+        const i = l.findIndex(e => e.id === 'vms'); if (i === -1) return;
+        const [v] = l.splice(i, 1); const h = l.findIndex(e => e.id === 'health');
+        l.splice(h === -1 ? l.length : h + 1, 0, v);
     } },
 ];
 function _migrateLayout(key, layout) {

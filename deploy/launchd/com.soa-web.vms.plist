@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  VMS — runs scripts/soa-vms: the loopback service (127.0.0.1:6087) behind the
+  sidebar's VMs panel (connect / monitor / control cloud VMs), reached through
+  the daemon's /preview/6087/ proxy (same tunnel, same pairing gate; no daemon
+  restart needed). It only talks to Tailscale addresses (100.64.0.0/10), and
+  its registry is vms.json in the state dir (seeded from ~/.ssh/config hosts
+  whose HostName is a Tailscale IP).
+
+  Load: cp deploy/launchd/com.soa-web.vms.plist ~/Library/LaunchAgents/ &&
+        launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.soa-web.vms.plist
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.soa-web.vms</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/sh</string>
+        <string>-c</string>
+        <string>mkdir -p "$HOME/.s0a-local/logs" &amp;&amp; cd "$HOME/.s0a-local/app" &amp;&amp; exec node "$HOME/.s0a-local/app/scripts/soa-vms" &gt;&gt; "$HOME/.s0a-local/logs/vms.log" 2&gt;&amp;1</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+    <key>ProcessType</key>
+    <string>Background</string>
+    <key>Nice</key>
+    <integer>5</integer>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>SOA_WEB_STATE_DIR</key>
+        <string>/Users/test/.s0a-local/state</string>
+    </dict>
+</dict>
+</plist>
