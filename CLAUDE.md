@@ -505,6 +505,27 @@ Auto-start plist: `deploy/launchd/com.soa-web.code.plist`. Log:
 `~/.soa-web-local/logs/code.log`. Tests: `server/test/soaCode.test.js`.
 Design: `docs/code-panel.md`.
 
+## Cloud VMs panel (soa-vms)
+
+The sidebar's **VMs** widget (`web/public/assets/vmPanel.js` + `.css`, mounted
+lazily by `VmWidget` in `widgets.js`) connects to, monitors and controls cloud
+VMs. The browser never talks to a VM: `scripts/soa-vms` is a loopback service
+on `127.0.0.1:6087` (`SOA_VMS_PORT`) behind the daemon's `/preview/6087/` proxy
+(same pairing gate, **no daemon restart**), with soa-code's Host / `x-soa-vms: 1`
+/ Origin checks. Its registry is `vms.json` in the state dir (seeded once from
+`~/.ssh/config` hosts whose HostName is a Tailscale IP; every entry is
+re-validated on read). It only connects to addresses that RESOLVE to Tailscale
+(100.64.0.0/10, fd7a:115c:a1e0::/48; `SOA_VMS_ALLOW_HOSTS` adds exact hosts),
+and talks to each VM's `vmdash` agent (`GET /api/status`, `POST
+/api/action/{logs,restart}` for SoA units only). Bodies are sent as
+`text/plain` (the daemon's JSON parser would eat a JSON body before the proxy),
+and an action that outlives ~8 s becomes a job the panel polls
+(`GET /api/jobs/<id>`), because the proxy drops a request idle for 15 s.
+CONNECT opens a tab and types `ssh <alias>`. Plist:
+`deploy/launchd/com.soa-web.vms.plist`; log `~/.s0a-local/logs/vms.log`;
+tests `server/test/soaVms.test.js`. The VM agent lives in
+`~/Desktop/Side-Proj/vmaxxing/vm/vmdash/` and answers only tailnet/loopback peers.
+
 ## Backup doors (soa-doors)
 
 The primary tunnel can die (a free ngrok over its monthly quota, a quick
