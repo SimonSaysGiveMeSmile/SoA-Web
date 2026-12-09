@@ -409,7 +409,7 @@ const LAUNCH_GRACE_MS = parseInt(process.env.SOA_WEB_REPAIR_GRACE_MS || '20000',
 function launchInFlight(tab, now = Date.now()) {
     return !!tab && Number.isFinite(tab.restoreLaunchAt) && now < tab.restoreLaunchAt + LAUNCH_GRACE_MS;
 }
-const _sleep = ms => new Promise(r => { const t = setTimeout(r, ms); if (t.unref) t.unref(); });
+const _sleep = ms => new Promise(r => setTimeout(r, ms));
 let _repairBusy = false;
 
 function _isManagerTab(tab) {

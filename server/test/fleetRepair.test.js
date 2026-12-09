@@ -490,11 +490,13 @@ test('soa-restart (older daemon): hints from ps + lsof + tabs.json; then no audi
         const stateDir = stateWithLock(d.port);
         fs.writeFileSync(path.join(stateDir, 'tabs.json'), JSON.stringify({ tabs: [{ cwd: '/a' }, { cwd: '/b' }, { cwd: '/a2' }] }));
         const me = process.pid;
-        const ps = [`${me + 1} ${me} /bin/zsh -l`, `${me + 2} ${me + 1} claude --resume ${A}`,
-            `${me + 3} ${me} -zsh`, `${me + 4} ${me + 3} codex resume ${C}`, `${me + 5} ${me} -zsh`].join('\n');
+        // Fake shells sit above any pid_max, so linux's /proc/<pid>/cwd never finds a real process.
+        const F = 2 ** 30;
+        const ps = [`${F + 1} ${me} /bin/zsh -l`, `${F + 2} ${F + 1} claude --resume ${A}`,
+            `${F + 3} ${me} -zsh`, `${F + 4} ${F + 3} codex resume ${C}`, `${F + 5} ${me} -zsh`].join('\n');
         const tools = {
             ps: `#!/bin/sh\nprintf '%s\\n' '${ps.split('\n').join("' '")}'\n`,
-            lsof: `#!/bin/sh\ncase "$3" in ${me + 1}) echo n/a;; ${me + 3}) echo n/b;; *) echo n/elsewhere;; esac\n`,
+            lsof: `#!/bin/sh\ncase "$3" in ${F + 1}) echo n/a;; ${F + 3}) echo n/b;; *) echo n/elsewhere;; esac\n`,
         };
         const r = await runCli([], { stateDir, port: d.port, tools, extraEnv: { SOA_WEB_CLAUDE_BIN: '/nonexistent' } });
         assert.equal(r.code, 3, r.stdout + r.stderr);
