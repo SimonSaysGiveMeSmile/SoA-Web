@@ -1,0 +1,550 @@
+#!/usr/bin/env node
+/**
+ * soa-vms — connect to, monitor and control your cloud VMs from the sidebar.
+ *
+ * A loopback-only service (default 127.0.0.1:6087) reached ONLY through the
+ * daemon's /preview/<port>/ proxy, so it rides the same tunnel and the same
+ * pairing gate (token + password) as the terminal and needs no daemon
+ * restart. It keeps a small registry of VMs (`vms.json` in the state dir) and
+ * talks to each VM's own status agent (vm/vmdash: `GET /api/status`,
+ * `POST /api/action/{logs,restart}`), which listens on the VM's Tailscale
+ * interface only. The browser never talks to a VM directly: a phone on the
+ * tunnel cannot reach the tailnet, and the VM agent sends no CORS headers.
+ *
+ * Policy (defence in depth on top of the proxy, same grammar as soa-code):
+ *   - Host must be 127.0.0.1:<port> or localhost:<port> (DNS rebinding).
+ *   - every /api/* request carries "x-soa-vms: 1" (forces a CORS preflight
+ *     no other origin gets an answer to), and an Origin, when present, must
+ *     be one the dashboard is really served from.
+ *   - a VM's address must RESOLVE to a Tailscale address (100.64.0.0/10 or
+ *     fd7a:115c:a1e0::/48), and the request goes to that resolved address, so
+ *     the registry cannot be turned into a proxy onto the LAN or the internet.
+ *     SOA_VMS_ALLOW_HOSTS (comma list) adds exact hosts; tests use 127.0.0.1.
+ *   - control is the VM agent's own allowlist (logs | restart of SoA units);
+ *     this service only forwards {action, unit} after checking both shapes.
+ *   - "connect" is not done here: the panel opens a SoA tab and types
+ *     `ssh <alias>`, and the alias is validated to a plain ssh destination.
+ *
+ *     GET  /api/health                    {version, port}
+ *     GET  /api/vms                       every VM + a summary (cached ~4 s)
+ *     GET  /api/vms/<id>                  one VM's full status
+ *     POST /api/vms                       {name, host, port?, ssh?, monthly?} add
+ *     POST /api/vms/<id>/update           same fields, partial
+ *     POST /api/vms/<id>/remove           forget it (the VM is untouched)
+ *     POST /api/vms/<id>/action           {action: logs|restart, unit}; answers
+ *                                         within ~8 s, else {pending, job}
+ *     GET  /api/jobs/<job>                that action's outcome, once done
+ */
+'use strict';
+
+const http = require('node:http');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const net = require('node:net');
+const dns = require('node:dns').promises;
+const crypto = require('node:crypto');
+
+const VERSION = '1';
+const PORT = parseInt(process.env.SOA_VMS_PORT || '6087', 10);
+const HOST = '127.0.0.1';
+const HOME = os.homedir();
+const STATE_DIR = process.env.SOA_WEB_STATE_DIR || path.join(HOME, '.soa-web-local');
+const REG_FILE = path.join(STATE_DIR, 'vms.json');
+const SSH_CONFIG = process.env.SOA_VMS_SSH_CONFIG || path.join(HOME, '.ssh', 'config');
+// The daemon's /preview proxy drops an upstream that is idle for 15 s, so
+// every reply has to be on its way before then.
+const FETCH_TIMEOUT_MS = intParam(process.env.SOA_VMS_TIMEOUT_MS, 11000, 14000);
+const ACTION_TIMEOUT_MS = 70000;                   // the agent gives a restart 60 s
+const ACTION_WAIT_MS = intParam(process.env.SOA_VMS_ACTION_WAIT_MS, 8000, 12000); // then answer "pending"
+const JOB_TTL_MS = 10 * 60 * 1000;
+const MAX_JOBS = 50;
+const LIST_CACHE_MS = intParam(process.env.SOA_VMS_CACHE_MS, 4000, 60000);
+const MAX_BODY = 16 * 1024;
+const MAX_REPLY = 2 * 1024 * 1024;
+const MAX_VMS = 32;
+const DEFAULT_AGENT_PORT = 4020;
+const ALLOW_HOSTS = new Set(String(process.env.SOA_VMS_ALLOW_HOSTS || '')
+    .split(',').map(s => s.trim().toLowerCase()).filter(Boolean));
+
+const log = (...a) => console.log(new Date().toISOString(), ...a);
+
+function intParam(v, dflt, max) {
+    const n = parseInt(v, 10);
+    return n > 0 ? Math.min(n, max) : dflt;
+}
+
+class ApiError extends Error {
+    constructor(code, message, status = 400) { super(message); this.code = code; this.status = status; }
+}
+
+// ── validation ──────────────────────────────────────────────────────────
+const NAME_RE = /^[\w .()'+-]{1,40}$/u;
+// A DNS name or an IP literal; no scheme, path, port or userinfo.
+const HOSTNAME_RE = /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.?$/i;
+// What goes after `ssh `: an alias or user@host. Never starts with "-" (no
+// option injection) and has no shell metacharacters (it is typed into a shell).
+const SSH_RE = /^(?:[a-z_][a-z0-9_.-]{0,31}@)?[a-z0-9](?:[a-z0-9._-]{0,252})$/i;
+const UNIT_RE = /^(app\.s0a\.web\.local|com\.soa-web\.[a-z0-9-]+)\.(service|timer)$/;
+const ID_RE = /^[a-z0-9-]{1,40}$/;
+
+function cleanHost(h) {
+    if (typeof h !== 'string') throw new ApiError('BAD_HOST', 'host is required');
+    const s = h.trim().replace(/^\[|\]$/g, '').toLowerCase();
+    if (!s || !(net.isIP(s) || HOSTNAME_RE.test(s))) throw new ApiError('BAD_HOST', 'host must be a hostname or IP address, nothing else');
+    return s.replace(/\.$/, '');
+}
+
+function cleanVm(input, base) {
+    const b = input && typeof input === 'object' ? input : {};
+    const out = Object.assign({}, base || {});
+    if (b.name !== undefined || !base) {
+        const name = typeof b.name === 'string' ? b.name.trim() : '';
+        if (!NAME_RE.test(name)) throw new ApiError('BAD_NAME', 'name: 1-40 letters, digits, spaces or . ( ) \' + - _');
+        out.name = name;
+    }
+    if (b.host !== undefined || !base) out.host = cleanHost(b.host);
+    if (b.port !== undefined && b.port !== null && b.port !== '') {
+        const p = Number(b.port);
+        if (!Number.isInteger(p) || p < 1 || p > 65535) throw new ApiError('BAD_PORT', 'port must be 1-65535');
+        out.port = p;
+    } else if (!base) out.port = DEFAULT_AGENT_PORT;
+    if (b.ssh !== undefined) {
+        const s = typeof b.ssh === 'string' ? b.ssh.trim() : '';
+        if (s && !SSH_RE.test(s)) throw new ApiError('BAD_SSH', 'ssh must be an ssh alias or user@host');
+        out.ssh = s || null;
+    } else if (!base) out.ssh = null;
+    if (b.monthly !== undefined && b.monthly !== null && b.monthly !== '') {
+        const m = Number(b.monthly);
+        if (!Number.isFinite(m) || m < 0 || m > 100000) throw new ApiError('BAD_PRICE', 'monthly must be a number');
+        out.monthly = Math.round(m * 100) / 100;
+    }
+    return out;
+}
+
+// ── tailnet address policy ──────────────────────────────────────────────
+function ipv4ToInt(ip) { return ip.split('.').reduce((a, o) => (a << 8) + parseInt(o, 10), 0) >>> 0; }
+function isTailscaleIp(ip) {
+    if (net.isIPv4(ip)) return (ipv4ToInt(ip) & 0xFFC00000) >>> 0 === ipv4ToInt('100.64.0.0');
+    if (net.isIPv6(ip)) return /^fd7a:115c:a1e0:/i.test(ip);
+    return false;
+}
+
+// → the address to connect to. Throws when the host is not on the tailnet.
+async function resolveTarget(host) {
+    if (ALLOW_HOSTS.has(host)) {
+        if (net.isIP(host)) return host;
+        const r = await dns.lookup(host).catch(() => null);
+        if (!r) throw new ApiError('UNRESOLVED', `cannot resolve ${host}`, 502);
+        return r.address;
+    }
+    if (net.isIP(host)) {
+        if (!isTailscaleIp(host)) throw new ApiError('NOT_TAILNET', 'only Tailscale addresses (100.64.0.0/10) are allowed', 403);
+        return host;
+    }
+    let addrs;
+    try { addrs = await dns.lookup(host, { all: true }); } catch (_) {
+        throw new ApiError('UNRESOLVED', `cannot resolve ${host} (is Tailscale running here?)`, 502);
+    }
+    const ok = addrs.map(a => a.address).find(isTailscaleIp);
+    if (!ok) throw new ApiError('NOT_TAILNET', `${host} does not resolve to a Tailscale address`, 403);
+    return ok;
+}
+
+// ── registry ────────────────────────────────────────────────────────────
+// → the registry, or null when there is no file yet. A file that exists but
+// cannot be parsed is moved aside (never overwritten, never re-seeded over).
+function readRegistry() {
+    let text;
+    try { text = fs.readFileSync(REG_FILE, 'utf8'); } catch (e) {
+        if (e.code === 'ENOENT') return null;
+        throw new ApiError('REGISTRY', 'cannot read ' + REG_FILE + ': ' + e.code, 500);
+    }
+    try {
+        const j = JSON.parse(text);
+        if (j && Array.isArray(j.vms)) return j;
+    } catch (_) {}
+    const aside = REG_FILE + '.corrupt-' + Date.now();
+    try { fs.renameSync(REG_FILE, aside); log('registry unreadable; moved to', aside); } catch (_) {}
+    return { v: 1, vms: [] };
+}
+
+// Every stored entry goes through the same checks as a new one: the file is
+// hand-editable, and the ssh field ends up typed into a shell.
+function validStored(v) {
+    if (!v || typeof v !== 'object' || !ID_RE.test(v.id || '')) return null;
+    try {
+        const c = cleanVm({ name: v.name, host: v.host, port: v.port, ssh: v.ssh == null ? '' : v.ssh, monthly: v.monthly == null ? undefined : v.monthly });
+        c.id = v.id;
+        return c;
+    } catch (e) { log('ignoring invalid registry entry', v.id, e.message); return null; }
+}
+
+function writeRegistry(reg) {
+    fs.mkdirSync(STATE_DIR, { recursive: true });
+    const tmp = REG_FILE + '.tmp-' + process.pid;
+    fs.writeFileSync(tmp, JSON.stringify(reg, null, 2) + '\n', { mode: 0o600 });
+    fs.renameSync(tmp, REG_FILE);
+}
+
+// First run: any ~/.ssh/config Host whose HostName is a Tailscale IP is a VM
+// you already reach over the tailnet. Only Host/HostName lines are read.
+function seedFromSshConfig() {
+    let text = '';
+    try { text = fs.readFileSync(SSH_CONFIG, 'utf8'); } catch (_) { return []; }
+    const out = [];
+    let alias = null;
+    for (const raw of text.split('\n')) {
+        const line = raw.trim();
+        const m = /^(host|hostname)\s+(.+)$/i.exec(line);
+        if (!m) continue;
+        if (m[1].toLowerCase() === 'host') {
+            const first = m[2].trim().split(/\s+/)[0];
+            alias = /[*?!]/.test(first) ? null : first;
+        } else if (alias) {
+            const hn = m[2].trim().toLowerCase();
+            if (isTailscaleIp(hn) && SSH_RE.test(alias) && NAME_RE.test(alias)) {
+                out.push({ id: slug(alias, out), name: alias, host: hn, port: DEFAULT_AGENT_PORT, ssh: alias });
+            }
+            alias = null;
+        }
+    }
+    return out.slice(0, MAX_VMS);
+}
+
+function slug(name, taken) {
+    const base = String(name).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 30) || 'vm';
+    const used = new Set(taken.map(v => v.id));
+    let id = base, n = 2;
+    while (used.has(id)) id = `${base}-${n++}`;
+    return id;
+}
+
+function registry() {
+    let reg = readRegistry();
+    if (!reg) {
+        reg = { v: 1, vms: seedFromSshConfig() };
+        try { writeRegistry(reg); } catch (e) { log('cannot write registry:', e.message); }
+        if (reg.vms.length) log('seeded', reg.vms.length, 'VM(s) from ssh config:', reg.vms.map(v => v.name).join(', '));
+    }
+    reg.vms = reg.vms.map(validStored).filter(Boolean);
+    return reg;
+}
+
+function findVm(id) {
+    if (!ID_RE.test(id || '')) throw new ApiError('NOT_FOUND', 'no such VM', 404);
+    const vm = registry().vms.find(v => v.id === id);
+    if (!vm) throw new ApiError('NOT_FOUND', 'no such VM', 404);
+    return vm;
+}
+
+// ── talking to a VM's agent ─────────────────────────────────────────────
+function agentRequest(vm, method, p, body, timeoutMs) {
+    let timer;
+    const deadline = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new ApiError('TIMEOUT', 'the VM did not answer in time', 504)), timeoutMs + 500);
+    });
+    return Promise.race([agentRequestInner(vm, method, p, body, timeoutMs), deadline]).finally(() => clearTimeout(timer));
+}
+
+function agentRequestInner(vm, method, p, body, timeoutMs) {
+    return resolveTarget(vm.host).then(addr => new Promise((resolve, reject) => {
+        const data = body ? Buffer.from(JSON.stringify(body)) : null;
+        const hostHeader = (net.isIPv6(vm.host) ? `[${vm.host}]` : vm.host) + ':' + vm.port;
+        const req = http.request({
+            host: addr, port: vm.port, method, path: p,
+            headers: Object.assign({ host: hostHeader, accept: 'application/json' },
+                data ? { 'content-type': 'application/json', 'content-length': data.length, 'x-vmdash': '1' } : {}),
+            timeout: timeoutMs,
+        }, res => {
+            const chunks = []; let size = 0;
+            res.on('data', c => {
+                size += c.length;
+                if (size > MAX_REPLY) { req.destroy(); reject(new ApiError('TOO_BIG', 'reply too large', 502)); return; }
+                chunks.push(c);
+            });
+            const dropped = () => reject(new ApiError('DOWN', 'the VM dropped the connection', 502));
+            res.on('aborted', dropped);
+            res.on('error', dropped);
+            res.on('close', () => { if (!res.complete) dropped(); });
+            res.on('end', () => {
+                let j = null;
+                try { j = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch (_) {}
+                if (res.statusCode >= 400 || !j) {
+                    const why = (j && j.error) || `agent answered ${res.statusCode}`;
+                    return reject(new ApiError(res.statusCode === 403 ? 'AGENT_REFUSED' : 'AGENT_ERROR', why, res.statusCode >= 400 && res.statusCode < 500 ? 400 : 502));
+                }
+                resolve(j);
+            });
+        });
+        req.on('timeout', () => req.destroy(new ApiError('TIMEOUT', 'the VM did not answer in time', 504)));
+        req.on('error', e => reject(e instanceof ApiError ? e : new ApiError('DOWN', `cannot reach the VM (${e.code || e.message})`, 502)));
+        if (data) req.write(data);
+        req.end();
+    }));
+}
+
+const pct = (used, total) => (total > 0 ? Math.round((used / total) * 1000) / 10 : null);
+
+// The status the sidebar shows, plus the reasons behind its colour.
+function summarize(vm, st) {
+    const memUsed = st.mem ? st.mem.total - st.mem.avail : 0;
+    const diskUsed = st.disk ? st.disk.total - st.disk.free : 0;
+    const hist = Array.isArray(st.hist) ? st.hist : [];
+    const last = hist[hist.length - 1] || {};
+    const units = Array.isArray(st.units) ? st.units : [];
+    const failed = units.filter(u => u.active === 'failed');
+    const sec = st.security || {};
+    const issues = [];
+    let level = 'ok';
+    const bump = (l, msg) => { issues.push(msg); if (l === 'bad' || (l === 'warn' && level === 'ok')) level = l; };
+    if (st.soa && st.soa.ping === false) bump('bad', 'SoA daemon is not answering');
+    if (failed.length) bump('bad', `${failed.length} service${failed.length > 1 ? 's' : ''} failed`);
+    if (sec.ufw && sec.ufw !== 'active') bump('bad', 'firewall is ' + sec.ufw);
+    if (sec.sshPassword && sec.sshPassword !== 'no') bump('bad', 'SSH password login is on');
+    const memP = pct(memUsed, st.mem && st.mem.total);
+    const diskP = pct(diskUsed, st.disk && st.disk.total);
+    if (memP != null && memP >= 90) bump(memP >= 96 ? 'bad' : 'warn', `memory ${memP}%`);
+    if (diskP != null && diskP >= 85) bump(diskP >= 95 ? 'bad' : 'warn', `disk ${diskP}%`);
+    if (st.rebootRequired) bump('warn', 'reboot needed for updates');
+    if (sec.security > 0) bump('warn', `${sec.security} security update${sec.security > 1 ? 's' : ''}`);
+    const monthly = vm.monthly != null ? vm.monthly : (st.plan && Number(st.plan.monthly)) || null;
+    return {
+        reachable: true, level, issues,
+        host: st.host || null, os: st.os || null, kernel: st.kernel || null,
+        uptime: st.uptime || 0, load: st.load || null, cpus: st.cpus || null,
+        cpu: typeof last.cpu === 'number' ? last.cpu : null,
+        mem: { used: memUsed, total: st.mem ? st.mem.total : 0, pct: memP },
+        disk: { used: diskUsed, total: st.disk ? st.disk.total : 0, pct: diskP },
+        net: { rx: last.rx || 0, tx: last.tx || 0 },
+        agents: (st.agents || []).map(a => ({ pid: a.pid, kind: a.kind, rss: a.rss, cwd: a.cwd })),
+        soa: st.soa || null,
+        units: { total: units.length, failed: failed.map(u => u.unit) },
+        tailscale: st.tailscale ? { state: st.tailscale.state, ip: st.tailscale.ip, name: st.tailscale.name } : null,
+        plan: st.plan ? Object.assign({}, st.plan, { monthly }) : (monthly != null ? { monthly } : null),
+        born: st.born || null,
+        // The last ~5 min at the agent's 5 s cadence, for the sparklines.
+        spark: hist.slice(-60).map(h => [Math.round(h.cpu * 10) / 10, Math.round(h.mem * 10) / 10]),
+    };
+}
+
+function publicVm(vm) {
+    return { id: vm.id, name: vm.name, host: vm.host, port: vm.port, ssh: vm.ssh || null, monthly: vm.monthly != null ? vm.monthly : null };
+}
+
+let listCache = { t: 0, key: '', value: null, pending: null };
+let listGen = 0;
+
+async function listVms() {
+    const reg = registry();
+    const key = JSON.stringify(reg.vms);
+    if (listCache.value && listCache.key === key && Date.now() - listCache.t < LIST_CACHE_MS) return listCache.value;
+    if (listCache.pending && listCache.key === key) return listCache.pending;
+    listCache.key = key;
+    const gen = listGen;
+    listCache.pending = Promise.all(reg.vms.map(async vm => {
+        const t0 = Date.now();
+        try {
+            const st = await agentRequest(vm, 'GET', '/api/status', null, FETCH_TIMEOUT_MS);
+            return Object.assign(publicVm(vm), { status: summarize(vm, st), ms: Date.now() - t0 });
+        } catch (e) {
+            return Object.assign(publicVm(vm), { status: { reachable: false, level: 'down', error: e.message, code: e.code || 'DOWN' }, ms: Date.now() - t0 });
+        }
+    })).then(vms => {
+        const value = { ok: true, vms, at: Date.now() };
+        // A change made while this was in flight (invalidate) wins over it.
+        if (gen === listGen) listCache = { t: Date.now(), key, value, pending: null };
+        return value;
+    }, e => { if (gen === listGen) listCache.pending = null; throw e; });
+    return listCache.pending;
+}
+
+function invalidate() { listGen++; listCache = { t: 0, key: '', value: null, pending: null }; }
+
+// ── actions as jobs ─────────────────────────────────────────────────────
+// A restart can take the agent up to 60 s, longer than the proxy holds a
+// request, so an action answers within ACTION_WAIT_MS and otherwise hands back
+// a job id the panel polls.
+const jobs = new Map();
+function newJob(promise, meta) {
+    const now = Date.now();
+    for (const [id, j] of jobs) if (now - j.t > JOB_TTL_MS) jobs.delete(id);
+    while (jobs.size >= MAX_JOBS) jobs.delete(jobs.keys().next().value);
+    const id = crypto.randomBytes(9).toString('base64url');
+    const job = Object.assign({ id, t: now, done: false }, meta);
+    jobs.set(id, job);
+    promise.then(r => Object.assign(job, { done: true, exit: r.exit, output: r.output }),
+        e => Object.assign(job, { done: true, error: e.message || 'failed', status: e.status, code: e.code }));
+    return job;
+}
+function jobView(j) {
+    return { ok: true, job: j.id, done: j.done, action: j.action, unit: j.unit, exit: j.exit ?? null, output: j.output ?? '', error: j.error || null };
+}
+
+// ── handlers ────────────────────────────────────────────────────────────
+const handlers = [
+    ['GET', /^\/api\/health$/, () => ({ ok: true, version: VERSION, port: server.address().port })],
+    ['GET', /^\/api\/vms$/, () => listVms()],
+    ['GET', /^\/api\/vms\/([^/]+)$/, async (m) => {
+        const vm = findVm(m[1]);
+        const st = await agentRequest(vm, 'GET', '/api/status', null, FETCH_TIMEOUT_MS);
+        const s = summarize(vm, st);
+        return {
+            ok: true, vm: publicVm(vm), status: s,
+            units: (st.units || []).map(u => ({ unit: u.unit, kind: u.kind, active: u.active, sub: u.sub, result: u.result, restarts: u.restarts, since: u.since, last: u.last, next: u.next })),
+            peers: st.tailscale && Array.isArray(st.tailscale.peers) ? st.tailscale.peers.map(p => ({ name: p.name, os: p.os, online: !!p.online, ip: p.ip })) : [],
+            security: {
+                ufw: (st.security || {}).ufw || null, sshPassword: (st.security || {}).sshPassword || null,
+                sshRoot: (st.security || {}).sshRoot || null, updates: (st.security || {}).updates ?? null,
+                securityUpdates: (st.security || {}).security ?? null, rebootRequired: !!st.rebootRequired,
+            },
+        };
+    }],
+    ['POST', /^\/api\/vms$/, (m, body) => {
+        const reg = registry();
+        if (reg.vms.length >= MAX_VMS) throw new ApiError('FULL', `at most ${MAX_VMS} VMs`);
+        const vm = cleanVm(body);
+        if (reg.vms.some(v => v.host === vm.host && v.port === vm.port)) throw new ApiError('DUPLICATE', 'that VM is already in the list', 409);
+        vm.id = slug(vm.name, reg.vms);
+        reg.vms.push(vm);
+        writeRegistry(reg); invalidate();
+        log('added', vm.id, vm.host + ':' + vm.port);
+        return { ok: true, vm: publicVm(vm) };
+    }],
+    ['POST', /^\/api\/vms\/([^/]+)\/update$/, (m, body) => {
+        const reg = registry();
+        const i = reg.vms.findIndex(v => v.id === m[1]);
+        if (i < 0 || !ID_RE.test(m[1])) throw new ApiError('NOT_FOUND', 'no such VM', 404);
+        const vm = cleanVm(body, reg.vms[i]);
+        if (reg.vms.some((v, j) => j !== i && v.host === vm.host && v.port === vm.port)) throw new ApiError('DUPLICATE', 'that VM is already in the list', 409);
+        reg.vms[i] = vm;
+        writeRegistry(reg); invalidate();
+        return { ok: true, vm: publicVm(vm) };
+    }],
+    ['POST', /^\/api\/vms\/([^/]+)\/remove$/, (m) => {
+        const reg = registry();
+        const i = reg.vms.findIndex(v => v.id === m[1]);
+        if (i < 0 || !ID_RE.test(m[1])) throw new ApiError('NOT_FOUND', 'no such VM', 404);
+        const [gone] = reg.vms.splice(i, 1);
+        writeRegistry(reg); invalidate();
+        log('removed', gone.id);
+        return { ok: true };
+    }],
+    ['POST', /^\/api\/vms\/([^/]+)\/action$/, async (m, body) => {
+        const vm = findVm(m[1]);
+        const action = body && body.action;
+        const unit = body && body.unit;
+        if (action !== 'logs' && action !== 'restart') throw new ApiError('BAD_ACTION', 'action must be logs or restart');
+        if (typeof unit !== 'string' || !UNIT_RE.test(unit)) throw new ApiError('BAD_UNIT', 'not a Son of Anton unit');
+        if (action === 'restart' && !unit.endsWith('.service')) throw new ApiError('BAD_UNIT', 'only services can be restarted');
+        log('action', vm.id, action, unit);
+        const run = agentRequest(vm, 'POST', '/api/action/' + action, { unit }, ACTION_TIMEOUT_MS)
+            .then(r => {
+                if (action === 'restart') invalidate();
+                return { exit: typeof r.exit === 'number' ? r.exit : null, output: typeof r.output === 'string' ? r.output : '' };
+            });
+        const job = newJob(run, { vm: vm.id, action, unit });
+        const settled = await Promise.race([run.then(() => true, () => true), new Promise(r => setTimeout(() => r(false), ACTION_WAIT_MS))]);
+        if (!settled) return Object.assign(jobView(job), { pending: true });
+        // A fast failure (agent refused, VM down) is an error reply, as before.
+        if (job.error) { jobs.delete(job.id); throw new ApiError(job.code || 'AGENT_ERROR', job.error, job.status || 502); }
+        return jobView(job);
+    }],
+    ['GET', /^\/api\/jobs\/([A-Za-z0-9_-]{6,32})$/, (m) => {
+        const j = jobs.get(m[1]);
+        if (!j) throw new ApiError('NOT_FOUND', 'no such job (they expire after 10 minutes)', 404);
+        return jobView(j);
+    }],
+];
+
+// ── http plumbing (same gate as soa-code) ───────────────────────────────
+function send(res, status, body) {
+    const b = Buffer.from(JSON.stringify(body));
+    res.writeHead(status, {
+        'content-type': 'application/json; charset=utf-8',
+        'content-length': b.length,
+        'cache-control': 'no-store',
+        'x-content-type-options': 'nosniff',
+    });
+    res.end(b);
+}
+
+function readBody(req) {
+    return new Promise((resolve, reject) => {
+        const chunks = []; let size = 0;
+        req.on('data', c => {
+            size += c.length;
+            if (size > MAX_BODY) { reject(new ApiError('TOO_BIG', 'body too large', 413)); req.destroy(); return; }
+            chunks.push(c);
+        });
+        req.on('end', () => {
+            if (!size) return resolve(null);
+            const text = Buffer.concat(chunks).toString('utf8');
+            try { resolve(JSON.parse(text)); } catch (_) { reject(new ApiError('BAD_JSON', 'invalid JSON body')); }
+        });
+        req.on('error', reject);
+    });
+}
+
+function hostAllowed(host, port) {
+    return host === `127.0.0.1:${port}` || host === `localhost:${port}`;
+}
+
+const MY_NAME = os.hostname().toLowerCase().replace(/\.local$/, '');
+const SAFE_SITES = new Set(['s0a.app', 'www.s0a.app', 'localhost', MY_NAME, MY_NAME + '.local']);
+function tunnelHosts() {
+    const out = [];
+    for (const f of ['tunnel.json', 'channels.json', 'tunnel-config.json', 'doors.json']) {
+        let j; try { j = JSON.parse(fs.readFileSync(path.join(STATE_DIR, f), 'utf8')); } catch (_) { continue; }
+        const urls = [];
+        for (const k of ['url', 'userUrl', 'publicUrl', 'domain', 'hostname']) if (typeof j[k] === 'string' && j[k]) urls.push(j[k]);
+        if (Array.isArray(j.doors)) for (const d of j.doors) if (d && typeof d.url === 'string') urls.push(d.url);
+        for (const s of urls) {
+            try { out.push(new URL(/^[a-z]+:\/\//i.test(s) ? s : 'https://' + s).hostname.toLowerCase()); } catch (_) {}
+        }
+    }
+    return out;
+}
+function originAllowed(origin) {
+    if (origin === undefined) return true;
+    let u; try { u = new URL(origin); } catch (_) { return false; }
+    if (u.protocol === 'capacitor:' || u.protocol === 'ionic:') return u.hostname === 'localhost';
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+    const extra = [process.env.SOA_VMS_ORIGINS, process.env.SOA_WEB_ALLOWED_ORIGINS].join(',').split(',').map(s => s.trim()).filter(Boolean);
+    if (extra.includes(u.origin)) return true;
+    const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (net.isIP(host) || SAFE_SITES.has(host)) return true;
+    return tunnelHosts().includes(host);
+}
+
+const server = http.createServer({ requestTimeout: 30000, headersTimeout: 15000 }, async (req, res) => {
+    const port = server.address().port;
+    if (!hostAllowed(req.headers.host, port)) return send(res, 403, { ok: false, error: 'bad host', code: 'BAD_HOST' });
+    let url;
+    try { url = new URL(req.url, `http://${HOST}:${port}`); } catch (_) { return send(res, 400, { ok: false, error: 'bad url', code: 'BAD_REQUEST' }); }
+    if (!url.pathname.startsWith('/api/')) return send(res, 404, { ok: false, error: 'not found', code: 'NOT_FOUND' });
+    if (req.headers['x-soa-vms'] !== '1') return send(res, 403, { ok: false, error: 'missing x-soa-vms header', code: 'NO_HEADER' });
+    if (!originAllowed(req.headers.origin)) return send(res, 403, { ok: false, error: 'origin not allowed (add it to SOA_VMS_ORIGINS)', code: 'BAD_ORIGIN' });
+    let m = null;
+    const hit = handlers.find(([method, re]) => method === req.method && (m = re.exec(url.pathname)));
+    if (!hit) {
+        const known = handlers.some(([, re]) => re.test(url.pathname));
+        return send(res, known ? 405 : 404, { ok: false, error: known ? 'method not allowed' : 'not found', code: known ? 'BAD_METHOD' : 'NOT_FOUND' });
+    }
+    try {
+        const body = req.method === 'POST' ? await readBody(req) : null;
+        send(res, 200, await hit[2](m, body));
+    } catch (e) {
+        if (e instanceof ApiError) return send(res, e.status, { ok: false, error: e.message, code: e.code });
+        log('error', req.method, url.pathname, e && e.message);
+        send(res, 500, { ok: false, error: 'internal error', code: 'INTERNAL' });
+    }
+});
+
+server.on('error', e => { log('listen failed:', e.message); process.exit(1); });
+server.listen(PORT, HOST, () => {
+    const n = registry().vms.length;
+    log(`soa-vms on http://${HOST}:${server.address().port} vms=${n} registry=${REG_FILE}`);
+});
+
+for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { server.close(); process.exit(0); });

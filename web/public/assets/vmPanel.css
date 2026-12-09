@@ -1,0 +1,80 @@
+/* vmPanel — the sidebar's VMs section. Uses the SoA theme tokens only, so
+   every theme and the MINIMAL UI language re-tint it with no forks. */
+.vm-widget .widget-body { gap: 6px; }
+.vm-widget[hidden] { display: none !important; }
+.vm-panel { display: flex; flex-direction: column; gap: 6px; font: 10px/1.4 var(--font-mono); color: var(--soa-fg); }
+.vm-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-height: 18px; }
+.vm-sum { color: var(--soa-accent-dim); letter-spacing: .08em; }
+.vm-list { display: flex; flex-direction: column; gap: 6px; }
+
+.vm-card { border: 1px solid var(--soa-line-soft); background: rgba(var(--soa-accent-rgb), .025); padding: 6px 7px; display: flex; flex-direction: column; gap: 4px; }
+.vm-card.lvl-warn { border-color: color-mix(in srgb, var(--soa-yellow) 45%, transparent); }
+.vm-card.lvl-bad, .vm-card.lvl-down { border-color: color-mix(in srgb, var(--soa-red) 45%, transparent); }
+.vm-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.vm-name { font-weight: 600; color: var(--soa-accent-bright); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }
+.vm-meta { color: var(--soa-accent-dim); white-space: nowrap; }
+
+.vm-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--soa-accent-dim); }
+.vm-dot.ok { background: var(--soa-green); box-shadow: 0 0 5px var(--soa-green); }
+.vm-dot.warn { background: var(--soa-yellow); box-shadow: 0 0 5px var(--soa-yellow); }
+.vm-dot.bad, .vm-dot.down { background: var(--soa-red); box-shadow: 0 0 5px var(--soa-red); }
+.vm-dot.idle { background: transparent; border: 1px solid var(--soa-accent-dim); }
+.vm-dot.sm { width: 5px; height: 5px; box-shadow: none; }
+
+.vm-meter { display: grid; grid-template-columns: 30px 60px 1fr 38px; align-items: center; gap: 5px; }
+.vm-meter-k { color: var(--soa-accent-dim); letter-spacing: .12em; font-size: 9px; }
+.vm-meter:not(:has(.vm-spark)) { grid-template-columns: 30px 1fr 38px; }
+.vm-meter-bar { height: 4px; background: var(--soa-line-soft); overflow: hidden; }
+.vm-meter-bar i { display: block; height: 100%; background: var(--soa-accent); transition: width .5s ease; }
+.vm-meter.warn .vm-meter-bar i { background: var(--soa-yellow); }
+.vm-meter.bad .vm-meter-bar i { background: var(--soa-red); }
+.vm-meter-v { text-align: right; font-variant-numeric: tabular-nums; }
+.vm-spark { width: 60px; height: 14px; }
+.vm-spark polyline { fill: none; stroke: var(--soa-accent); stroke-width: 1; vector-effect: non-scaling-stroke; }
+.vm-spark.mem polyline { stroke: var(--soa-green); }
+
+.vm-line { color: var(--soa-accent-dim); overflow-wrap: anywhere; }
+.vm-issues { overflow-wrap: anywhere; }
+.vm-issues.warn { color: var(--soa-yellow); }
+.vm-issues.bad, .vm-err { color: var(--soa-red); }
+.vm-hint { color: var(--soa-accent-dim); font-size: 9px; overflow-wrap: anywhere; }
+
+.vm-actions { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 2px; }
+.vm-btn { font: 9px/1 var(--font-mono); letter-spacing: .14em; padding: 5px 7px; min-height: 22px; border: 1px solid var(--soa-accent); background: rgba(var(--soa-accent-rgb), .1); color: var(--soa-accent-bright); cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; }
+.vm-btn.ghost { border-color: var(--soa-line); background: transparent; color: var(--soa-accent); }
+.vm-btn:hover { background: rgba(var(--soa-accent-rgb), .18); }
+.vm-btn:disabled { opacity: .5; cursor: default; }
+.vm-btn:focus-visible, .vm-mini:focus-visible, .vm-in:focus-visible { outline: 2px solid var(--soa-accent); outline-offset: 1px; }
+.vm-mini { font: 9px/1 var(--font-mono); letter-spacing: .08em; padding: 3px 5px; min-height: 18px; border: 1px solid var(--soa-line); background: transparent; color: var(--soa-accent); cursor: pointer; }
+.vm-mini:hover { background: rgba(var(--soa-accent-rgb), .12); }
+.vm-mini.armed, .vm-btn.armed { border-color: var(--soa-orange); color: var(--soa-orange); }
+.vm-mini.danger { color: var(--soa-red); border-color: color-mix(in srgb, var(--soa-red) 40%, transparent); }
+
+.vm-add { display: flex; flex-direction: column; gap: 4px; padding: 6px; border: 1px dashed var(--soa-line); }
+.vm-add[hidden] { display: none; }
+.vm-row { display: flex; gap: 4px; align-items: center; }
+.vm-in { font: 10px/1.2 var(--font-mono); padding: 5px 6px; background: rgba(var(--soa-bg-panel-rgb), .8); border: 1px solid var(--soa-line); color: var(--soa-fg); min-width: 0; width: 100%; box-sizing: border-box; }
+.vm-in.short { width: 64px; flex: none; }
+
+.vm-detail { display: flex; flex-direction: column; gap: 3px; border-top: 1px solid var(--soa-line-soft); padding-top: 5px; margin-top: 2px; }
+.vm-sub { color: var(--soa-accent-dim); letter-spacing: .22em; font-size: 8px; margin-top: 4px; }
+.vm-kv { display: flex; flex-direction: column; color: var(--soa-fg); }
+.vm-kv span:empty { display: none; }
+.vm-flags { display: flex; flex-wrap: wrap; gap: 3px 8px; }
+.vm-flag.ok { color: var(--soa-green); }
+.vm-flag.bad { color: var(--soa-red); }
+.vm-flag.idle { color: var(--soa-accent-dim); }
+.vm-agent { display: grid; grid-template-columns: auto 1fr auto; gap: 6px; align-items: center; }
+.vm-tag { font-size: 8px; letter-spacing: .12em; padding: 1px 4px; border: 1px solid var(--soa-line); text-transform: uppercase; }
+.vm-tag.claude { color: var(--soa-orange); border-color: color-mix(in srgb, var(--soa-orange) 40%, transparent); }
+.vm-tag.codex { color: var(--soa-green); border-color: color-mix(in srgb, var(--soa-green) 40%, transparent); }
+.vm-cwd { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.vm-rss { color: var(--soa-accent-dim); font-variant-numeric: tabular-nums; }
+.vm-unit { display: flex; align-items: center; gap: 5px; }
+.vm-unit-n { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vm-out { border: 1px solid var(--soa-line); margin-top: 4px; }
+.vm-out-h { display: flex; justify-content: space-between; align-items: center; padding: 2px 4px; color: var(--soa-accent-dim); border-bottom: 1px solid var(--soa-line-soft); }
+.vm-pre { margin: 0; padding: 4px; max-height: 180px; overflow: auto; font: 9px/1.35 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; color: var(--soa-fg); }
+.vm-foot { display: flex; flex-direction: column; gap: 4px; margin-top: 6px; align-items: flex-start; }
+/* iOS zooms the page when a field under 16px takes focus. */
+@media (pointer: coarse) { .vm-in { font-size: 16px; } }
