@@ -258,6 +258,35 @@ also passes `-c check_for_update_on_startup=false`: the update prompt defaults t
 Codex tabs persist their id via the identity sweep once they run
 `codex resume <uuid>`. Tests: `codexSessions.test.js`, `resumeIdentity.test.js`.
 
+### Usage limits: automatic resume + prompt replay (Claude AND Codex)
+
+The supervisor parses BOTH agents' limit banners — Claude Code's
+`You've hit your session limit · resets 9pm (…)` (also `resets Sep 4, 6pm` /
+`resets in 2h 15m`) and Codex CLI's `You've hit your usage limit … or try again
+at Sep 30th, 2026 3:09 AM.` (wraps mid-sentence; parsed across the wrap) — and,
+with `autoResume` on (default in `manager.json`), arms a one-shot **timer at
+reset + 2 min**. Everything typed into the tab while it is limited (the TUI
+rejects those prompts) is captured through the PTY input hook and **replayed in
+order** when the timer fires, so the user's queued asks are not lost; with
+nothing queued it types `continue`. The queue is persisted on the schedule
+(survives a restart) and shows as `QUEUED:n` in `list`. Guard against the trap
+that bit on 2026-09-01: the banner stays on screen after the reset, and
+re-parsing `resets 9pm` at 9:02pm reads as *tomorrow* — such a stale banner is
+ignored (no re-arm, no second `limited` event); a genuinely new limit (different
+reset time) re-arms normally. Control commands (`/usage-credits`, `/effort`,
+bare `continue`, …) are never replayed.
+
+**Claude vs Codex is a first-class distinction**: each tab carries
+`agent: claude|codex` (detected from what the TUI paints: `❯`/footer vs `›`/
+`gpt-… medium · cwd`; persisted in `tabs.json` so a restart relaunches the RIGHT
+agent via `codex resume <id>` instead of `claude --resume`). `list` flags Codex
+tabs `CODEX`; `continue`/`resume` build `codex resume --last` / `codex resume
+<id>` for them, `btw` becomes a plain aside and `clear` → `/new`. Claude-only
+slash commands are never sent to a Codex tab (they land as "Unrecognized
+command" noise). `spawn --agent codex` starts a Codex tab. The Codex idle
+composer is a `done` signal, so a parked Codex tab no longer reads as
+working/STUCK.
+
 ### Token-usage control — throttle, never stop
 
 The manager also keeps the fleet under Claude's usage limit so agents don't burn
