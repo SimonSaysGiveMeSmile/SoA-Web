@@ -71,10 +71,26 @@ rebuilt with by hand three times: pick the richest surviving list (tabs.json →
 lastgood → newest backup → the cwds inside scrollback.json), drop entries whose
 directory is gone, skip cwds that are **already open counting duplicates as a
 multiset** (three tabs on one repo must restore three tabs), open the rest, and
-resume each one's Claude conversation with a **distinct** recent session id so
-two agents never attach to the same transcript. The dashboard's Time Machine
-Restore button calls the same endpoint, and the endpoint is not
-entitlement-gated — recovering your own terminals is not premium fleet control.
+relaunch each tab's agent **exactly**: every tab persists `agent`
+(claude|codex), `sessionId` and `sessionCwd` (observed off the running process
+by a `ps` sweep, and stamped once more at shutdown), so a tab comes back as
+the same agent on the same thread, from the thread's own directory, with no
+`--continue` / `--last` fallback. Only a tab with no saved id gets a
+**distinct**, unclaimed recent session, so two agents never attach to the same
+transcript. The dashboard's Time Machine Restore button calls the same
+endpoint, and the endpoint is not entitlement-gated — recovering your own
+terminals is not premium fleet control.
+
+To check the result: `curl -s http://127.0.0.1:4010/api/fleet/audit` (loopback,
+no cookie needed, and it does not mint a session) returns the expected vs the
+running `{agent, sessionId}` for each tab, plus any thread that is live in two
+tabs (the daemon also logs a `fleet-audit:` line about 25 s after each restore).
+To fix what it flags: `curl -sX POST http://127.0.0.1:4010/api/fleet/repair -H
+'content-type: application/json' -H "x-soa-tab: $SOA_WEB_TAB" -d '{}'`
+(`{"dryRun":true}` to preview; the header spares your own tab) stops
+the wrong agent in each flagged tab and relaunches the exact one; it acts only
+on an exact expected id, never the manager tab. Details, the manual procedure
+and the upgrade path: `docs/fleet-recovery.md`.
 
 Two things that have caused a real loss, worth knowing:
 
@@ -598,10 +614,16 @@ Edit this repo (`~/Desktop/Hireal/soa-web`), then mirror changed files
 to the install dir (`~/.soa-web`) — that is the code the live daemon runs (it
 reads code only at startup). Static client files (`web/public/**`) take effect
 on reload (bump the SW `VERSION` in `web/public/m/sw.js`). Server changes
-(`server/src/**`) need a graceful restart: `kill -TERM <pid>` — read the pid
-from `~/.soa-web-local/daemon.lock` — (flushes scrollback/tabs) then
-`launchctl kickstart -k gui/$(id -u)/app.s0a.web.local`; tabs and tunnel
-re-adopt. The tunnel URL is persisted to `~/.soa-web-local/tunnel.json` (the
+(`server/src/**`) need a restart: run **`scripts/soa-restart`** (not a raw
+`kill`/`kickstart`). It snapshots each tab's agent + session id into
+`session-hints.json`, kickstarts the label (SIGTERM → the shutdown flush),
+waits for the new pid and the restore's audit, then `POST /api/fleet/repair`s
+any tab on the wrong agent or thread; exit 0 all ok, 2 mismatches left, 1 the
+restart failed, 3 restarted but no audit. `--dry-run` prints the snapshot only,
+`--no-repair` skips the repair. Run from a tab, it detaches and exits 0 at
+once: the real outcome is in `<state>/soa-restart.last.json` (log
+`<state>/logs/soa-restart.log`). Tabs
+and tunnel re-adopt. The tunnel URL is persisted to `~/.soa-web-local/tunnel.json` (the
 **state dir**, not `~/.soa-web`) and re-adopted across restarts, so it stays
 stable.
 
@@ -619,8 +641,19 @@ launchd jobs):
 2. `com.soa-web.watchdog-4010` — every 60s runs `scripts/soa-watchdog`: pings
    `:4010` and `kickstart -k`s `app.s0a.web.local` if it's **hung or down**
    (the case KeepAlive can't see). It is load-tolerant — it re-probes over
-   ~30s before acting, so a load-starved (not dead) daemon isn't restarted —
-   and runs with `SOA_WEB_MANAGE_TUNNEL=0` so it never touches the tunnel.
+   ~30-65s before acting (`SOA_WATCHDOG_PROBES`); while the HOST is
+   overloaded (load1 ≥ 4 × ncpu) it keeps waiting, up to
+   `SOA_WATCHDOG_LOADED_MAX_S` (180 s), as long as the daemon still gets CPU
+   (3 probes with no CPU progress = hung), so a load-starved (not dead)
+   daemon isn't restarted — and runs with
+   `SOA_WEB_MANAGE_TUNNEL=0` so it never touches the tunnel. Before it
+   SIGTERMs a hung daemon it runs `soa-restart --hints-only` (writes
+   `session-hints.json` from the process table, so the next boot resumes every
+   tab exactly even if the daemon never flushes), then gives it
+   `SOA_WATCHDOG_TERM_GRACE` (45 s, was 8) to save its tabs before
+   `kickstart -k`. Why: 2026-11-25 23:19, at load ~350 the daemon was
+   SIGKILLed 8 s after SIGTERM with no hints and 26 tabs came back guessed
+   (`~/.s0a-local/logs/incident-2026-11-25-fleet-lost-on-restart.md`).
 3. `com.soa-web.manager-watchdog-4010` — every 90s ensures a manager tab
    exists (resumes a wedged one, respawns it if missing).
 4. `com.soa-web.channels` — every 60s owns/heals the public tunnel
@@ -672,11 +705,25 @@ launchd jobs):
    Edge-triggered with a 30-min
    per-session cooldown (never spams), re-fires on a 2× escalation, resets on a
    new block. Correlates each Claude session → tab (`#N title`) via `/api/tabs`.
-   Delivers via `soa-notify` (ntfy OS push) + in-app CHAT. Read-only over
+   Delivers via `soa-notify` (ntfy OS push) + in-app CHAT, as ONE digest push
+   (top `SOA_USAGE_DIGEST_TOP`=3 sessions, then "+k more"), at most one per
+   `SOA_USAGE_DIGEST_GAP` s (600); alerts held by the gap, left unnamed, or
+   deferred by the push budget stay due for the next digest. Read-only over
    loopback — never touches the daemon/tabs/agents; **no restart needed**.
    Thresholds env-tunable (`SOA_USAGE_BLOCK_COST`/`_TODAY_COST`/`_BURN_COST`/
    `_COOLDOWN`). The dashboard TOP SESSIONS widget flags the same sessions with a
-   ⚠ red row. Log: `~/.soa-web/logs/usage-alert.log`.
+   ⚠ red row. Log: `$SOA_WEB_STATE_DIR/logs/usage-alert.log` — on the live
+   install `~/.s0a-local/state/logs/usage-alert.log` (its launchd stdout/err stay
+   in `~/.s0a-local/logs/`; legacy `~/.soa-web/logs/` only when the env is unset,
+   and stops updating after the deploy; soa-usage-throttle likewise).
+   **Shared push budget:** `soa-notify` allows `SOA_NOTIFY_BUDGET` (4) pushes per
+   `SOA_NOTIFY_BUDGET_WINDOW` s (600) across every SoA script, and on an ntfy 429
+   opens a breaker (Retry-After, else 5 → 15 → 30 min) that `soa-doors` honours
+   too. A held-back push exits **75** and callers log "push deferred (rate
+   limited)" and retry later (soa-health re-queues it, soa-version-nag skips its
+   SEEN stamp); the `--also-msg` CHAT copy still goes out. The budget fails open
+   (a corrupt state file is dropped), and a network error gives its slot back. State:
+   `$SOA_WEB_STATE_DIR/.push-budget.json`.
 8. `com.soa-web.fleet-loop` — a PERSISTENT daemon (KeepAlive, not a timer) running
    `scripts/soa-fleet-loop`: blocks on `soa-sessions watch` (≈0 CPU between events)
    and reacts the INSTANT a session changes state — the always-on complement to the
