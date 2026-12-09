@@ -8,7 +8,7 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 async function main() {
     const recovering = process.env.RECOVER === '1';
-    const stateDir = process.env.TEST_STATE_DIR || '/Users/test/.soa-web-test/desktop-stream-state';
+    const stateDir = process.env.TEST_STATE_DIR || path.join(require('node:os').homedir(), '.soa-web-test/desktop-stream-state');
     let cookie = '', query = '';
     if (recovering) {
         const saved = JSON.parse(fs.readFileSync(path.join(stateDir, 'session.json'), 'utf8'));
