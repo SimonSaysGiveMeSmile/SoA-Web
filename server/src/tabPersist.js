@@ -46,10 +46,12 @@ const MIN_HEALTHY_TABS = 2;
 const MAX_TAB_BACKUPS = 12;
 const ROTATE_MS = 5 * 60 * 1000;
 
-// Cap per-tab scrollback at 128 KiB on disk. The in-memory ring is 256 KiB —
-// halve it on disk so a session with 30 tabs doesn't push 8 MB of JSON every
-// flush. The most recent bytes are what's useful for context anyway.
-const MAX_SCROLLBACK_PER_TAB = 128 * 1024;
+// Cap per-tab scrollback at 256 KiB on disk so a session with 20-30 tabs
+// pushes a few MB of JSON per flush, not tens. Since 2026-09-29 the bytes are
+// the RENDERED history (tabHistory.js) — text that had scrolled off, not the
+// TUI's repaint churn — so the cap now holds roughly the last 1,500–2,000
+// rows of what the user could actually see.
+const MAX_SCROLLBACK_PER_TAB = 256 * 1024;
 
 let _saveTimer = null;
 const DEBOUNCE_MS = 500;
@@ -66,7 +68,49 @@ const DEBOUNCE_MS = 500;
 const SHRINK_GUARD_MS = () => parseInt(process.env.SOA_WEB_TAB_SHRINK_GUARD_MS || String(10 * 60 * 1000), 10);
 const _bootAt = Date.now();
 let _userCloses = 0;
-function noteUserClose() { _userCloses++; }
+function noteUserClose() { _userCloses++; _pendingCloses++; }
+// Closes whose shell has not exited yet: the next exits are those closes, not
+// the fleet dying, and must not count toward a mass exit.
+let _pendingCloses = 0;
+
+// MASS-EXIT / SHUTDOWN GUARD (2026-11-16 incident: a restart loop shed the
+// fleet 30 → 29 → 25 → 24 across ~60 restarts). launchd's SIGTERM hits the
+// whole process group, so the tab shells die alongside the daemon; each PTY
+// exit removes its tab and fires the debounced save, which then persisted the
+// survivors. The early-boot shrink guard never fired: the shrink was neither
+// early nor below half. The rule now: a tab lost to a shell dying is only
+// persisted when it dies ALONE. Once shutdown begins, or several shells exit
+// within MASS_EXIT_WINDOW_MS, any write that would drop tabs (beyond the
+// user's explicit closes) is refused until things settle.
+const MASS_EXIT_WINDOW_MS = 5000;
+const MASS_EXIT_THRESHOLD = 3;
+const MASS_EXIT_HOLD_MS = 60 * 1000;
+let _shuttingDown = false;
+let _exitTimes = [];
+let _massExitUntil = 0;
+let _closesAtHold = 0;
+function noteShellExit(now = Date.now()) {
+    if (_pendingCloses > 0) { _pendingCloses--; return; }   // the user closed it
+    _exitTimes = _exitTimes.filter(t => now - t < MASS_EXIT_WINDOW_MS);
+    _exitTimes.push(now);
+    if (_exitTimes.length >= MASS_EXIT_THRESHOLD) {
+        if (now >= _massExitUntil) _closesAtHold = _userCloses;
+        _massExitUntil = now + MASS_EXIT_HOLD_MS;
+    }
+}
+function beginShutdown() {
+    if (!_shuttingDown) _closesAtHold = _userCloses;
+    _shuttingDown = true;
+}
+function _massShrinkRefused(kind, priorCount, nextCount, now = Date.now()) {
+    if (nextCount >= priorCount) return false;
+    const holding = _shuttingDown || now < _massExitUntil;
+    if (!holding) return false;
+    // Closes the user made around/during the hold are still honoured.
+    if (priorCount - nextCount <= _userCloses - _closesAtHold) return false;
+    console.log(`tabPersist: refused ${kind} shrink ${priorCount} → ${nextCount} (${_shuttingDown ? 'shutting down' : 'mass shell exit'}) — tabs lost to a dying daemon are not user intent`);
+    return true;
+}
 
 // Shutdown freeze. shutdown() flushes the fleet, THEN kills every PTY; each
 // PTY exit fires onTabsChange → save() of a shrinking list, and the debounced
@@ -283,7 +327,8 @@ function _writeMetaSync(tabMgr) {
         {
             const prior = load();
             if (prior && Array.isArray(prior.tabs) && prior.tabs.length > 0 && !prior.closedByUser
-                && _shrinkRefused('tabs.json', prior.tabs.length, tabs.length)) {
+                && (_shrinkRefused('tabs.json', prior.tabs.length, tabs.length)
+                    || _massShrinkRefused('tabs.json', prior.tabs.length, tabs.length))) {
                 return;
             }
         }
@@ -312,6 +357,18 @@ function _writeMetaSync(tabMgr) {
             const prior = load();
             if (prior && prior.recoveredFrom) {
                 console.log(`tabPersist: refused close-all tombstone over a ${prior.recoveredFrom}-recovered tabs.json (transient empty post-recovery)`);
+                return;
+            }
+            // A close-all is only real if the user actually closed tabs. An empty
+            // list with ZERO observed closes is a teardown artifact — shutdown()
+            // flushes via persistableSession(), which can resolve to a session
+            // holding no tabs, and that write used to be tombstoned as intent.
+            // The tombstone then defeated BOTH self-heal paths on the next boot
+            // (reconcile noops on closedByUser; the fleet-restore watchdog logs
+            // `ok` and skips) — the 2026-09-24 collapse: live=1 lastgood=28.
+            // _userCloses is the same counter the shrink guard already trusts.
+            if (_userCloses === 0) {
+                console.log(`tabPersist: refused close-all tombstone over ${prior && prior.tabs ? prior.tabs.length : 0} saved tab(s) (empty list, 0 user closes — teardown artifact, not intent)`);
                 return;
             }
             data.closedByUser = true;
@@ -431,7 +488,9 @@ function _writeScrollbackSync(tabMgr) {
         for (const id of tabMgr.order) {
             const tab = tabMgr.tabs.get(id);
             if (!tab) continue;
-            let snap = tab.scrollback ? tab.scrollback.snapshot() : '';
+            let snap = typeof tab.persistSnapshot === 'function'
+                ? tab.persistSnapshot(MAX_SCROLLBACK_PER_TAB)
+                : (tab.scrollback ? tab.scrollback.snapshot() : '');
             if (snap.length > MAX_SCROLLBACK_PER_TAB) {
                 snap = snap.slice(snap.length - MAX_SCROLLBACK_PER_TAB);
             }
@@ -547,9 +606,16 @@ module.exports = {
     liveCwdCounts, liveTabs, planRestore, identityOf, renamedFromScrollback, isAutoTitle, userNamed,
     load, loadScrollback, loadLastGood, loadSession, saveSession,
     save, saveImmediate, saveAll, reconcileTabsFromScrollback,
-    noteUserClose, freeze, isFrozen,
+    noteUserClose, noteShellExit, beginShutdown, freeze, isFrozen,
     STATE_FILE, SCROLLBACK_FILE, SESSION_FILE,
     // test hook: reset the per-process "have we seen tabs" latch
     _resetLiveTabsSeen: () => { _liveTabsSeen = false; },
-    _resetForTest: () => { _liveTabsSeen = false; _frozen = false; _userCloses = 0; },
+    // test hook: reset the explicit-user-close counter (gates the tombstone)
+    _resetUserCloses: () => { _userCloses = 0; },
+    // test hook: clear the mass-exit / shutdown hold
+    _resetMassExit: () => { _shuttingDown = false; _exitTimes = []; _massExitUntil = 0; _closesAtHold = 0; _pendingCloses = 0; },
+    _resetForTest: () => {
+        _liveTabsSeen = false; _frozen = false; _userCloses = 0;
+        _shuttingDown = false; _exitTimes = []; _massExitUntil = 0; _closesAtHold = 0; _pendingCloses = 0;
+    },
 };

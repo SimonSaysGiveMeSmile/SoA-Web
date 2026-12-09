@@ -1,0 +1,606 @@
+#!/usr/bin/env node
+/**
+ * soa-permissions — a read-only view of every permission Son of Anton holds or
+ * relies on that cannot be read from the daemon's own API: which supervisor
+ * jobs are loaded, how the agents are allowed to act without asking, which
+ * sibling services a paired device can reach through /preview/<port>/, whether
+ * the tunnel door is fixed, and whether push notifications are configured.
+ * The dashboard's PERMISSIONS panel and the phone's ⋯ → Permissions sheet read
+ * it through the daemon's authed /preview/6086/ proxy.
+ *
+ * A loopback-only service (default 127.0.0.1:6086). No daemon restart, no
+ * sudo, no new permission. It has NO mutating route: every control in the
+ * panel goes through a daemon endpoint that already exists, so this service
+ * needs no action token.
+ *
+ * Read-only sources (each with a 2 s timeout; a failure becomes null plus an
+ * errors[] entry naming the source, never a failed response):
+ *   launchctl print gui/<uid>/<label>        state, pid, last exit code
+ *   launchctl print-disabled gui/<uid>       the disabled overrides
+ *   plutil -extract EnvironmentVariables …   WHITELISTED flags only (see FLAG_KEYS)
+ *   ~/.claude/settings.json                  permission mode + rule COUNTS only
+ *   ~/.codex/config.toml                     top-level approval_policy / sandbox_mode only
+ *   <state>/notify.json                      configured? provider, server host (never the topic)
+ *   <state>/tunnel-config.json, ~/.cloudflared/config.yml   fixed door? provider (never a host or token)
+ *   GET 127.0.0.1:<port>/health              sibling services: up/down + a few named fields
+ *
+ * What never leaves this process: pairing or unlock tokens, the ntfy topic,
+ * OAuth credentials, allow/deny rule strings, tunnel hostnames, domains or
+ * authtokens, and any plist environment value outside FLAG_KEYS. buildPayload()
+ * copies named fields into a fresh object and redactPayload() then rebuilds the
+ * result from a fixed schema and scrubs every string against the secrets it
+ * saw, so a new field cannot leak by accident.
+ *
+ * HTTP API (JSON; GET and HEAD only, anything else is 405):
+ *     GET  /health        liveness, direct loopback only (no proxy headers)
+ *     GET  /permissions   the payload (cached 10 s; ?fresh=1 skips the cache)
+ *     GET  /              a small read-only debug page
+ *
+ * Auth: the same request guard as soa-health — a loopback peer, a loopback Host
+ * for this port (DNS-rebinding guard), and a cross-site request only from the
+ * public front end through a forwarding proxy (see viaTrustedProxy()). No CORS
+ * headers are sent; the daemon in front answers CORS for its own origins.
+ *
+ * CLI: soa-permissions [serve] | status [--json] | doctor
+ *
+ * Env: SOA_PERMS_PORT (6086), SOA_WEB_STATE_DIR, SOA_PERMS_LOG,
+ *      SOA_PERMS_ALLOWED_ORIGINS (extra cross-site front ends, comma list),
+ *      SOA_PERMS_CACHE_MS (10000).
+ *
+ * Docs: docs/soa-permissions.md. Tests: server/test/permissionsService.test.js.
+ */
+'use strict';
+
+const http = require('node:http');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { execFile } = require('node:child_process');
+
+const VERSION = '1.0.0';
+const env = process.env;
+const HOME = os.homedir();
+const PORT = clampInt(env.SOA_PERMS_PORT, 6086, 1, 65535);
+const HOST = '127.0.0.1';
+const STATE_DIR = env.SOA_WEB_STATE_DIR || path.join(HOME, '.soa-web-local');
+const LOG_FILE = env.SOA_PERMS_LOG || path.join(STATE_DIR, 'logs', 'permissions.log');
+const CACHE_MS = clampInt(env.SOA_PERMS_CACHE_MS, 10000, 0, 600000);
+const SOURCE_TIMEOUT_MS = 2000;
+// Front ends that may call this service cross-site — ONLY through the daemon's
+// authenticated /preview/<port>/ proxy (see guardReason), as with soa-health.
+const CROSS_SITE_ORIGINS = new Set(['https://www.s0a.app', 'https://s0a.app',
+    ...String(env.SOA_PERMS_ALLOWED_ORIGINS || '').split(',').map((x) => x.trim().replace(/\/+$/, '')).filter(Boolean)]);
+
+// The daemon's always-on supervisors (mirrors server/src/automations.js
+// SUPERVISOR_LABELS; a test keeps the two in step) plus the other jobs a
+// permission row reads. The retired :7332 jobs (com.soa-web.watchdog,
+// com.soa-web.manager-watchdog, com.soa-web.server) are never listed.
+const SUPERVISOR_LABELS = [
+    'com.soa-web.watchdog-4010', 'com.soa-web.manager-watchdog-4010', 'com.soa-web.channels',
+    'com.soa-web.heartbeat', 'com.soa-web.nudge-stale-4010',
+    'com.soa-web.usage-alert', 'com.soa-web.usage-throttle', 'com.soa-web.fleet-loop',
+];
+const EXTRA_LABELS = ['com.soa-web.fleet-restore-4010', 'com.soa-web.selfupdate', 'com.soa-web.permissions', 'app.s0a.usage-quota'];
+const RETIRED_LABELS = new Set(['com.soa-web.watchdog', 'com.soa-web.manager-watchdog', 'com.soa-web.server']);
+const ALL_LABELS = [...SUPERVISOR_LABELS, ...EXTRA_LABELS];
+// The only plist environment keys whose values may leave this process.
+const FLAG_KEYS = ['SOA_FLEETLOOP_COMPACT', 'SOA_FLEETLOOP_ENABLE', 'SOA_THROTTLE_WEEKLY', 'SOA_THROTTLE_EFFORT_ENABLE',
+    'SOA_UPDATE_ENABLE', 'SOA_FLEET_RESTORE_ENABLE', 'SOA_QUOTA_OAUTH', 'SOA_QUOTA_CLAUDE_SESSION', 'SOA_USAGE_WEEK_ALERT'];
+// Sibling loopback services a paired device can reach through /preview/<port>/.
+// Only up/down (and the few fields named in remoteFrom / healthFrom) is kept.
+const SERVICES = [
+    { port: 6081, name: 'Mac control', label: 'com.soa-web.desktop-remote', path: '/health' },
+    { port: 6082, name: 'Dictation', label: 'com.soa-web.dictate', path: '/health' },
+    { port: 6083, name: 'MCP server', label: null, path: '/health' },
+    { port: 6084, name: 'System health', label: 'com.soa-web.health', path: '/health' },
+    { port: 6085, name: 'Artifact library', label: 'com.soa-web.artifacts', path: '/health' },
+    { port: 4011, name: 'Usage quota', label: 'app.s0a.usage-quota', path: '/api/usage-quota' },
+];
+const CLAUDE_MODES = new Set(['default', 'acceptEdits', 'plan', 'auto', 'bypassPermissions', 'dontAsk']);
+const SAFE_WORD = /^[A-Za-z0-9_.-]*$/;
+// Plist environment keys whose values are treated as secrets by the scrubber.
+const SECRET_KEY = /KEY|TOKEN|SECRET|TOPIC|PASS|AUTH|CRED|COOKIE|SESSION_ID/i;
+
+function clampInt(v, d, lo, hi) { const n = parseInt(v, 10); return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : d; }
+function log(...a) {
+    const line = new Date().toISOString() + ' ' + a.map((x) => (typeof x === 'string' ? x : JSON.stringify(x))).join(' ') + '\n';
+    try { fs.mkdirSync(path.dirname(LOG_FILE), { recursive: true }); fs.appendFileSync(LOG_FILE, line); } catch (_) { process.stderr.write(line); }
+}
+const word = (v, max = 32) => (typeof v === 'string' && v.length <= max && SAFE_WORD.test(v) ? v : null);
+// An error → a short code for errors[] (never a message: messages carry paths).
+function errCode(e) {
+    const c = e && (e.code != null ? String(e.code) : (e.killed ? 'ETIMEDOUT' : ''));
+    return c && /^[A-Za-z0-9 _.:-]{1,24}$/.test(c) ? c : 'error';
+}
+const hostOf = (v) => { try { const h = new URL(String(v)).host; return /^[A-Za-z0-9.:[\]-]{1,80}$/.test(h) ? h : null; } catch (_) { return null; } };
+
+// ── pure parsers (exported for tests) ────────────────────────────────────
+
+// `launchctl print gui/<uid>/<label>`. Only the service's own top-level lines
+// (one tab deep) are read: nested blocks repeat `state =` for their endpoints.
+// The output also lists the job's environment — it is never kept.
+function parseLaunchctlPrint(out, code = 0) {
+    const s = String(out || '');
+    if (code !== 0 || /Could not find service/i.test(s) || !/=\s*\{/.test(s)) return { found: false, loaded: false, running: false, pid: null, lastExit: null };
+    let state = null, pid = null, lastExit = null;
+    for (const line of s.split('\n')) {
+        const m = /^\t([a-z][a-z ]*?) = (.*)$/.exec(line);
+        if (!m) continue;
+        const [, k, v] = m;
+        if (k === 'state' && state == null) state = v.trim();
+        else if (k === 'pid' && pid == null) { const n = parseInt(v, 10); pid = n > 0 ? n : null; }
+        else if (k === 'last exit code' && lastExit == null) { const n = /^-?\d+/.exec(v.trim()); lastExit = n ? parseInt(n[0], 10) : null; }
+    }
+    return { found: true, loaded: true, running: state === 'running' || pid != null, pid, lastExit };
+}
+// `launchctl print-disabled gui/<uid>` → Map(label → disabled?)
+function parsePrintDisabled(out) {
+    const map = new Map();
+    for (const line of String(out || '').split('\n')) {
+        const m = /^\s*"([^"]+)"\s*=>\s*(enabled|disabled|true|false)\s*$/.exec(line);
+        if (m) map.set(m[1], m[2] === 'disabled' || m[2] === 'true');
+    }
+    return map;
+}
+// A plist's EnvironmentVariables (already parsed) → the whitelisted flags only.
+function pickFlags(envObj) {
+    const out = {};
+    if (!envObj || typeof envObj !== 'object' || Array.isArray(envObj)) return out;
+    for (const k of FLAG_KEYS) {
+        if (!Object.prototype.hasOwnProperty.call(envObj, k)) continue;
+        const v = word(String(envObj[k]), 16);
+        if (v != null) out[k] = v;
+    }
+    return out;
+}
+// ~/.claude/settings.json → the permission mode and the rule COUNTS. Rule
+// strings, hooks, env, apiKeyHelper and every other key are dropped here.
+function parseClaudeSettings(text) {
+    const d = JSON.parse(String(text));
+    if (!d || typeof d !== 'object') throw Object.assign(new Error('not an object'), { code: 'EBADJSON' });
+    const p = d.permissions && typeof d.permissions === 'object' ? d.permissions : {};
+    const count = (v) => (Array.isArray(v) ? v.length : 0);
+    const mode = typeof p.defaultMode === 'string' && CLAUDE_MODES.has(p.defaultMode) ? p.defaultMode : (p.defaultMode == null ? 'default' : 'other');
+    return { mode, allow: count(p.allow), deny: count(p.deny), ask: count(p.ask), skipDangerousPrompt: d.skipDangerousModePermissionPrompt === true };
+}
+// ~/.codex/config.toml → top-level approval_policy / sandbox_mode only (a
+// value under a [table] such as [profiles.x] is not the default).
+function parseCodexConfig(text) {
+    const out = { approvalPolicy: null, sandboxMode: null };
+    for (const raw of String(text || '').split('\n')) {
+        const line = raw.trim();
+        if (/^\[/.test(line)) break;
+        let m = /^approval_policy\s*=\s*["']([a-z-]+)["']/.exec(line);
+        if (m && out.approvalPolicy == null) out.approvalPolicy = word(m[1]);
+        m = /^sandbox_mode\s*=\s*["']([a-z-]+)["']/.exec(line);
+        if (m && out.sandboxMode == null) out.sandboxMode = word(m[1]);
+    }
+    return out;
+}
+// <state>/notify.json → configured?, provider, server host. Never the topic.
+function parseNotify(text, envTopic = '') {
+    let d = {};
+    if (text != null) { d = JSON.parse(String(text)); if (!d || typeof d !== 'object') d = {}; }
+    let serverHost = null;
+    if (typeof d.server === 'string' && d.server) serverHost = hostOf(d.server);
+    const configured = !!(d.topic || envTopic);
+    return { configured, provider: configured ? (word(d.provider) || 'ntfy') : null, serverHost: configured ? (serverHost || (d.server ? null : 'ntfy.sh')) : null };
+}
+// The tunnel door: <state>/tunnel-config.json (soa-tunnel-setup) first, else a
+// cloudflared named-tunnel config (soa-named-tunnel-setup). Only the provider
+// and whether a fixed door is set survive — never a hostname, domain or token.
+function parseTunnelDoor(configText, cloudflaredText) {
+    if (configText != null) {
+        let d = {};
+        try { d = JSON.parse(String(configText)) || {}; } catch (_) { d = {}; }
+        const provider = word(d.provider) && /^(ngrok|cloudflare)$/.test(d.provider) ? d.provider : null;
+        const enabled = d.enabled !== false && d.disabled !== true;
+        const hasDoor = !!(d.domain || d.hostname || d.host || d.url);
+        if (provider && enabled && hasDoor) return { fixed: true, provider, source: 'tunnel-config' };
+        if (provider || hasDoor) return { fixed: false, provider, source: 'tunnel-config' };
+    }
+    if (cloudflaredText != null && /^\s*-?\s*hostname\s*:\s*\S+/m.test(String(cloudflaredText))) return { fixed: true, provider: 'cloudflare', source: 'cloudflared' };
+    return { fixed: false, provider: null, source: null };
+}
+// 6081 /health → the input path, capture state and the last capture error.
+function remoteFrom(h) {
+    if (!h || typeof h !== 'object') return null;
+    const input = h.input && typeof h.input === 'object' ? h.input : {};
+    const e = h.captureError || (h.video && h.video.error) || h.lastError || null;
+    return {
+        input: { path: word(input.path), reason: word(input.reason, 48) || '' },
+        capturing: h.capturing === true,
+        frames: Number(h.frames) > 0 ? 1 : 0,
+        captureError: typeof e === 'string' && e ? e.slice(0, 120) : null,
+    };
+}
+// 6084 /health → enabled + mode.
+function healthFrom(h) {
+    if (!h || typeof h !== 'object') return null;
+    return { enabled: h.enabled === true, mode: h.mode === 'auto' ? 'auto' : (h.mode === 'notify' ? 'notify' : null) };
+}
+// One supervisor row → a status chip state and an optional caption key.
+function supervisorStatus(row) {
+    if (!row) return { status: 'off', caption: 'not installed' };
+    if (!row.loaded) return { status: 'off', caption: row.disabled ? 'disabled' : (row.installed ? 'not loaded' : 'not installed') };
+    if (row.lastExit != null && row.lastExit !== 0) return { status: 'attention', caption: 'last run failed' };
+    if (row.label === 'com.soa-web.nudge-stale-4010') return { status: 'attention', caption: 'decides for you' };
+    return { status: 'on', caption: null };
+}
+// The rows other fields are derived from.
+function deriveStatus(supervisors) {
+    const by = new Map((supervisors || []).map((r) => [r.label, r]));
+    const q = by.get('app.s0a.usage-quota');
+    const su = by.get('com.soa-web.selfupdate');
+    return {
+        quota: { oauthPoll: !q || !q.installed ? 'unknown' : (q.flags && q.flags.SOA_QUOTA_OAUTH === '0' ? 'off' : 'on') },
+        selfUpdate: { installed: !!(su && su.installed), loaded: !!(su && su.loaded),
+            enabled: !!(su && su.loaded && !su.disabled && !(su.flags && su.flags.SOA_UPDATE_ENABLE === '0')) },
+    };
+}
+
+// ── redaction ────────────────────────────────────────────────────────────
+// Shapes that are never legitimate in this payload, whatever field holds them.
+const SECRET_SHAPES = [/sk-[A-Za-z0-9_-]{6,}/, /gh[pousr]_[A-Za-z0-9]{8,}/, /xox[abprs]-[A-Za-z0-9-]{6,}/, /eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}/,
+    /AKIA[0-9A-Z]{12,}/, /-----BEGIN [A-Z ]*PRIVATE KEY/];
+// Strings this file itself defines (labels, names, states, captions). An exact
+// match passes the scrubber untouched: printing a constant reveals nothing, and
+// a short secret that happens to be a substring of one (a topic of "soa-web",
+// say) must not blank every job label the panel keys its rows by.
+const KNOWN_STRINGS = new Set([VERSION, ...ALL_LABELS, ...SERVICES.flatMap((s) => [s.name, s.label]), ...CLAUDE_MODES, 'other',
+    'on', 'off', 'attention', 'unknown', 'not installed', 'not loaded', 'disabled', 'last run failed', 'decides for you',
+    'ntfy', 'ntfy.sh', 'ngrok', 'cloudflare', 'tunnel-config', 'cloudflared', 'notify', 'auto', 'direct', 'sarea'].filter(Boolean));
+function scrubString(s, secrets) {
+    if (typeof s !== 'string') return s;
+    if (KNOWN_STRINGS.has(s)) return s;
+    for (const sec of secrets) if (sec && s.includes(sec)) return '[redacted]';
+    for (const re of SECRET_SHAPES) if (re.test(s)) return '[redacted]';
+    return s;
+}
+// Rebuild the payload from the fixed schema (unknown keys are dropped) and scrub
+// every string against the secret values the build saw plus SECRET_SHAPES.
+function redactPayload(p, secrets = []) {
+    const sec = secrets.filter((x) => typeof x === 'string' && x.length >= 4);   // callers decide what counts
+    const S = (v) => (v == null ? null : scrubString(String(v), sec));
+    const B = (v) => v === true;
+    const N = (v) => (Number.isFinite(v) ? v : null);
+    const o = (v) => (v && typeof v === 'object' ? v : null);
+    const flags = (f) => { const out = {}; for (const k of FLAG_KEYS) if (f && typeof f[k] === 'string') { const v = S(f[k]); if (v && SAFE_WORD.test(v)) out[k] = v; } return out; };
+    const r = o(p.remote), h = o(p.health), td = o(p.tunnelDoor), c = o(p.claude), cx = o(p.codex), n = o(p.notify), q = o(p.quota), su = o(p.selfUpdate);
+    return {
+        ok: B(p.ok), version: S(p.version), generatedAt: N(p.generatedAt),
+        viewer: { proxied: B(p.viewer && p.viewer.proxied) },
+        services: Array.isArray(p.services) ? p.services.map((x) => ({ port: N(x.port), name: S(x.name), label: S(x.label), up: B(x.up) })) : null,
+        remote: r && { input: { path: S(r.input && r.input.path), reason: S(r.input && r.input.reason) || '' }, capturing: B(r.capturing), frames: N(r.frames) || 0, captureError: S(r.captureError) },
+        health: h && { enabled: B(h.enabled), mode: S(h.mode) },
+        tunnelDoor: td && { fixed: B(td.fixed), provider: S(td.provider), source: S(td.source) },
+        claude: c && { mode: S(c.mode), allow: N(c.allow) || 0, deny: N(c.deny) || 0, ask: N(c.ask) || 0, skipDangerousPrompt: B(c.skipDangerousPrompt) },
+        codex: cx && { approvalPolicy: S(cx.approvalPolicy), sandboxMode: S(cx.sandboxMode) },
+        supervisors: Array.isArray(p.supervisors) ? p.supervisors.filter((x) => x && !RETIRED_LABELS.has(x.label)).map((x) => ({
+            label: S(x.label), installed: B(x.installed), loaded: B(x.loaded), running: B(x.running), disabled: B(x.disabled),
+            lastExit: N(x.lastExit), flags: flags(x.flags), status: S(x.status), caption: S(x.caption) })) : null,
+        notify: n && { configured: B(n.configured), provider: S(n.provider), serverHost: S(n.serverHost) },
+        quota: q && { oauthPoll: S(q.oauthPoll) },
+        selfUpdate: su && { installed: B(su.installed), loaded: B(su.loaded), enabled: B(su.enabled) },
+        errors: Array.isArray(p.errors) ? p.errors.map((e) => ({ source: S(e.source), error: S(e.error) })) : [],
+    };
+}
+
+// ── building the payload ─────────────────────────────────────────────────
+function withTimeout(promise, ms, what) {
+    let t;
+    return Promise.race([promise, new Promise((_, rej) => { t = setTimeout(() => rej(Object.assign(new Error(`${what} timed out`), { code: 'ETIMEDOUT' })), ms); })])
+        .finally(() => clearTimeout(t));
+}
+// Real dependencies. fsLike.readFile(p) → string (throws ENOENT etc.);
+// execLike(cmd, args) → Promise<{ code, stdout }>; httpGet(url) → Promise<{ status, json }>.
+const realFs = {
+    readFile: (p) => fs.readFileSync(p, 'utf8'),
+    exists: (p) => fs.existsSync(p),
+};
+function realExec(cmd, args) {
+    return new Promise((resolve) => {
+        execFile(cmd, args, { timeout: SOURCE_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024, env: { PATH: '/usr/bin:/bin:/usr/sbin:/sbin' } }, (err, stdout, stderr) => {
+            const code = err ? (typeof err.code === 'number' ? err.code : 1) : 0;
+            resolve({ code, stdout: String(stdout || '') + (code ? String(stderr || '') : ''), error: err && typeof err.code !== 'number' ? errCode(err) : null });
+        });
+    });
+}
+function realHttpGet(url, { wantJson = true, maxBytes = 1 << 20 } = {}) {
+    return new Promise((resolve, reject) => {
+        const u = new URL(url);
+        const req = http.get({ host: u.hostname, port: u.port, path: u.pathname + u.search, timeout: SOURCE_TIMEOUT_MS,
+            headers: { host: `${u.hostname}:${u.port}`, accept: 'application/json' } }, (res) => {
+            if (!wantJson) { res.resume(); return resolve({ status: res.statusCode, json: null }); }
+            let b = '', n = 0;
+            res.setEncoding('utf8');
+            res.on('data', (d) => { n += d.length; if (n > maxBytes) req.destroy(Object.assign(new Error('too large'), { code: 'ETOOBIG' })); else b += d; });
+            res.on('end', () => { let j = null; try { j = JSON.parse(b); } catch (_) {} resolve({ status: res.statusCode, json: j }); });
+        });
+        req.on('timeout', () => req.destroy(Object.assign(new Error('timeout'), { code: 'ETIMEDOUT' })));
+        req.on('error', reject);
+    });
+}
+
+async function buildPayload(fsLike = realFs, execLike = realExec, opts = {}) {
+    const home = opts.home || HOME;
+    const stateDir = opts.stateDir || STATE_DIR;
+    const uid = opts.uid != null ? opts.uid : (process.getuid ? process.getuid() : 501);
+    const httpGet = opts.httpGet || realHttpGet;
+    const timeout = opts.timeoutMs || SOURCE_TIMEOUT_MS;
+    const envTopic = opts.envTopic != null ? opts.envTopic : (env.SOA_NOTIFY_TOPIC || '');
+    const errors = [];
+    const secrets = [];            // values seen in sensitive fields: scrubbed from the result
+    const secret = (v, min = 4) => { if (typeof v === 'string' && v.length >= min) secrets.push(v); };
+    const fail = (source, e) => { errors.push({ source, error: errCode(e) }); return null; };
+    const read = (p) => { try { return fsLike.readFile(p); } catch (e) { if (e && e.code === 'ENOENT') return null; throw e; } };
+    const domain = `gui/${uid}`;
+    const agents = path.join(home, 'Library', 'LaunchAgents');
+
+    const out = { ok: true, version: VERSION, generatedAt: opts.now || Date.now(), viewer: { proxied: !!opts.proxied } };
+
+    // Sibling services: up/down only, plus the two bodies the rows need.
+    const bodies = {};
+    out.services = await Promise.all(SERVICES.map(async (s) => {
+        try {
+            const r = await withTimeout(httpGet(`http://127.0.0.1:${s.port}${s.path}`, { wantJson: s.port === 6081 || s.port === 6084 }), timeout, `port ${s.port}`);
+            const up = r.status >= 200 && r.status < 300;
+            if (up) bodies[s.port] = r.json;
+            else errors.push({ source: `service:${s.port}`, error: `http ${Number(r.status) || 0}` });
+            return { port: s.port, name: s.name, label: s.label, up };
+        } catch (e) { errors.push({ source: `service:${s.port}`, error: 'down' }); return { port: s.port, name: s.name, label: s.label, up: false }; }
+    }));
+    out.remote = bodies[6081] ? remoteFrom(bodies[6081]) : null;
+    out.health = bodies[6084] ? healthFrom(bodies[6084]) : null;
+
+    // Tunnel door: provider + fixed? only.
+    try {
+        const cfg = read(path.join(stateDir, 'tunnel-config.json'));
+        let cf = null;
+        try { cf = read(path.join(home, '.cloudflared', 'config.yml')); } catch (_) {}
+        if (cfg) { try { const d = JSON.parse(cfg); for (const k of ['domain', 'hostname', 'host', 'url', 'authtoken', 'token']) secret(d[k]); } catch (_) {} }
+        if (cf) for (const m of String(cf).matchAll(/^\s*-?\s*hostname\s*:\s*["']?([^\s"']+)/gm)) secret(m[1]);
+        out.tunnelDoor = parseTunnelDoor(cfg, cf);
+    } catch (e) { out.tunnelDoor = fail('tunnel-config', e); }
+
+    // Claude Code: mode + counts. Rule strings are fed to the scrubber, never kept.
+    try {
+        const txt = read(path.join(home, '.claude', 'settings.json'));
+        if (txt == null) out.claude = fail('claude', { code: 'ENOENT' });
+        else {
+            out.claude = parseClaudeSettings(txt);
+            try { const p = JSON.parse(txt).permissions || {}; for (const k of ['allow', 'deny', 'ask']) if (Array.isArray(p[k])) for (const r of p[k]) secret(r, 8); } catch (_) {}   // short rules are bare tool names
+        }
+    } catch (e) { out.claude = fail('claude', e.code ? e : { code: 'EBADJSON' }); }
+
+    // Codex: top-level keys only.
+    try {
+        const txt = read(path.join(home, '.codex', 'config.toml'));
+        out.codex = txt == null ? fail('codex', { code: 'ENOENT' }) : parseCodexConfig(txt);
+    } catch (e) { out.codex = fail('codex', e); }
+
+    // Push notifications: never the topic.
+    try {
+        const txt = read(path.join(stateDir, 'notify.json'));
+        if (txt) { try { const d = JSON.parse(txt); secret(d.topic); } catch (_) {} }
+        secret(envTopic);
+        out.notify = parseNotify(txt, envTopic);
+    } catch (e) { out.notify = fail('notify', e.code ? e : { code: 'EBADJSON' }); }
+
+    // launchd: one print-disabled, then one print + one plutil per label.
+    let disabled = new Map();
+    try {
+        const r = await withTimeout(execLike('launchctl', ['print-disabled', domain]), timeout, 'print-disabled');
+        if (r.code === 0) disabled = parsePrintDisabled(r.stdout);
+        else fail('launchctl print-disabled', { code: `exit ${r.code}` });
+    } catch (e) { fail('launchctl print-disabled', e); }
+    out.supervisors = await Promise.all(ALL_LABELS.map(async (label) => {
+        const plist = path.join(agents, `${label}.plist`);
+        let installed = false;
+        try { installed = !!fsLike.exists(plist); } catch (_) {}
+        let st = { found: false, loaded: false, running: false, pid: null, lastExit: null };
+        try {
+            const r = await withTimeout(execLike('launchctl', ['print', `${domain}/${label}`]), timeout, label);
+            if (r.error) fail(`launchctl ${label}`, { code: r.error });
+            else st = parseLaunchctlPrint(r.stdout, r.code);
+        } catch (e) { fail(`launchctl ${label}`, e); }
+        let flags = {};
+        if (installed) {
+            try {
+                const r = await withTimeout(execLike('plutil', ['-extract', 'EnvironmentVariables', 'json', '-o', '-', plist]), timeout, `plutil ${label}`);
+                if (r.code === 0) {
+                    let envObj = {};
+                    try { envObj = JSON.parse(r.stdout); } catch (_) {}
+                    if (envObj && typeof envObj === 'object') for (const [k, v] of Object.entries(envObj)) if (!FLAG_KEYS.includes(k) && SECRET_KEY.test(k)) secret(v);
+                    flags = pickFlags(envObj);
+                }
+            } catch (e) { fail(`plutil ${label}`, e); }
+        }
+        const row = { label, installed, loaded: st.loaded, running: st.running, disabled: disabled.get(label) === true, lastExit: st.lastExit, flags };
+        return Object.assign(row, supervisorStatus(row));
+    }));
+    Object.assign(out, deriveStatus(out.supervisors));
+    out.errors = errors;
+    return redactPayload(out, secrets);
+}
+
+// ── HTTP ─────────────────────────────────────────────────────────────────
+const PROXY_HEADER = /^(?:x-forwarded-.*|x-real-ip|forwarded|via|cf-.*|x-soa-.*|true-client-ip|x-client-ip|x-original-.*)$/i;
+function isProxied(req) { return Object.keys(req.headers).some((h) => PROXY_HEADER.test(h)); }
+// Pure guard (exported for tests). Returns a refusal reason or null.
+function guardReason(req, port) {
+    const ra = String(req.socket && req.socket.remoteAddress || '').replace(/^::ffff:/, '');
+    if (ra !== '127.0.0.1' && ra !== '::1') return 'non-loopback peer';
+    const h = String(req.headers.host || '').toLowerCase();
+    if (h !== `127.0.0.1:${port}` && h !== `localhost:${port}` && h !== `[::1]:${port}`) return 'bad host';
+    const sfs = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+    if (sfs === 'cross-site' || (sfs === 'same-site' && req.method !== 'GET')) {
+        if (!viaTrustedProxy(req)) return 'cross-site request';
+    }
+    return null;
+}
+// A cross-site request is accepted only when it names one of the public front
+// ends as its Origin AND arrived through a forwarding proxy (the daemon's
+// /preview proxy behind the tunnel adds x-forwarded-* / cf-*). A page in a
+// browser cannot forge Origin, and cannot add a forwarding header to a
+// request straight to this port without a CORS preflight, which this service
+// never answers — so a hostile site the Mac's own browser visits is still
+// refused. The daemon in front has already required the pairing token (and
+// the password unlock when one is set) and answers CORS only for its
+// allowlisted origins.
+// The forwarding header must be one the daemon itself reads as "an internet
+// caller" (sessionManager.isLocalRequest): with it the daemon's /preview gate
+// demanded the pairing token (+ unlock). A looser proxy header (via, cf-ray,
+// x-forwarded-proto…) can ride a loopback call the daemon exempts as local.
+const DAEMON_REMOTE_HEADERS = ['cf-connecting-ip', 'x-forwarded-for', 'x-real-ip', 'forwarded'];
+function viaTrustedProxy(req) {
+    const origin = String(req.headers.origin || '').replace(/\/+$/, '');
+    return !!origin && CROSS_SITE_ORIGINS.has(origin) && DAEMON_REMOTE_HEADERS.some((k) => req.headers[k]);
+}
+// The viewer is remote when the daemon would have treated it as an internet caller.
+function viewerProxied(req) { return DAEMON_REMOTE_HEADERS.some((k) => req.headers[k]); }
+
+function json(res, code, obj) { res.writeHead(code, { 'content-type': 'application/json', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' }); res.end(JSON.stringify(obj)); }
+function forbid(res, why) { log('403', why); res.writeHead(403, { 'content-type': 'text/plain', 'cache-control': 'no-store' }); res.end('forbidden\n'); }
+const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+function debugPage(p) {
+    return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer"><title>SoA permissions</title><style>
+body{font:14px/1.45 -apple-system,system-ui,sans-serif;background:#0b0f14;color:#d6e2ea;margin:0;padding:16px;max-width:820px}
+h1{font-size:18px;margin:0 0 8px}.m{opacity:.7}pre{background:#121922;border-radius:10px;padding:12px;overflow:auto;font-size:12px}</style></head><body>
+<h1>SoA permissions</h1><p class="m">Read-only. soa-permissions ${esc(VERSION)} · generated ${esc(new Date(p.generatedAt || 0).toISOString())}</p>
+<pre>${esc(JSON.stringify(p, null, 2))}</pre></body></html>`;
+}
+
+const svc = { startedAt: Date.now(), cache: null, cacheAt: 0, inflight: null, builds: 0 };
+// One build at a time; the cached copy is shared by local and proxied viewers,
+// so viewer.proxied is stamped per request on a shallow copy.
+async function cachedPayload(fresh = false) {
+    if (!fresh && svc.cache && Date.now() - svc.cacheAt < CACHE_MS) return svc.cache;
+    if (!svc.inflight) {
+        svc.inflight = buildPayload().then((p) => { svc.cache = p; svc.cacheAt = Date.now(); svc.builds++; return p; })
+            .finally(() => { svc.inflight = null; });
+    }
+    return svc.inflight;
+}
+function createServer(getPayload = cachedPayload) {
+    return http.createServer(async (req, res) => {
+        const why = guardReason(req, PORT);
+        if (why) { req.resume(); return forbid(res, why); }
+        if (req.method !== 'GET' && req.method !== 'HEAD') { req.resume(); res.writeHead(405, { allow: 'GET, HEAD', 'cache-control': 'no-store' }); return res.end(); }
+        let url; try { url = new URL(req.url, 'http://x'); } catch (_) { res.writeHead(400); return res.end(); }
+        const p = url.pathname.replace(/\/+$/, '') || '/';
+        try {
+            if (p === '/health') {
+                if (isProxied(req)) return forbid(res, 'proxied /health');
+                return json(res, 200, { ok: true, service: 'soa-permissions', version: VERSION, uptimeSec: Math.round((Date.now() - svc.startedAt) / 1000), builds: svc.builds });
+            }
+            if (p === '/permissions') {
+                const payload = await getPayload(url.searchParams.get('fresh') === '1');
+                return json(res, 200, Object.assign({}, payload, { viewer: { proxied: viewerProxied(req) } }));
+            }
+            if (p === '/') {
+                const payload = await getPayload(false);
+                res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' });
+                return res.end(debugPage(Object.assign({}, payload, { viewer: { proxied: viewerProxied(req) } })));
+            }
+            res.writeHead(404, { 'content-type': 'text/plain' }); return res.end('not found');
+        } catch (e) { log('request failed', e && e.message); if (!res.headersSent) json(res, 500, { error: 'internal' }); }
+    });
+}
+
+function serve() {
+    const server = createServer();
+    server.on('error', (e) => { log('listen failed:', e.code || e.message); process.exit(1); });
+    server.listen(PORT, HOST, () => {
+        log(`soa-permissions ${VERSION} listening on ${HOST}:${PORT} (pid ${process.pid}, read-only)`);
+        cachedPayload(true).then((p) => log(`first build: ${p.supervisors ? p.supervisors.length : 0} jobs, ${p.errors.length} source errors`)).catch((e) => log('first build failed', e && e.message));
+    });
+    const stop = () => { log('soa-permissions stopping'); server.close(); setTimeout(() => process.exit(0), 200); };
+    process.on('SIGTERM', stop); process.on('SIGINT', stop);
+    process.on('uncaughtException', (e) => log('uncaught', e && e.message));
+    process.on('unhandledRejection', (e) => log('unhandled', e && e.message));
+}
+
+// ── CLI ──────────────────────────────────────────────────────────────────
+function api(method, p, headers = {}) {
+    return new Promise((resolve, reject) => {
+        const req = http.request({ host: HOST, port: PORT, method, path: p, timeout: 15000, headers: Object.assign({ host: `127.0.0.1:${PORT}` }, headers) }, (res) => {
+            let b = ''; res.on('data', (d) => (b += d)); res.on('end', () => { let j = null; try { j = JSON.parse(b); } catch (_) {} resolve({ status: res.statusCode, body: j, text: b }); });
+        });
+        req.on('error', reject); req.on('timeout', () => req.destroy(new Error('timeout')));
+        req.end();
+    });
+}
+const HELP = `soa-permissions — read-only permissions view (loopback service on 127.0.0.1:${PORT})
+
+  soa-permissions [serve]          run the service
+  soa-permissions status [--json]  what the panel would show (from the service, else built here)
+  soa-permissions doctor           check the port, the guard, the launchd job and the payload
+`;
+function fmtStatus(p) {
+    const out = [];
+    const on = (b) => (b ? 'on' : 'off');
+    out.push(`soa-permissions ${p.version} · ${new Date(p.generatedAt).toLocaleString()}`);
+    if (p.claude) out.push(`claude: mode ${p.claude.mode} · rules allow ${p.claude.allow} / deny ${p.claude.deny} / ask ${p.claude.ask}${p.claude.skipDangerousPrompt ? ' · skips the dangerous-mode prompt' : ''}`);
+    if (p.codex) out.push(`codex: approval_policy ${p.codex.approvalPolicy || '(not set)'} · sandbox_mode ${p.codex.sandboxMode || '(not set)'}`);
+    if (p.tunnelDoor) out.push(`tunnel door: ${p.tunnelDoor.fixed ? 'fixed' : 'rotating'}${p.tunnelDoor.provider ? ' (' + p.tunnelDoor.provider + ')' : ''}`);
+    if (p.notify) out.push(`push: ${p.notify.configured ? `${p.notify.provider} · ${p.notify.serverHost || '?'}` : 'not configured'}`);
+    if (p.health) out.push(`system health: monitor ${on(p.health.enabled)} · mode ${p.health.mode}`);
+    if (p.remote) out.push(`mac control: input ${p.remote.input.path || '?'}${p.remote.input.reason ? ' (' + p.remote.input.reason + ')' : ''} · capturing ${on(p.remote.capturing)}`);
+    out.push(`quota oauth poll: ${p.quota ? p.quota.oauthPoll : '?'} · self-update: ${p.selfUpdate ? on(p.selfUpdate.enabled) : '?'}`);
+    out.push('services:');
+    for (const s of p.services || []) out.push(`  ${String(s.port).padEnd(5)} ${s.up ? 'up  ' : 'down'}  ${s.name}`);
+    out.push('jobs:');
+    for (const s of p.supervisors || []) out.push(`  ${s.status.padEnd(9)} ${s.label.padEnd(36)} ${s.installed ? '' : 'not installed '}${s.loaded ? 'loaded' : 'not loaded'}${s.disabled ? ' disabled' : ''}${s.lastExit ? ' exit ' + s.lastExit : ''}${Object.keys(s.flags).length ? ' ' + Object.entries(s.flags).map(([k, v]) => k + '=' + v).join(' ') : ''}`);
+    if (p.errors.length) out.push('could not check: ' + p.errors.map((e) => `${e.source} (${e.error})`).join(', '));
+    return out.join('\n');
+}
+async function cli(argv) {
+    const [cmd, ...rest] = argv;
+    const asJson = rest.includes('--json');
+    switch (cmd) {
+        case 'status': {
+            let p = null;
+            try { const r = await api('GET', '/permissions'); if (r.status === 200) p = r.body; } catch (_) {}
+            if (!p) p = await buildPayload();
+            console.log(asJson ? JSON.stringify(p, null, 2) : fmtStatus(p));
+            return;
+        }
+        case 'doctor': {
+            const lines = [];
+            const ok = (b, what) => lines.push(`${b ? 'ok  ' : 'FAIL'} ${what}`);
+            let up = false;
+            try { const r = await api('GET', '/health'); up = r.status === 200 && r.body && r.body.ok; } catch (_) {}
+            ok(up, `service answers on ${HOST}:${PORT}`);
+            if (up) {
+                const post = await api('POST', '/permissions'); ok(post.status === 405, `POST is refused (${post.status})`);
+                const bad = await api('GET', '/permissions', { host: `evil:${PORT}` }); ok(bad.status === 403, `a foreign Host is refused (${bad.status})`);
+                const xs = await api('GET', '/permissions', { 'sec-fetch-site': 'cross-site', origin: 'https://evil.example' }); ok(xs.status === 403, `a cross-site page is refused (${xs.status})`);
+                const ph = await api('GET', '/health', { 'x-forwarded-for': '203.0.113.9' }); ok(ph.status === 403, `a proxied /health is refused (${ph.status})`);
+                const r = await api('GET', '/permissions');
+                ok(r.status === 200 && r.body && r.body.ok, 'payload builds');
+                ok(!SECRET_SHAPES.some((re) => re.test(r.text)) && !/"(topic|token|authtoken|pairToken|refresh_token)"/i.test(r.text), 'payload carries no secret-shaped value');
+            }
+            const st = await realExec('launchctl', ['print', `gui/${process.getuid()}/com.soa-web.permissions`]);
+            const job = parseLaunchctlPrint(st.stdout, st.code);
+            lines.push(`${job.loaded ? 'ok  ' : 'info'} launchd job com.soa-web.permissions ${job.loaded ? 'loaded' : 'not loaded (see deploy/launchd/com.soa-web.permissions.plist)'}`);
+            console.log(lines.join('\n'));
+            process.exit(lines.some((l) => l.startsWith('FAIL')) ? 1 : 0);
+            return;
+        }
+        default: process.stdout.write(HELP); process.exit(cmd === 'help' || cmd === '--help' || cmd === '-h' ? 0 : 2);
+    }
+}
+
+module.exports = {
+    VERSION, PORT, SUPERVISOR_LABELS, EXTRA_LABELS, RETIRED_LABELS, FLAG_KEYS, SERVICES, CROSS_SITE_ORIGINS, PROXY_HEADER, DAEMON_REMOTE_HEADERS, SECRET_SHAPES,
+    parseLaunchctlPrint, parsePrintDisabled, pickFlags, parseClaudeSettings, parseCodexConfig, parseNotify, parseTunnelDoor,
+    remoteFrom, healthFrom, supervisorStatus, deriveStatus, redactPayload, buildPayload, guardReason, viaTrustedProxy, viewerProxied, isProxied, createServer,
+};
+
+if (require.main === module) {
+    const a = process.argv.slice(2);
+    if (!a.length || a[0] === 'serve') serve();
+    else cli(a).catch((e) => { console.error(`soa-permissions: ${e.message}`); process.exit(1); });
+}

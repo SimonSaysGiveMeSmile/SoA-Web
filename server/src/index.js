@@ -47,6 +47,7 @@ const { streamBackgroundReplay } = require('./terminalReplay');
 const { TermBatcher } = require('./termBatch');
 const termGeometry = require('./termGeometry');
 const auth             = require('./auth');
+const clientAuth       = require('./clientAuth');
 const sysinfo          = require('./sysinfo');
 const claudeUsage      = require('./claudeUsage');
 const codexUsage       = require('./codexUsage');
@@ -54,6 +55,7 @@ const pairing          = require('./pairing');
 const tabPersist       = require('./tabPersist');
 const procMem          = require('./procMem');
 const contextCanvas    = require('./contextCanvas');
+const notesStore       = require('./notesStore');
 const tabApi           = require('./tabApi');
 const fleetRestore     = require('./fleetRestore');
 const sessionIdentity  = require('./sessionIdentity');
@@ -67,14 +69,17 @@ const preview          = require('./preview');
 const pasteImage       = require('./pasteImage');
 const tts              = require('./tts');
 const agentBrowser     = require('./agentBrowser');
+const { DesktopStream } = require('./desktopStream');
+const desktopStream    = new DesktopStream();
 const windowControl    = require('./windowControl');
 const sessionManager   = require('./sessionManager');
 const meetings         = require('./meetings');
 const tunnelGate       = require('./tunnelGate');
 const localHost        = require('./localHost');
-const voice            = require('./voice');
 const entitlements     = require('./entitlements');
 const userProfile      = require('./userProfile');
+const cloudAccount     = require('./cloudAccount');
+const voice            = require('./voice');
 const { dbg, agg }     = require('./debug');
 const { STATE_DIR, MODE } = require('./stateDir');
 const instanceLock     = require('./instanceLock');
@@ -180,6 +185,13 @@ try {
 // the first WS connect (see onWsConnect) so we don't spawn PTYs for a
 // session no one is actually visiting.
 const _persistedSession = tabPersist.loadSession();
+// Health checks and unauthenticated local API polls create empty cookie
+// sessions. They must not rotate the persisted primary token: paired phones
+// use that token to reconnect after a daemon restart.
+function savePrimarySessionIfNeeded(session) {
+    const saved = tabPersist.loadSession();
+    if (!saved || !sessions.get(saved.id)) tabPersist.saveSession({ id: session.id, token: session.token });
+}
 // Truth flag for "the saved fleet was actually rehydrated somewhere this
 // process". Boot-resume keys off THIS — not off "some session has tabs",
 // which a client's own fresh tab used to satisfy, cancelling rehydration.
@@ -233,6 +245,9 @@ app.use((req, res, next) => {
     if (!SESSION_TOKEN) return next();
     if (!req.path.startsWith('/api/')) return next();
     if (req.path === '/api/ping') return next();
+    // The password unlock is the entry point for opt-in password login.
+    // It validates the password itself and must work before a token exists.
+    if (req.path === '/api/pair/unlock') return next();
     // Loopback-trusted endpoints (/api/sessions, /api/tts) carry their OWN
     // tunnel-aware local-only gate and are driven by local CLIs (soa-sessions /
     // soa-msg) that don't know the session token. Exempt them ONLY for genuinely
@@ -305,6 +320,16 @@ function currentSession(req) {
 // every visitor gets a fresh session on first contact, then the signed cookie
 // keeps them on the same one across reloads.
 function requireAuthed(req, res, next) {
+    // Optional second factor, ahead of everything else. When a pairing password
+    // is set on this instance, a REMOTE caller must have unlocked this device
+    // once — holding the pairing token is no longer enough, which is the whole
+    // point (the token travels in a URL; the password does not). Local callers
+    // and an instance with no password set never reach the branch, so this is a
+    // no-op for every existing install. /api/pair/unlock and /api/ping are not
+    // wrapped in requireAuthed, so the door to get IN is never locked behind it.
+    if (!clientAuth.isUnlocked(req, { isLocal: sessionManager.isLocalRequest(req), signKey: SIGN_KEY })) {
+        return res.status(401).json({ ok: false, error: 'password required', passwordRequired: true });
+    }
     let s = currentSession(req);
     // Sliding expiry: re-issue a cookie older than a day so an active browser
     // never crosses the hard Max-Age. Crossing it silently re-provisions the
@@ -338,7 +363,7 @@ function requireAuthed(req, res, next) {
         s = sessions.create();
         const token = auth.issue(s.token, SIGN_KEY);
         res.setHeader('Set-Cookie', auth.makeCookie(token, { secure: SECURE_COOKIE, crossSite: CROSS_SITE }));
-        tabPersist.saveSession({ id: s.id, token: s.token });
+        savePrimarySessionIfNeeded(s);
     }
     req.session = s;
     s.touch();
@@ -350,8 +375,24 @@ app.get('/api/ping', (req, res) => {
     // Remote callers now need the per-session pairing token too, so advertise
     // tokenRequired to a tunnel visitor with no token — the mobile client shows
     // "re-scan the QR" instead of looping on a doomed tokenless /ws upgrade.
-    const remoteNeedsPair = !tunnelGate.httpMayProvision({ isLocal: sessionManager.isLocalRequest(req), openTunnel: OPEN_TUNNEL, sessionTokenMode: !!SESSION_TOKEN });
-    res.json({ ok: true, name: 'soa-web', protocol: 1, tokenRequired: !!SESSION_TOKEN || remoteNeedsPair });
+    const isLocal = sessionManager.isLocalRequest(req);
+    const remoteNeedsPair = !tunnelGate.httpMayProvision({ isLocal, openTunnel: OPEN_TUNNEL, sessionTokenMode: !!SESSION_TOKEN });
+    res.json({
+        ok: true, name: 'soa-web', protocol: 1,
+        tokenRequired: !!SESSION_TOKEN || remoteNeedsPair,
+        // How the client knows to draw the password prompt BEFORE it burns a
+        // WS upgrade that would only be 401'd. False once this device has
+        // unlocked, so a returning phone goes straight back to the terminal.
+        passwordRequired: !clientAuth.isUnlocked(req, { isLocal, signKey: SIGN_KEY }),
+        // Login mode: the password alone can fetch the pairing token, so a client
+        // with no token can offer "connect with password" instead of "re-scan".
+        passwordLogin: clientAuth.loginEnabled(),
+        // The optional account layer's PUBLIC half (project URL + anon key — the
+        // anon key is public by design; RLS is the boundary). The phone caches
+        // it so that, with the tunnel dead and this endpoint unreachable, it
+        // can still sign in and look this desktop's new door up.
+        cloud: cloudAccount.instance.publicConfig() || undefined,
+    });
 });
 
 app.get('/api/me', requireAuthed, (req, res) => {
@@ -478,6 +519,7 @@ sysinfo.mount(app, requireAuthed);
 contextCanvas.mount(app, requireAuthed);
 claudeUsage.mount(app, requireAuthed);
 codexUsage.mount(app, requireAuthed);
+notesStore.mount(app, requireAuthed);
 
 // Manual daemon restart from the ⋯ MORE menu (authed — the paired user can fire
 // it from their phone over the tunnel). Graceful: launchd `kickstart -k` sends
@@ -522,6 +564,73 @@ app.post('/api/daemon/restart', requireAuthed, (req, res) => {
         setTimeout(() => { try { shutdown(0); } catch (_) { process.exit(0); } }, 4000).unref();
     }, 200);
 });
+// ── Pairing password ────────────────────────────────────────────────────
+// The password that a remote client must enter once per device before its
+// pairing token is honoured. Set from the desktop's MOBILE LINK widget.
+//
+// /api/pair/unlock is deliberately NOT behind requireAuthed: it is the door
+// you knock on when you are locked out, so gating it behind the lock it opens
+// would be a deadlock. It reveals nothing — a wrong password returns the same
+// shape as a right one minus the token, and repeated guesses are throttled
+// per-IP inside clientAuth.
+app.post('/api/pair/unlock', (req, res) => {
+    const ip = (req.socket && req.socket.remoteAddress) || 'unknown';
+    const r = clientAuth.attempt((req.body && req.body.password) || '', { ip, signKey: SIGN_KEY });
+    if (!r.ok) return res.status(401).json({ ok: false, error: r.error, retryAfter: r.retryAfter });
+    // Both carriers: the cookie covers same-origin fetches, the token in the
+    // body covers the WS upgrade and any context where the browser dropped the
+    // cookie (an iOS PWA on a tunnel origin is the usual suspect).
+    res.setHeader('Set-Cookie', clientAuth.makeCookie(r.token, { secure: SECURE_COOKIE, crossSite: CROSS_SITE }));
+    const out = { ok: true, unlockToken: r.token };
+    // Login mode (opt-in on the desktop): a correct password is also handed the
+    // pairing token — the same one the QR embeds — so a device that lost its
+    // token gets back in from the desktop's link alone. Off, the reply is
+    // unchanged and the token still has to come from a scan.
+    if (clientAuth.loginEnabled()) {
+        const sess = tabPersist.loadSession();
+        if (SESSION_TOKEN || sess?.token) out.pairToken = SESSION_TOKEN || sess.token;
+    }
+    res.json(out);
+});
+
+app.get('/api/pair/password', requireAuthed, (req, res) => {
+    res.json({ ok: true, ...clientAuth.status(), local: sessionManager.isLocalRequest(req) });
+});
+
+// Set or clear it. Authed, which (once a password exists) means the caller is
+// either local or already unlocked — so only someone already inside can rotate
+// it. Setting a NEW password invalidates every device's unlock at once, which
+// is how a lost phone is revoked.
+app.post('/api/pair/password', requireAuthed, (req, res) => {
+    // Only the Mac itself. A paired remote device (token, no password yet)
+    // must not be able to set one and lock the owner out, nor remove one.
+    if (!sessionManager.isLocalRequest(req)) {
+        return res.status(403).json({ ok: false, error: 'Change the pairing password on the Mac itself.', local: false });
+    }
+    const body = req.body || {};
+    // `{ login: true|false }` alone toggles login mode on the existing password.
+    if (body.clear !== true && body.password == null && typeof body.login === 'boolean') {
+        const r = clientAuth.setLogin(body.login);
+        if (!r.ok) return res.status(400).json({ ok: false, error: r.error });
+        console.log(`pairing password: login mode ${body.login ? 'ON — a correct password alone can fetch the pairing token' : 'OFF — the token must come from a scan again'}`);
+        return res.json({ ok: true, ...clientAuth.status(), local: true });
+    }
+    if (body.clear === true) {
+        clientAuth.clear();
+        res.setHeader('Set-Cookie', clientAuth.clearCookie({ secure: SECURE_COOKIE, crossSite: CROSS_SITE }));
+        console.log('pairing password: cleared — remote clients need only the pairing token again');
+        return res.json({ ok: true, ...clientAuth.status() });
+    }
+    const r = clientAuth.setPassword(body.password, { login: typeof body.login === 'boolean' ? body.login : undefined });
+    if (!r.ok) return res.status(400).json({ ok: false, error: r.error });
+    console.log('pairing password: set — every previously unlocked device must re-enter it');
+    // Keep the setter itself unlocked: a remote desktop that just rotated the
+    // password would otherwise 401 itself out on its very next request.
+    const fresh = clientAuth.attempt(body.password, { ip: 'self', signKey: SIGN_KEY });
+    if (fresh.ok) res.setHeader('Set-Cookie', clientAuth.makeCookie(fresh.token, { secure: SECURE_COOKIE, crossSite: CROSS_SITE }));
+    res.json({ ok: true, ...clientAuth.status(), unlockToken: fresh.ok ? fresh.token : undefined });
+});
+
 // bindHost matters: a loopback-bound daemon (the curl|sh install default)
 // must not advertise LAN interface IPs in the pairing widget — they
 // connection-refuse from a phone, a dead link dressed up as an option.
@@ -532,20 +641,69 @@ pairing.mount(app, requireAuthed, pair, {
     },
 });
 tabApi.mount(app, requireAuthed, sessions);
+// Provider-neutral context handoff (Claude ↔ Codex) — save / switch per tab.
+require('./agentHandoff').mount(app, requireAuthed, sessions);
 fleetRestore.mount(app, requireAuthed, sessions);
 workspaceTransfer.mount(app, requireAuthed, sessions, { pair });
 envStore.mount(app, requireAuthed);
 autoCompact.mount(app, requireAuthed);
 autoPilot.mount(app, requireAuthed);
 automations.mount(app, requireAuthed, { autopilot: () => autoPilot.instance.getState() });
-preview.mount(app, requireAuthed);
+// /preview is a proxy to arbitrary localhost ports, including services that
+// may accept WebSocket commands. Require a paired session before proxying an
+// internet caller, even when the general tunnel's open mode is enabled.
+function previewAccess(req) {
+    const origin = req.headers.origin;
+    if (origin) {
+        let sameOrigin = false;
+        try { sameOrigin = new URL(origin).host === req.headers.host; } catch (_) {}
+        if (!sameOrigin && !ALLOWED_ORIGINS.includes(origin)) return 403;
+    }
+    const isLocal = sessionManager.isLocalRequest(req);
+    if (isLocal) return 200;
+    if (!clientAuth.isUnlocked(req, { isLocal: false, signKey: SIGN_KEY })) return 401;
+    const presented = extractPresentedToken(req);
+    if (SESSION_TOKEN) return constantTimeEq(presented, SESSION_TOKEN) ? 200 : 401;
+    return currentSession(req) || sessions.getByToken(presented) ? 200 : 401;
+}
+function requirePreviewAuthed(req, res, next) {
+    const status = previewAccess(req);
+    if (status !== 200) return res.status(status).json({ ok: false, error: 'preview access denied' });
+    requireAuthed(req, res, next);
+}
+preview.mount(app, requirePreviewAuthed);
 pasteImage.mount(app, requireAuthed);
 tts.mount(app, sessions);
-agentBrowser.mount(app, requireAuthed, sessions);
+agentBrowser.mount(app, requireAuthed, sessions, { isLocal: sessionManager.isLocalRequest });
 sessionManager.mount(app, requireAuthed, sessions);
-voice.mount(app, requireAuthed, sessions, { allowedOrigins: ALLOWED_ORIGINS });
 meetings.mount(app, requireAuthed, sessions);
 userProfile.mount(app, requireAuthed);
+cloudAccount.mount(app, requireAuthed);
+// Keep the account row's doors current (no-op until a project is configured
+// AND the desktop has signed in): the tunnel URL from the pairing manager, or
+// tunnel.json when the channel healer owns the tunnel; the LAN URLs; the
+// persisted session token (the same one the QR embeds); and whether a pairing
+// password additionally gates remote devices. Never the password itself.
+cloudAccount.instance._version = BUILD_VERSION;
+cloudAccount.instance.start({
+    snapshot: () => {
+        const snap = pair.snapshot();
+        let publicUrl = snap.state === 'online' ? snap.publicUrl : null;
+        if (!publicUrl) {
+            try { publicUrl = JSON.parse(fs.readFileSync(require('./stateDir').stateFile('tunnel.json'), 'utf8')).url || null; }
+            catch (_) { publicUrl = null; }
+        }
+        const sess = tabPersist.loadSession();
+        return {
+            publicUrl,
+            lanUrls: snap.lan || [],
+            pairToken: SESSION_TOKEN || (sess && sess.token) || null,
+            passwordRequired: clientAuth.enabled(),
+            state: { port: PORT, protocol: 1 },
+        };
+    },
+}).catch(() => {});
+voice.mount(app, requireAuthed, sessions, { allowedOrigins: ALLOWED_ORIGINS });
 
 // ── Static ──────────────────────────────────────────────────────────────
 app.get('/_config.js', (req, res) => {
@@ -634,8 +792,16 @@ server.on('upgrade', (req, socket, head) => {
     const ua = (req.headers['user-agent'] || '').slice(0, 80);
     const origin = req.headers.origin || '(none)';
     dbg('ws-upgrade', 'incoming', url.pathname, 'origin=' + origin, 'hasCookie=' + !!req.headers.cookie, 'hasToken=' + !!url.searchParams.get('t'), 'ua=' + ua);
-    // Dev-server HMR websockets for the local-web preview proxy.
-    if (url.pathname.startsWith('/preview/') && preview.proxyUpgrade(req, socket, head)) return;
+    // Preview upgrades bypass Express middleware; apply the same gate here.
+    if (url.pathname.startsWith('/preview/')) {
+        const status = previewAccess(req);
+        if (status !== 200) {
+            socket.write(`HTTP/1.1 ${status} ${status === 403 ? 'Forbidden' : 'Unauthorized'}\r\n\r\n`);
+            socket.destroy();
+            return;
+        }
+        if (preview.proxyUpgrade(req, socket, head)) return;
+    }
     if (url.pathname !== '/ws') { socket.write('HTTP/1.1 404 Not Found\r\n\r\n'); socket.destroy(); return; }
 
     // ── Share-link viewer: a scoped, read-only socket bound to ONE tab. The
@@ -657,6 +823,18 @@ server.on('upgrade', (req, socket, head) => {
             socket.write('HTTP/1.1 404 Not Found\r\n\r\n'); socket.destroy(); return;
         }
         wss.handleUpgrade(req, socket, head, ws => onShareConnect(ws, shareSession, rec, req));
+        return;
+    }
+
+    // Pairing password (when set): a remote socket must carry an unlock, as the
+    // `u=` query param the mobile client appends or the unlock cookie. The
+    // HTTP side answers 401 with passwordRequired so the client can prompt;
+    // a WS upgrade has no body, so 401 is all we can say — the client learns
+    // the reason from /api/ping, which it probes before every open anyway.
+    if (!clientAuth.isUnlocked(req, { isLocal: sessionManager.isLocalRequest(req), signKey: SIGN_KEY })) {
+        dbg('ws-upgrade', 'REJECT 401: pairing password not unlocked for this device');
+        socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+        socket.destroy();
         return;
     }
 
@@ -743,7 +921,7 @@ server.on('upgrade', (req, socket, head) => {
             session = existing; via = 'cookie-empty';
         } else {
             session = sessions.create();
-            tabPersist.saveSession({ id: session.id, token: session.token });
+            savePrimarySessionIfNeeded(session);
             via = 'new';
             dbg('ws-upgrade', 'bound to NEW empty session', session.id.slice(0, 8), '(no cookie match, no primary found — mobile will see no tabs)');
         }
@@ -801,7 +979,96 @@ function syncTabGeometry(session, tabId) {
     return size;
 }
 
+function restoreSavedTabsIntoSession(session) {
+    // The pairing gate can bind a saved token to a different, already-live
+    // primary session. Restore into the session it actually selected; the
+    // multiset plan skips shells already live in any session.
+    if (_diskRestoreRan || session._diskRestored) return;
+    // Seed each new shell's
+    // scrollback with the bytes saved by the prior run so the user sees
+    // the conversation/work that was on screen before the restart. The
+    // PTY itself is fresh — divider makes that explicit so nobody
+    // mistakes the seeded text for a live process. Match scrollback to
+    // tab by index; cwd doubles as a sanity check so a desync between the
+    // two files doesn't cross-paste history.
+    //
+    // Runs even when the session already holds tab(s): the old
+    // "order.length === 0" gate meant any client that got a tab in first
+    // (a mobile view binding right at boot) cancelled rehydration
+    // entirely and its tiny list then persisted over the saved fleet —
+    // the 2026-07-08 fleet loss. Saved entries already represented live
+    // (same cwd, multiset) are skipped, and the per-session latch stops
+    // a second pass, so nothing double-opens.
+    const saved = tabPersist.load();
+    if (saved && Array.isArray(saved.tabs) && saved.tabs.length > 0 && !session._diskRestored) {
+        session._diskRestored = true;
+        // Live conversation ids captured just before this restart (soa-restart /
+        // the watchdog's --hints-only snapshot) win over the ids the previous
+        // daemon flushed, and fill them in when its predecessor wrote none
+        // (see sessionIdentity.applyHints). One-shot.
+        try {
+            const h = sessionIdentity.applyHints(saved.tabs, STATE_DIR, { savedAt: Date.parse(saved.savedAt) });
+            if (h.reason !== 'none') console.log(`restore-on-connect: session hints ${h.reason}, ${h.applied} applied`);
+        } catch (_) { /* never block a restore on hints */ }
+        _diskRestoreRan = true;
+        tabPersist.saveSession({ id: session.id, token: session.token });
+        const shellEnv = envStore.getEnvForShell();
+        const savedSb = tabPersist.loadScrollback();
+        const sbList = (savedSb && Array.isArray(savedSb.tabs)) ? savedSb.tabs : [];
+        // Live tabs across EVERY session (tabPersist.liveTabs): a saved tab
+        // is re-opened only when no session at all has it. Counting just
+        // this session re-launched the whole running fleet into an empty
+        // session on 2026-08-25. Matched by thread first, then by cwd for
+        // id-less entries, so a bare default shell never swallows a tab's
+        // saved identity (planRestore).
+        const plan = tabPersist.planRestore(saved.tabs, tabPersist.liveTabs(sessions.sessions.values()));
+        const restoredTabs = [];
+        const skipped = plan.skipped;
+        // Identity pass only (cheap, no transcript scan): a saved id that a
+        // live tab — or an earlier saved entry — already owns is not seeded
+        // twice. Thread allocation for id-less tabs runs deferred, below.
+        const entries = fleetRestore.allocate(plan.open.map(({ entry }) => ({ ...entry })),
+            { claimed: fleetRestore.claimedIds(sessions.sessions.values()) });
+        plan.open.forEach(({ index: i }, k) => {
+            const entry = entries[k];
+            const cwd = entry.cwd && fs.existsSync(entry.cwd) ? entry.cwd : undefined;
+            const sb = sbList[i];
+            const prior = (sb && sb.cwd === entry.cwd && typeof sb.scrollback === 'string') ? sb.scrollback : '';
+            const named = tabPersist.userNamed(entry);   // a flagged auto title is not a name
+            const label = named ? entry.title : (cwd || 'tab');
+            // The reset is NOT conditional on having scrollback to replay.
+            // A tab with no saved scrollback still inherits whatever mode
+            // the dead TUI left armed in the client's xterm (that state
+            // lives in the browser and survives the reconnect).
+            const seed = prior
+                ? SANE_TERM_RESET + prior + `\r\n\x1b[2m── ${label} · context restored from previous session (fresh shell) ──\x1b[0m\r\n` + SANE_TERM_RESET
+                : SANE_TERM_RESET;
+            const tab = session.tabMgr.open({
+                title: named ? entry.title : undefined,
+                userRenamed: named,
+                cwd,
+                env: shellEnv,
+                silent: true,
+                seedScrollback: seed || undefined,
+                agent: entry.agent || null,
+                sessionId: entry.sessionId, sessionCwd: entry.sessionCwd,
+            });
+            if (tab && cwd) restoredTabs.push({ tab, cwd });
+        });
+        console.log(`restore-on-connect: rehydrated ${restoredTabs.length}/${saved.tabs.length} saved tab(s)`
+            + (skipped ? ` (${skipped} already live in some session)` : ''));
+        desktopStream.rebindToRestoredSession(session);
+        // A fresh daemon respawns dead shells, so each tab's Claude
+        // conversation is gone unless we resume it. Auto-resume the tabs
+        // whose cwd has a recent transcript (SOA_WEB_NO_AUTO_RESUME=1 off).
+        if (restoredTabs.length && automations.enabled('autoResume')) {
+            scheduleAutoResume(restoredTabs, session.tabMgr);
+        }
+    }
+}
+
 function onWsConnect(ws, session, req) {
+    ws._isLocalDesktop = sessionManager.isLocalRequest(req);
     ws._connectedAt = Date.now();
     ws._userAgent = (req && req.headers && req.headers['user-agent']) || '';
     // Real client IP for the WorldView peer map. Behind cloudflared the visitor
@@ -860,6 +1127,9 @@ function onWsConnect(ws, session, req) {
                 tabPersist.save(session.tabMgr);
             },
             onExit: (tabId, code) => {
+                // Before the tab is forgotten and the shrunken list saved: lets
+                // tabPersist tell one shell exiting from the fleet dying at once.
+                try { tabPersist.noteShellExit(); } catch (_) {}
                 try { agentBrowser.teardown(tabId); } catch (_) {}
                 // Emit a clean 'exited' manager event + forget stale tab state
                 // (status, stuck latch). forget() was never called before — a
@@ -913,82 +1183,10 @@ function onWsConnect(ws, session, req) {
         }, 3000);
         if (session._managerInterval.unref) session._managerInterval.unref();
 
-        // Restore tabs from disk into a fresh session. Seed each new shell's
-        // scrollback with the bytes saved by the prior run so the user sees
-        // the conversation/work that was on screen before the restart. The
-        // PTY itself is fresh — divider makes that explicit so nobody
-        // mistakes the seeded text for a live process. Match scrollback to
-        // tab by index; cwd doubles as a sanity check so a desync between the
-        // two files doesn't cross-paste history.
-        //
-        // Runs even when the session already holds tab(s): the old
-        // "order.length === 0" gate meant any client that got a tab in first
-        // (a mobile view binding right at boot) cancelled rehydration
-        // entirely and its tiny list then persisted over the saved fleet —
-        // the 2026-07-08 fleet loss. Saved entries already represented live
-        // (same cwd, multiset) are skipped, and the per-session latch stops
-        // a second pass, so nothing double-opens.
-        const saved = tabPersist.load();
-        if (saved && Array.isArray(saved.tabs) && saved.tabs.length > 0 && !session._diskRestored) {
-            session._diskRestored = true;
-            _diskRestoreRan = true;
-            const shellEnv = envStore.getEnvForShell();
-            const savedSb = tabPersist.loadScrollback();
-            const sbList = (savedSb && Array.isArray(savedSb.tabs)) ? savedSb.tabs : [];
-            // A pre-restart hints file (the upgrade onto identity-aware code,
-            // whose predecessor wrote no ids) fills ids before planning. One-shot.
-            try {
-                const h = sessionIdentity.applyHints(saved.tabs, STATE_DIR, { savedAt: Date.parse(saved.savedAt) });
-                if (h.reason !== 'none') console.log(`restore-on-connect: session hints ${h.reason}, ${h.applied} applied`);
-            } catch (_) {}
-            // Live tabs across EVERY session (tabPersist.liveTabs): a saved tab
-            // is re-opened only when no session at all has it. Counting just
-            // this session re-launched the whole running fleet into an empty
-            // session on 2026-08-25. Matched by thread first, then by cwd for
-            // id-less entries, so a bare default shell never swallows a tab's
-            // saved identity (planRestore).
-            const plan = tabPersist.planRestore(saved.tabs, tabPersist.liveTabs(sessions.sessions.values()));
-            const restoredTabs = [];
-            const skipped = plan.skipped;
-            // Identity pass only (cheap, no transcript scan): a saved id that a
-            // live tab — or an earlier saved entry — already owns is not seeded
-            // twice. Thread allocation for id-less tabs runs deferred, below.
-            const entries = fleetRestore.allocate(plan.open.map(({ entry }) => ({ ...entry })),
-                { claimed: fleetRestore.claimedIds(sessions.sessions.values()) });
-            plan.open.forEach(({ index: i }, k) => {
-                const entry = entries[k];
-                const cwd = entry.cwd && fs.existsSync(entry.cwd) ? entry.cwd : undefined;
-                const sb = sbList[i];
-                const prior = (sb && sb.cwd === entry.cwd && typeof sb.scrollback === 'string') ? sb.scrollback : '';
-                const named = tabPersist.userNamed(entry);   // a flagged auto title is not a name
-                const label = named ? entry.title : (cwd || 'tab');
-                const seed = prior
-                    ? SANE_TERM_RESET + prior + `\r\n\x1b[2m── ${label} · context restored from previous session (fresh shell) ──\x1b[0m\r\n` + SANE_TERM_RESET
-                    : '';
-                const tab = session.tabMgr.open({
-                    title: named ? entry.title : undefined,
-                    userRenamed: named,
-                    cwd,
-                    env: shellEnv,
-                    silent: true,
-                    seedScrollback: seed || undefined,
-                    agent: entry.agent || null,
-                    sessionId: entry.sessionId, sessionCwd: entry.sessionCwd,
-                });
-                if (tab && cwd) restoredTabs.push({ tab, cwd });
-            });
-            console.log(`restore-on-connect: rehydrated ${restoredTabs.length}/${saved.tabs.length} saved tab(s)`
-                + (skipped ? ` (${skipped} already live in some session)` : ''));
-            // A fresh daemon respawns dead shells, so each tab's Claude
-            // conversation is gone unless we resume it. Auto-resume the tabs
-            // whose cwd has a recent transcript (SOA_WEB_NO_AUTO_RESUME=1 off).
-            if (restoredTabs.length && automations.enabled('autoResume')) {
-                scheduleAutoResume(restoredTabs, session.tabMgr);
-            }
-        }
-
         autoPilot.instance.attach(session.tabMgr, (tabId) => session._agentStatus && session._agentStatus.get(tabId) || 'idle');
     }
+
+    restoreSavedTabsIntoSession(session);
 
     try {
         const tabList = session.tabMgr.list();
@@ -1062,6 +1260,7 @@ function onWsConnect(ws, session, req) {
 
     ws.on('close', () => {
         try { agentBrowser.unsubscribeAll(ws); } catch (_) {}
+        desktopStream.disconnect(session, ws);
         session.detachSocket(ws);
         // A window that has gone away must stop constraining the grid. Only the
         // tab on screen is re-sized now; the rest pick the new size up when they
@@ -1152,8 +1351,13 @@ if (SHARE_ENABLED) {
 // Disable with SOA_WEB_NO_AUTO_RESUME=1.
 function scheduleAutoResume(restoredTabs, tabMgr) {
     setTimeout(() => {
-        const mine = new Set(restoredTabs.map(r => r.tab));
-        const pairs = restoredTabs.map(({ tab, cwd }) => ({
+        // The voice-manager tab runs its own launcher (voiceChat.launchOptions),
+        // not an agent thread: never type a resume line into it.
+        let voiceCwd = null;
+        try { voiceCwd = require('./voiceChat').CWD; } catch (_) {}
+        const resumable = restoredTabs.filter(r => !(voiceCwd && r.cwd === voiceCwd));
+        const mine = new Set(resumable.map(r => r.tab));
+        const pairs = resumable.map(({ tab, cwd }) => ({
             tab, entry: { cwd, agent: tab.agent, sessionId: tab.sessionId, sessionCwd: tab.sessionCwd },
         }));
         try {
@@ -1343,6 +1547,26 @@ function handleInput(session, d, ws) {
             break;
         case INPUT_KIND.BROWSER_CLICK:
             agentBrowser.command(d.id != null ? d.id : session.activeTab, 'click', { x: Number(d.x), y: Number(d.y) }).catch(() => {});
+            break;
+        case INPUT_KIND.DESKTOP_START:
+            if (ws._isLocalDesktop) desktopStream.start(session, ws);
+            else ws.send(frame(MSG.DESKTOP_STATUS, { state: 'error', message: 'Start screen sharing from the Mac desktop.' }));
+            break;
+        case INPUT_KIND.DESKTOP_STOP:
+            if (ws._isLocalDesktop) desktopStream.stop(session);
+            else ws.send(frame(MSG.DESKTOP_STATUS, { state: 'error', message: 'Stop persistent sharing from the Mac desktop.' }));
+            break;
+        case INPUT_KIND.DESKTOP_RESTART:
+            desktopStream.restart(session, ws);
+            break;
+        case INPUT_KIND.DESKTOP_SUBSCRIBE:
+            desktopStream.subscribe(session, ws);
+            break;
+        case INPUT_KIND.DESKTOP_UNSUBSCRIBE:
+            desktopStream.unsubscribe(ws);
+            break;
+        case INPUT_KIND.DESKTOP_STATUS:
+            desktopStream.status(session, ws);
             break;
         case INPUT_KIND.WINDOW_CONTROL:
             windowControl.applyPreset(String(d.preset || ''))
@@ -1554,16 +1778,23 @@ function shutdown(code = 0) {
     // and the 30 s sweep has already stamped almost every tab's thread, so this
     // flush alone is enough for an exact restore.
     const flushS = persistableSession();
-    if (flushS) tabPersist.saveAll(flushS.tabMgr);
+    if (flushS) {
+        tabPersist.saveAll(flushS.tabMgr);
+        tabPersist.saveSession({ id: flushS.id, token: flushS.token });
+    }
     // Then the last chance to record WHICH thread each tab is on: the PTYs are
     // about to die and take their process lines (the only exact source) with
     // them. Synchronous (registry + Codex's open rollouts, a few seconds at
     // most), and only re-saved when it actually changed something.
     if (stampIdentity(finalAgents()) && flushS) tabPersist.saveAll(flushS.tabMgr);
-    // Freeze persistence: killing the PTYs below fires onTabsChange for every
-    // tab, and the debounced save would otherwise replace the fleet we just
-    // flushed with an empty closedByUser tombstone before the process exits.
+    // From here on the PTYs die one by one, and each exit would persist a
+    // smaller fleet: refuse those shrinks (beginShutdown) and freeze
+    // persistence outright, so the debounced save cannot replace the fleet we
+    // just flushed with an empty closedByUser tombstone before the process exits.
+    tabPersist.beginShutdown();
     tabPersist.freeze();
+    // A note typed in the last 300ms must survive a graceful restart.
+    try { notesStore.flushNow(); } catch (_) {}
     // Detach (don't kill) the tunnel so it survives the restart and the next
     // boot re-adopts the same public URL — the mobile bridge stays reachable.
     try { pair.detach(); } catch (_) {}
@@ -1649,7 +1880,7 @@ process.on('unhandledRejection', (err) => crashFlush('unhandledRejection', err))
 function scheduleBootResume() {
     if (!automations.enabled('bootResume')) return;
     const delay = parseInt(process.env.SOA_WEB_BOOT_RESUME_DELAY_MS || '4000', 10);
-    const MAX_ATTEMPTS = 3;
+    const MAX_ATTEMPTS = 5;
     // UNCONDITIONAL rehydration: the only thing that cancels an attempt is
     // proof the restore actually ran (_diskRestoreRan — set inside
     // restore-on-connect itself). The old heuristic — "the persisted session
@@ -1658,6 +1889,12 @@ function scheduleBootResume() {
     // (2026-07-08). Every skip now says why, and failed attempts retry with
     // backoff instead of giving up for the life of the process.
     const attempt = (n) => {
+        const scheduleRetry = () => {
+            if (n < MAX_ATTEMPTS) {
+                const r = setTimeout(() => { if (!_diskRestoreRan) attempt(n + 1); }, delay * 2 * n);
+                if (r.unref) r.unref();
+            }
+        };
         try {
             if (_diskRestoreRan) { console.log(`boot-resume[${n}]: restore-on-connect already ran — nothing to do`); return; }
             // Self-heal a collapsed tabs.json HERE, at rehydrate time — not only at
@@ -1700,10 +1937,7 @@ function scheduleBootResume() {
                 probe.on('error', e => console.log(`boot-resume[${n}] self-connect failed:`, e && e.message));
             }
         } catch (e) { console.log(`boot-resume[${n}] failed:`, e && e.message); }
-        if (n < MAX_ATTEMPTS) {
-            const r = setTimeout(() => { if (!_diskRestoreRan) attempt(n + 1); }, delay * 2 * n);
-            if (r.unref) r.unref();
-        }
+        scheduleRetry();
     };
     const t = setTimeout(() => attempt(1), delay);
     if (t.unref) t.unref();

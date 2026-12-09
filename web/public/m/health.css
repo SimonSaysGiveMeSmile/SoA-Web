@@ -116,10 +116,6 @@
 .hl-phone .hl-down code { font-size: 15px; color: var(--accent); }
 .hl-phone .hl-down .hl-btn { align-self: flex-start; }
 .hl-phone .hl-note { font-size: 15px; color: var(--fg-dim); padding: 8px 0; }
-.hl-phone .hl-away { display: flex; flex-direction: column; gap: 12px; padding: 8px 0 4px; }
-.hl-phone .hl-away-t { font-size: 17px; line-height: 1.4; }
-.hl-phone .hl-away-d { font-size: 15px; line-height: 1.45; color: var(--fg-dim); }
-.hl-phone a.hl-btn { align-self: flex-start; display: inline-flex; align-items: center; justify-content: center; text-decoration: none; }
 
 [data-scheme="light"] .health-sheet { box-shadow: 0 -12px 40px rgba(17,24,39,0.18); }
 [data-scheme="light"] .hl-phone .hl-state[data-state="nominal"] { --c: #15803d; }
@@ -147,3 +143,7 @@
 .hl-phone .hl-alert .hl-proc { border-bottom: 0; padding: 4px 0 0; }
 .hl-phone .hl-alert .hl-confirm { margin-top: 6px; }
 .hl-phone .hl-proc.focus { box-shadow: inset 3px 0 0 var(--warn); padding-left: 10px; }
+
+/* Storage: disk space, SSD wear, write rate (storage-20261123). */
+.hl-phone .hl-storage { display: grid; gap: 12px; }
+.hl-storage .hl-extra { white-space: pre-line; }

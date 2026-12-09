@@ -17,9 +17,9 @@
  *   always — always allow
  *   tap    — never allow; the keyboard opens only when you tap a field
  *
- * "A hardware keyboard has shown itself" means either a caller reported one
- * through setHardwareKeyboardHint() or a key arrived that a touch keyboard
- * cannot send:
+ * "A hardware keyboard has shown itself" means either the companion's
+ * KeyboardMode says so (the iOS shell's native report, or the manual Hardware
+ * toggle; see keyboard.js) or a key arrived that a touch keyboard cannot send:
  * one typed while no text field had focus, or one with Ctrl/Alt/Cmd, Escape,
  * an arrow or a function key (not Tab: the iPad's on-screen keyboard has
  * one). That signal only loosens autofocus. It
@@ -105,9 +105,9 @@ export function maybeFocus(el, opts) {
     return true;
 }
 
-// For a caller that knows better than key sniffing (a native shell's report,
-// a manual keyboard-mode toggle): true = hardware keyboard, false = touch,
-// null = no opinion, fall back to the keys seen.
+// Called by the companion's KeyboardMode (keyboard.js) whenever its own view
+// changes, so the two never disagree: true = hardware keyboard, false = the
+// user picked Touch, null = automatic with nothing native to report.
 export function setHardwareKeyboardHint(v) {
     const next = v === true ? true : v === false ? false : null;
     if (hwHint === true && next !== true) lastHwKey = 0;   // unplugged: forget the old keypresses too

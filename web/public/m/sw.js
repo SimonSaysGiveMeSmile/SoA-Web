@@ -16,6 +16,8 @@ const SHELL = [
     '/quotaAccounts.js',
     '/quotaAccountsView.js',
     '/quotaAccounts.css',
+    '/cloud-account.js',
+    '/cloud-config.js',
     '/fullscreen.js',
     '/socket.js',
     '/doors.js',
@@ -30,7 +32,10 @@ const SHELL = [
     '/health.css',
     '/artifacts.js',
     '/artifacts.css',
+    '/permissions.js',
+    '/permissions.css',
     '/session-history.js',
+    '/saved-links.js',
     '/tabOrganizer.js',
     '/vendor/xterm-headless.mjs',
     '/agentDetect.js',
@@ -85,12 +90,30 @@ self.addEventListener('fetch', (e) => {
     if (url.origin !== scope.origin || !url.pathname.startsWith(scope.pathname)) return;
     // Don't cache API or WS upgrade calls
     if (url.pathname.startsWith('/api/') || url.pathname === '/ws') return;
-    // Proxied local services (code, previews) are live data: a cache-first
-    // copy of /preview/6083/api/file would hand back stale code.
+    // Proxied local services (code, artifacts, previews) are live data: a
+    // cache-first copy of /preview/6083/api/file would hand back stale code.
     if (url.pathname.startsWith('/preview/')) return;
     // Release notes must always be fresh (the What's new card reads them with
     // cache: 'no-store'): never answer them from, or store them in, the cache.
     if (url.pathname.endsWith('/release-notes.json')) return;
+
+    // A project can change without a new app version. Keep an offline copy,
+    // but always ask the desktop/site for its current public account config.
+    if (url.pathname.endsWith('/cloud-config.js')) {
+        e.respondWith((async () => {
+            try {
+                const fresh = await fetch(req);
+                if (!fresh.ok) throw new Error('configuration unavailable');
+                const cache = await caches.open(VERSION);
+                await cache.put(req, fresh.clone());
+                return fresh;
+            } catch (_) {
+                return (await caches.match(req)) || new Response('export default null;',
+                    { headers: { 'Content-Type': 'application/javascript' } });
+            }
+        })());
+        return;
+    }
 
     if (req.mode === 'navigate' || req.headers.get('accept')?.includes('text/html')) {
         e.respondWith((async () => {

@@ -1,0 +1,230 @@
+/* PERMISSIONS — shared by the desktop sidebar widget (widgets.js
+   PermissionsWidget → m/permissions.js PermissionsPanel, variant "desk") and
+   the phone's ⋯ → Permissions sheet (variant "sheet"). One file for both:
+   each variant maps its host's tokens onto the --p-* set below, and the
+   desktop packs (desktop-packs.css) repaint chips, buttons and the confirm. */
+
+.perm {
+    --p-fg: var(--soa-fg, #e6edf3);
+    --p-dim: var(--soa-accent-dim, #8b949e);
+    --p-line: var(--soa-line-soft, rgba(127, 127, 127, .25));
+    --p-accent: var(--soa-accent, #58a6ff);
+    --p-accent-rgb: var(--soa-accent-rgb, 88, 166, 255);
+    --p-warn: var(--soa-yellow, #d29922);
+    --p-bad: var(--soa-red, #f85149);
+    --p-ok: var(--soa-green, #3fb950);
+    --p-radius: 2px;
+    display: flex; flex-direction: column; gap: 8px; min-width: 0; color: var(--p-fg);
+}
+.perm-desk { font-family: var(--font-mono); font-size: 11px; }
+.perm-sheet {
+    --p-fg: var(--fg, #e6edf3); --p-dim: var(--fg-dim, #8b949e); --p-line: var(--line, rgba(127,127,127,.3));
+    --p-accent: var(--accent, #58a6ff); --p-warn: var(--warn, #d29922); --p-bad: var(--err, #f85149); --p-ok: #4cd98a;
+    --p-radius: 10px;
+    gap: 14px; font-size: 16px;
+}
+.perm[aria-busy="true"] { cursor: progress; }
+.perm-loading { color: var(--p-dim); padding: 6px 0; }
+
+/* Notes (sandbox / away / refused) */
+.perm-note { font-size: .95em; line-height: 1.45; color: var(--p-dim); }
+.perm-note-inline { flex-basis: 100%; font-size: .9em; }
+.perm-link { color: var(--p-accent); }
+.perm-hint { flex-basis: 100%; font-size: .9em; line-height: 1.4; color: var(--p-dim); }
+
+/* Groups */
+.perm-group { display: flex; flex-direction: column; min-width: 0; }
+.perm-group + .perm-group { border-top: 1px solid var(--p-line); padding-top: 6px; }
+.perm-group-h { margin: 0; font: inherit; }
+.perm-group-t {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%;
+    min-height: 26px; padding: 2px 0; border: 0; background: transparent; color: var(--p-dim);
+    font: inherit; font-size: .92em; letter-spacing: .12em; text-transform: uppercase; text-align: left; cursor: pointer;
+}
+.perm-group-t::before { content: '\25be'; flex: none; width: 10px; font-size: .9em; transition: transform .15s; }
+.perm-group-t[aria-expanded="false"]::before { transform: rotate(-90deg); }
+.perm-group-n { flex: 1 1 auto; min-width: 0; }
+.perm-group-t:hover { color: var(--p-fg); }
+.perm-group-t:focus-visible { outline: 2px solid var(--p-accent); outline-offset: 2px; }
+.perm-count { flex: none; color: var(--p-dim); font-variant-numeric: tabular-nums; letter-spacing: 0; }
+.perm-rows { display: flex; flex-direction: column; }
+
+/* Rows */
+.perm-row { display: flex; flex-direction: column; gap: 3px; padding: 7px 0; border-top: 1px solid var(--p-line); min-width: 0; }
+.perm-rows > .perm-row:first-child { border-top: 0; }
+.perm-row-h { display: flex; align-items: flex-start; gap: 6px; min-width: 0; }
+.perm-label { flex: 1 1 auto; min-width: 0; color: var(--p-fg); font-weight: 600; line-height: 1.3; overflow-wrap: anywhere; }
+.perm-explain {
+    color: var(--p-dim); font-size: .92em; line-height: 1.4;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+}
+.perm-row:focus-within .perm-explain, .perm-row.perm-flash .perm-explain { -webkit-line-clamp: unset; }
+.perm-caption { color: var(--p-fg); opacity: .8; font-size: .9em; line-height: 1.35; overflow-wrap: anywhere; }
+.perm-row[data-state="attention"] .perm-caption { color: var(--p-warn); opacity: 1; }
+.perm-detail { display: flex; flex-direction: column; gap: 2px; padding: 5px 7px; border-left: 2px solid var(--p-line); color: var(--p-dim); font-size: .88em; line-height: 1.4; overflow-wrap: anywhere; }
+.perm-err { color: var(--p-bad); font-size: .9em; line-height: 1.4; }
+
+.perm-info-btn { flex: none; padding: 0 2px; border: 0; background: transparent; color: var(--p-dim); font-size: 1.05em; line-height: 1.2; cursor: pointer; opacity: .7; }
+.perm-info-btn:hover, .perm-info-btn.open { color: var(--p-accent); opacity: 1; }
+.perm-info-btn:focus-visible { outline: 2px solid var(--p-accent); outline-offset: 1px; }
+
+/* Status chips: text AND colour, never colour alone. */
+.perm-chip {
+    --c: var(--p-dim);
+    flex: none; display: inline-flex; align-items: center; max-width: 60%;
+    padding: 1px 7px; border: 1px solid var(--c); border-radius: 999px; color: var(--c);
+    font-size: .8em; line-height: 1.5; letter-spacing: .06em; text-transform: uppercase; white-space: nowrap;
+    overflow: hidden; text-overflow: ellipsis;
+}
+.perm-chip[data-state="on"] { --c: var(--p-accent); }
+.perm-chip[data-state="attention"] { --c: var(--p-warn); background: color-mix(in srgb, var(--p-warn) 12%, transparent); }
+.perm-chip[data-state="off"] { --c: var(--p-dim); }
+.perm-chip[data-state="unknown"] { --c: var(--p-dim); border-style: dashed; }
+
+/* Lists (shares, services) */
+.perm-list { display: flex; flex-direction: column; gap: 3px; margin: 2px 0 0; padding: 0; list-style: none; }
+.perm-li { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; color: var(--p-fg); font-size: .92em; min-width: 0; }
+.perm-li-t { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.perm-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--p-dim); }
+.perm-dot[data-dot="up"] { background: var(--p-ok); }
+.perm-dot[data-dot="down"] { background: transparent; box-shadow: inset 0 0 0 1px var(--p-dim); }
+
+/* Controls */
+.perm-ctl { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 8px; margin-top: 2px; min-width: 0; }
+.perm-btn {
+    appearance: none; min-height: 26px; max-width: 100%; padding: 3px 9px;
+    border: 1px solid rgba(var(--p-accent-rgb), .4); border-radius: var(--p-radius);
+    background: transparent; color: var(--p-accent); font: inherit; font-size: .92em; line-height: 1.25;
+    text-align: left; cursor: pointer; overflow-wrap: anywhere;
+}
+.perm-sheet .perm-btn { border-color: var(--p-line); }
+.perm-btn:hover { background: rgba(var(--p-accent-rgb), .1); }
+.perm-btn:focus-visible { outline: 2px solid var(--p-accent); outline-offset: 2px; }
+.perm-btn:disabled { opacity: .5; cursor: default; }
+.perm-btn-ghost { border-style: dashed; color: var(--p-dim); }
+.perm-btn-danger { color: var(--p-bad); border-color: color-mix(in srgb, var(--p-bad) 55%, transparent); }
+.perm-btn-danger:hover { background: color-mix(in srgb, var(--p-bad) 14%, transparent); }
+.perm-goto { border-color: transparent; padding-left: 0; padding-right: 0; }
+.perm-goto:hover { background: transparent; text-decoration: underline; }
+.perm-goto-w { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; max-width: 100%; }
+
+.perm-toggle { display: inline-flex; align-items: center; gap: 6px; }
+.perm-toggle-l { color: var(--p-dim); font-size: .92em; }
+.perm-toggle-w { display: flex; flex-direction: column; gap: 5px; flex-basis: 100%; }
+
+/* Two-step confirm */
+.perm-confirm {
+    display: flex; flex-direction: column; gap: 6px; flex-basis: 100%; padding: 7px 8px;
+    border: 1px solid color-mix(in srgb, var(--p-bad) 45%, transparent); border-radius: var(--p-radius);
+    background: color-mix(in srgb, var(--p-bad) 7%, transparent);
+}
+.perm-confirm-t { color: var(--p-fg); font-size: .92em; line-height: 1.4; }
+.perm-confirm-a { display: flex; flex-wrap: wrap; gap: 6px; }
+.perm-confirm-a .perm-btn { flex: 1 1 auto; text-align: center; }
+
+/* How to change */
+.perm-howto { flex-basis: 100%; min-width: 0; }
+.perm-howto > summary { display: inline-flex; align-items: center; min-height: 24px; color: var(--p-accent); font-size: .92em; cursor: pointer; list-style: none; }
+.perm-howto > summary::-webkit-details-marker { display: none; }
+.perm-howto > summary::after { content: ' \25b8'; white-space: pre; }
+.perm-howto[open] > summary::after { content: ' \25be'; }
+.perm-howto > summary:focus-visible { outline: 2px solid var(--p-accent); outline-offset: 2px; }
+.perm-steps { display: flex; flex-direction: column; gap: 5px; margin: 4px 0 2px; padding-left: 16px; color: var(--p-fg); font-size: .9em; line-height: 1.4; }
+.perm-steps li > span { display: block; overflow-wrap: anywhere; }
+.perm-cmd { display: flex !important; align-items: flex-start; gap: 5px; margin-top: 2px; }
+.perm-cmd code {
+    flex: 1 1 auto; min-width: 0; padding: 3px 5px; border-radius: var(--p-radius);
+    background: rgba(var(--p-accent-rgb), .07); color: var(--p-fg);
+    font-family: var(--font-mono, ui-monospace, Menlo, monospace); font-size: .92em; white-space: pre-wrap; overflow-wrap: anywhere; user-select: all;
+}
+.perm-copy { flex: none; padding: 2px 6px; border: 1px solid var(--p-line); border-radius: var(--p-radius); background: transparent; color: var(--p-accent); font: inherit; font-size: .85em; cursor: pointer; }
+.perm-copy:focus-visible { outline: 2px solid var(--p-accent); outline-offset: 1px; }
+
+/* The fallback switch for hosts whose pack does not paint .minimal-switch
+   (the phone, and desktop packs without a native switch). */
+.perm .perm-switch:not(.minimal-switch),
+:root:not([data-ui="minimal"], [data-ui="macos27"], [data-ui="windows11"], [data-ui="neumorphism"], [data-ui="liquid"]) .perm .perm-switch {
+    position: relative; flex: none; width: 44px; height: 30px; padding: 0; border: 0; background: transparent; cursor: pointer;
+}
+.perm .perm-switch:not(.minimal-switch)::before,
+:root:not([data-ui="minimal"], [data-ui="macos27"], [data-ui="windows11"], [data-ui="neumorphism"], [data-ui="liquid"]) .perm .perm-switch::before {
+    content: ''; position: absolute; inset: 6px 3px; border: 1px solid rgba(var(--p-accent-rgb), .45); border-radius: 999px;
+    background: rgba(var(--p-accent-rgb), .06); transition: background .18s, border-color .18s;
+}
+.perm .perm-switch:not(.minimal-switch)::after,
+:root:not([data-ui="minimal"], [data-ui="macos27"], [data-ui="windows11"], [data-ui="neumorphism"], [data-ui="liquid"]) .perm .perm-switch::after {
+    content: ''; position: absolute; top: 10px; left: 7px; width: 10px; height: 10px; border-radius: 50%;
+    background: var(--p-dim); transition: transform .18s cubic-bezier(.2,.8,.2,1), background .18s;
+}
+.perm .perm-switch:not(.minimal-switch)[aria-checked="true"]::before,
+:root:not([data-ui="minimal"], [data-ui="macos27"], [data-ui="windows11"], [data-ui="neumorphism"], [data-ui="liquid"]) .perm .perm-switch[aria-checked="true"]::before {
+    border-color: var(--p-accent); background: rgba(var(--p-accent-rgb), .28);
+}
+.perm .perm-switch:not(.minimal-switch)[aria-checked="true"]::after,
+:root:not([data-ui="minimal"], [data-ui="macos27"], [data-ui="windows11"], [data-ui="neumorphism"], [data-ui="liquid"]) .perm .perm-switch[aria-checked="true"]::after {
+    transform: translateX(16px); background: var(--p-accent);
+}
+.perm .perm-switch:disabled { opacity: .45; cursor: default; }
+.perm .perm-switch:focus-visible { outline: 2px solid var(--p-accent); outline-offset: 1px; border-radius: 999px; }
+
+/* The phone: the sheet's 44 px targets and the iOS switch. */
+.perm-sheet .perm-group-t { min-height: 44px; font-size: 13px; }
+.perm-sheet .perm-row { gap: 5px; padding: 12px 0; }
+.perm-sheet .perm-label { font-weight: 500; }
+.perm-sheet .perm-explain, .perm-sheet .perm-caption { font-size: 14px; }
+.perm-sheet .perm-chip { font-size: 12px; padding: 2px 9px; }
+.perm-sheet .perm-btn, .perm-sheet .perm-howto > summary, .perm-sheet .perm-copy { min-height: 44px; }
+.perm-sheet .perm-btn { padding: 8px 14px; font-size: 15px; }
+.perm-sheet .perm-goto { padding-left: 0; }
+.perm-sheet .perm-info-btn { min-width: 44px; min-height: 32px; }
+.perm.perm-sheet .perm-switch:not(.minimal-switch) { width: 56px; height: 44px; }
+.perm.perm-sheet .perm-switch:not(.minimal-switch)::before { inset: 6px 2px 7px; border: 0; background: var(--fg-faint, rgba(127,127,127,.4)); }
+.perm.perm-sheet .perm-switch:not(.minimal-switch)::after { top: 8px; left: 4px; width: 27px; height: 27px; background: #fff; box-shadow: 0 2px 4px rgba(0,0,0,.3); }
+.perm.perm-sheet .perm-switch:not(.minimal-switch)[aria-checked="true"]::before { background: #34c759; }
+.perm.perm-sheet .perm-switch:not(.minimal-switch)[aria-checked="true"]::after { transform: translateX(20px); background: #fff; }
+
+#permissions-overlay {
+    position: fixed; inset: 0; z-index: 6000; display: flex; align-items: flex-end; justify-content: center;
+    background: rgba(0,0,0,0.55); opacity: 0; visibility: hidden; transition: opacity .22s ease, visibility .22s ease;
+    -webkit-backdrop-filter: blur(2px); backdrop-filter: blur(2px);
+}
+#permissions-overlay.visible { opacity: 1; visibility: visible; }
+.permissions-sheet {
+    width: 100%; max-width: 560px; max-height: 88vh; max-height: 88dvh; overflow-y: auto; -webkit-overflow-scrolling: touch;
+    overscroll-behavior: contain; user-select: text; box-sizing: border-box;
+    background: var(--surface, var(--bg-alt, #111)); border: 1px solid var(--line, rgba(127,127,127,.3)); border-bottom: 0;
+    border-radius: 18px 18px 0 0; padding: 0 18px calc(22px + env(safe-area-inset-bottom));
+    transform: translateY(100%); transition: transform .26s cubic-bezier(.2,.9,.3,1);
+    box-shadow: 0 -12px 40px rgba(0,0,0,0.5);
+}
+#permissions-overlay.visible .permissions-sheet { transform: translateY(0); }
+.permissions-header { display: flex; align-items: center; justify-content: space-between; margin: 0 0 6px; }
+.permissions-title { font-size: 14px; letter-spacing: 0.16em; text-transform: uppercase; color: var(--fg-dim); }
+.permissions-header .settings-close { min-width: 44px; min-height: 44px; font-size: 26px; }
+[data-scheme="light"] .permissions-sheet { box-shadow: 0 -12px 40px rgba(17,24,39,0.18); }
+[data-scheme="light"] .perm-sheet { --p-warn: #a16207; --p-ok: #15803d; }
+
+/* A "Go to" landed here. */
+.perm-flash { animation: perm-flash 2s ease-out 1; border-radius: 4px; }
+@keyframes perm-flash {
+    0%, 40% { box-shadow: 0 0 0 2px var(--soa-yellow, var(--warn, #d29922)); }
+    100% { box-shadow: 0 0 0 2px transparent; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .perm-group-t::before, .perm .perm-switch::before, .perm .perm-switch::after,
+    #permissions-overlay, .permissions-sheet { transition: none; }
+    .perm-flash { animation: none; outline: 2px solid var(--soa-yellow, var(--warn, #d29922)); outline-offset: 1px; }
+}
+@media (forced-colors: active) {
+    .perm-chip { forced-color-adjust: none; border: 1px solid GrayText; color: CanvasText; background: Canvas; }
+    .perm-chip[data-state="on"] { border-color: Highlight; color: Highlight; }
+    .perm-chip[data-state="attention"] { border: 2px solid Highlight; color: CanvasText; }
+    .perm-chip[data-state="unknown"] { border-style: dashed; }
+    .perm .perm-switch::before { background: Canvas; border: 1px solid ButtonText; }
+    .perm .perm-switch::after { background: ButtonText; }
+    .perm .perm-switch[aria-checked="true"]::before { background: Highlight; border-color: Highlight; }
+    .perm .perm-switch[aria-checked="true"]::after { background: HighlightText; }
+    .perm-confirm { border: 2px solid Highlight; }
+    .perm-dot[data-dot="up"] { background: Highlight; }
+}

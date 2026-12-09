@@ -58,7 +58,7 @@ export const Diagnosis = Object.freeze({
 });
 
 export class BridgeSocket extends EventTarget {
-    constructor({ url, token, altUrls }) {
+    constructor({ url, token, altUrls, unlock }) {
         super();
         // Ordered list of ws base URLs (scheme+host+port) we can try. The first
         // entry is the endpoint we were paired via (LAN if the QR came from a
@@ -74,6 +74,10 @@ export class BridgeSocket extends EventTarget {
         this._endpointIdx = 0;
         this.baseUrl = this._endpoints[0] || url;
         this.token = token;
+        // Pairing-password unlock (empty unless the instance has one set). A WS
+        // handshake can't carry a custom header, so it rides on the query
+        // string next to the pairing token.
+        this.unlock = unlock || '';
         blog('init — endpoints:', this._endpoints, 'token:', token ? '(present)' : '(none)', 'pageProto:', location.protocol);
         if (this._endpoints.length === 0) {
             blog('WARNING: no eligible ws endpoints. On an https page, ws:// LAN URLs are dropped (mixed content) — only a wss:// tunnel works.');
@@ -267,9 +271,10 @@ export class BridgeSocket extends EventTarget {
         this._clearTimers();
         // A newer _open (or a door switch) makes this attempt's late results moot.
         const gen = this._openGen = (this._openGen || 0) + 1;
-        const url = this.token
-            ? `${this.baseUrl}/ws?t=${encodeURIComponent(this.token)}`
-            : `${this.baseUrl}/ws`;
+        const q = [];
+        if (this.token) q.push('t=' + encodeURIComponent(this.token));
+        if (this.unlock) q.push('u=' + encodeURIComponent(this.unlock));
+        const url = `${this.baseUrl}/ws${q.length ? '?' + q.join('&') : ''}`;
         this._setState(SocketState.CONNECTING, { attempt: this._attempt + 1 });
         blog('open → probing', this.baseUrl, '(attempt', this._attempt + 1 + ')');
 

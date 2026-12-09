@@ -10,8 +10,10 @@
  * Usage:
  *   soa-sessions list                     # all sessions: status, context %, signals
  *   soa-sessions read <id> [lines]        # recent output of a session (default 80)
- *   soa-sessions send <id> <text...>      # type text + Enter into a session
- *   soa-sessions say  <id> <text...>      # type text WITHOUT Enter
+ *   soa-sessions send <id> <text...>      # agent note to the recipient's inbox
+ *   soa-sessions say  <id> <text...>      # same safe delivery for agent notes
+ *   soa-sessions inbox [id] [--json]     # deliberately read labelled messages
+ *   soa-sessions message-mode [inbox|block|terminal]  # agent note delivery
  *   soa-sessions compact <id>             # run /compact in a session
  *   soa-sessions meet start <room> --with <cohort>   # convene a group meeting
  *
@@ -23,6 +25,7 @@ const http = require('http');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const agentInbox = require('./agent-inbox.cjs');
 const weeklyGuard = require('./soa-weekly-guard.cjs');
 
 function base() {
@@ -35,6 +38,21 @@ function base() {
 }
 
 function post(body, opts = {}) {
+    // SOA_WEB_TAB identifies a session-originated action. Coordination notes
+    // must not impersonate the human by writing into another terminal's stdin.
+    // Non-session supervisors and explicit goal/resume commands keep their own
+    // existing controls; no daemon restart is needed to protect this CLI path.
+    const sender = Number(process.env.SOA_WEB_TAB);
+    if (agentInbox.validId(sender) && agentInbox.isNote(body)) {
+        const mode = agentInbox.mode();
+        if (mode === 'block') return Promise.resolve(agentInbox.deliver(body, {}, sender));
+        if (mode === 'inbox') {
+            return post({ action: 'list' }, { timeoutMs: 8000, ...opts }).then(snapshot => {
+                if (!snapshot?.ok) return { ...snapshot, ok: false, submitted: false };
+                return agentInbox.deliver(body, snapshot, sender);
+            });
+        }
+    }
     return new Promise((resolve, reject) => {
         const data = JSON.stringify(body);
         const u = new URL(base() + '/api/sessions');
@@ -294,6 +312,26 @@ function fmtList(snap, costByTab) {
 (async () => {
     const [cmd, ...rest] = process.argv.slice(2);
     try {
+        if (cmd === 'message-mode') {
+            const value = rest[0] ? agentInbox.setMode(rest[0]) : agentInbox.mode();
+            console.log(JSON.stringify({ ok: true, agentMessages: value }));
+            process.exit(0);
+        }
+        if (cmd === 'inbox') {
+            let id = SELF, since = 0, explicitId = false;
+            for (let i = 0; i < rest.length; i++) {
+                if (rest[i] === '--json') continue;
+                if (rest[i] === '--since') {
+                    since = Number(rest[++i]);
+                    if (!Number.isFinite(since) || since < 0) throw new Error('--since requires a timestamp in milliseconds');
+                } else if (!explicitId && /^\d+$/.test(rest[i])) {
+                    id = Number(rest[i]); explicitId = true;
+                } else throw new Error('Usage: soa-sessions inbox [id] [--since MS] [--json]');
+            }
+            const records = agentInbox.read(id, { since });
+            console.log(hasFlag('--json') ? JSON.stringify({ ok: true, id: Number(id), messages: records }) : agentInbox.format(records));
+            process.exit(0);
+        }
         if (!cmd || cmd === 'list' || cmd === 'ls') {
             const r = await post({ action: 'list' });
             let costByTab;
@@ -713,6 +751,7 @@ function fmtList(snap, costByTab) {
             process.exit(0);
         }
         console.error('usage: soa-sessions list [--cost] | read <id> [lines] | send <id> <text> | say <id> <text> | compact <id>\n' +
+                      '       inbox [id] [--since MS] [--json] | message-mode [inbox|block|terminal]\n' +
                       '       usage [--by project|session] [--scope block|today] [--over|--ids hot|all|over|--json] | budget [list|set <proj|default> <blk> [day]|week <projPct> [warnPct]]\n' +
                       '       throttle <id|list|over|hot|all> [--pause [Nm]] [--dry-run]   (never stops — /compact or interrupt+auto-resume)\n' +
                       '       schedule <id|all|limited> <+15m|2:30am|epochMs> [text] | resume-all [when] [text]\n' +

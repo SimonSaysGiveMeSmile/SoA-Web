@@ -45,6 +45,8 @@ const DEFAULT_SCROLLBACK_BYTES = parseInt(
     process.env.SOA_WEB_SCROLLBACK_BYTES || String(256 * 1024), 10,
 );
 
+const { TabHistory } = require('./tabHistory');
+
 class RingBuffer {
     constructor(cap) {
         this.cap = Math.max(1, cap | 0);
@@ -101,7 +103,14 @@ function parseLsofCwds(out) {
 }
 
 // Resolves to Map<pid, cwd>. Pids it cannot resolve are left out. Never rejects.
-function resolveCwdsByPids(pids) {
+// An optional node-style callback cb(Map) is also honoured (the earlier
+// callback form of this helper), so either calling convention works.
+function resolveCwdsByPids(pids, cb) {
+    const p = _resolveCwdsByPids(pids);
+    if (typeof cb === 'function') p.then(m => cb(m), () => cb(new Map()));
+    return p;
+}
+function _resolveCwdsByPids(pids) {
     const list = [...new Set((pids || []).filter(p => Number.isInteger(p) && p > 0))];
     if (!list.length) return Promise.resolve(new Map());
     if (process.platform === 'linux') {
@@ -144,9 +153,12 @@ function requirePty() {
 }
 
 class Tab {
-    constructor({ id, title, cwd, env, cols, rows, scrollbackBytes, onData, onExit, onInput, agent, userRenamed, sessionId, sessionCwd }) {
+    constructor({ id, title, cwd, env, cols, rows, scrollbackBytes, onData, onExit, onInput, agent, userRenamed, sessionId, sessionCwd, command, args }) {
         this.id = id;
+        this.historyId = require('node:crypto').randomUUID();
         this.cwd = cwd || process.cwd();
+        this.command = command || DEFAULT_SHELL;
+        this.args = args || [];
         // Default the tab label to the cwd's folder name so "Hireal" shows
         // up as "Hireal" instead of "tab 1". A caller-supplied title wins,
         // and so does any later user rename (tracked via userRenamed).
@@ -174,12 +186,36 @@ class Tab {
         this.exited = false;
         this.exitCode = null;
         this.scrollback = new RingBuffer(scrollbackBytes || DEFAULT_SCROLLBACK_BYTES);
+        // The RENDERED history (tabHistory.js): a headless xterm fed the same
+        // bytes, whose buffer survives repaint churn. Replays come from here;
+        // the raw ring stays for the supervisor's stream parsing and as the
+        // fallback when the emulator is unavailable.
+        this.history = TabHistory.create({ cols: this.cols, rows: this.rows });
+    }
+
+    // Every byte the client sees goes through here — PTY output, seeds,
+    // announcements — so the ring and the rendered history never disagree.
+    record(data) {
+        this.scrollback.push(data);
+        if (this.history) this.history.feed(data);
+    }
+
+    /** What a (re)connecting client replays: rendered history, else the raw ring. */
+    replay() {
+        return this.history ? this.history.snapshot() : this.scrollback.snapshot();
+    }
+
+    /** The on-disk form: capped so a 20-tab flush stays a few MB. */
+    persistSnapshot(maxBytes) {
+        if (this.history) return this.history.snapshot({ maxBytes });
+        const raw = this.scrollback.snapshot();
+        return raw.length > maxBytes ? raw.slice(raw.length - maxBytes) : raw;
     }
 
     spawn() {
         const pty = requirePty();
         try {
-            this.pty = pty.spawn(DEFAULT_SHELL, [], {
+            this.pty = pty.spawn(this.command, this.args, {
                 name: 'xterm-256color',
                 cols: this.cols,
                 rows: this.rows,
@@ -190,7 +226,7 @@ class Tab {
             this.exited = true;
             this.exitCode = -1;
             const msg = `\x1b[31mfailed to spawn shell (${DEFAULT_SHELL}): ${err && err.message || err}\x1b[0m\r\n`;
-            this.scrollback.push(msg);
+            this.record(msg);
             queueMicrotask(() => {
                 this.onData(msg);
                 this.onExit(-1);
@@ -198,7 +234,7 @@ class Tab {
             return this;
         }
         this.pty.onData(data => {
-            this.scrollback.push(data);
+            this.record(data);
             this.onData(data);
         });
         this.pty.onExit(({ exitCode }) => {
@@ -218,6 +254,7 @@ class Tab {
     resize(cols, rows) {
         if (this.exited || !this.pty) return;
         this.cols = cols; this.rows = rows;
+        if (this.history) this.history.resize(cols, rows);
         try { this.pty.resize(cols, rows); } catch (_) { /* PTY may be closing */ }
     }
 
@@ -270,7 +307,7 @@ class TabManager {
             // cwd lets clients dedup by project — soa-relaunch skips tabs whose
             // cwd is already open instead of duplicating the whole fleet.
             return {
-                id: t.id, title: t.title, cols: t.cols, rows: t.rows,
+                id: t.id, historyId: t.historyId, title: t.title, cols: t.cols, rows: t.rows,
                 exited: t.exited, cwd: t.cwd || null,
                 // Per-tab process-tree memory (bytes), refreshed ~10s by the
                 // daemon's memory sampler. null until the first sample.
@@ -292,7 +329,7 @@ class TabManager {
 
     scrollback(id) {
         const t = this.tabs.get(id);
-        return t ? t.scrollback.snapshot() : '';
+        return t ? t.replay() : '';
     }
 
     // Display-only attribution divider: a dim one-liner rendered in the tab
@@ -306,17 +343,19 @@ class TabManager {
         const clean = String(label == null ? '' : label).replace(/[\x00-\x1f\x7f]/g, '').slice(0, 60).trim();
         if (!clean) return false;
         const line = `\r\n\x1b[2m── ${clean} ──\x1b[0m\r\n`;
-        tab.scrollback.push(line);
+        if (typeof tab.record === 'function') tab.record(line); else tab.scrollback.push(line);
         this.onData(tab.id, line);
         return true;
     }
 
-    open({ title, cwd, cols, rows, env, silent, seedScrollback, agent, userRenamed, sessionId, sessionCwd } = {}) {
+    open({ title, cwd, cols, rows, env, silent, seedScrollback, agent, userRenamed, sessionId, sessionCwd, command, args } = {}) {
         const id = this.next++;
         const tab = new Tab({
             id,
             title: title || undefined,
             cwd, cols, rows,
+            ...require('./voiceChat').launchOptions(cwd),
+            ...(command ? { command, args } : {}),
             // Inject SOA_WEB_TTS_URL + SOA_WEB_TAB so a Claude Code Stop hook
             // running under this shell can post its spoken text back to us, and
             // put our scripts dir on PATH so agents can run `soa-msg` /
@@ -339,7 +378,7 @@ class TabManager {
         // the seed then the fresh prompt in chronological order. node-pty
         // won't emit until its onData listener runs (next tick), so this
         // write lands cleanly at the start of the ring buffer.
-        if (seedScrollback) tab.scrollback.push(String(seedScrollback));
+        if (seedScrollback) tab.record(String(seedScrollback));
         this.tabs.set(id, tab);
         this.order.push(id);
         this._refreshAutoTitles();
@@ -396,7 +435,7 @@ class TabManager {
             userRenamed: tab.userRenamed,
             cwd: tab.cwd,
             closedAt: Date.now(),
-            scrollback: tab.scrollback.snapshot(),
+            scrollback: tab.replay(),
         });
         while (this.graveyard.length > this.graveyardCap) this.graveyard.shift();
     }
@@ -488,6 +527,8 @@ class TabManager {
     }
 
     _forget(id) {
+        const t = this.tabs.get(id);
+        if (t && t.history) { t.history.dispose(); t.history = null; }
         this.tabs.delete(id);
         this.order = this.order.filter(x => x !== id);
     }

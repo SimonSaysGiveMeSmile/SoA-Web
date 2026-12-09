@@ -96,6 +96,29 @@ directory means there was nothing left to do — the fleet is already whole.
 | `tabs.json.bak-…` | Rolling backups, newest first. |
 | `scrollback` | Last resort: the directories found inside saved scrollback. |
 
+### Only SOME tabs missing, or tabs on the wrong conversation
+
+The default source is the live `tabs.json`. If it was already shrunk, the
+restore above sees nothing missing. Pass a fuller list explicitly instead: a
+saved `tabs.json.*` copy, or a fleet snapshot (`fleet-snapshots/fleet-*.json`,
+one a minute, `sessions` array). Every entry that carries a `sessionId` reopens
+**that** conversation in **its** agent (Claude or Codex). It is skipped when a
+live tab already holds it, and no conversation is ever handed to two tabs:
+
+```bash
+python3 -c "import json,sys;d=json.load(open(sys.argv[1]));print(json.dumps({'tabs':d.get('tabs') or d.get('sessions')}))" \
+  ~/.soa-web-local/tabs.json.GOOD-30tabs-20261116.safe \
+| curl -sX POST http://127.0.0.1:4010/api/fleet/restore -H 'content-type: application/json' -d @-
+```
+
+Add `"dryRun": true` to the body to see the plan first.
+
+Since 2026-11-16 the daemon no longer persists a smaller tab list while it is
+shutting down, or after several shells die within a few seconds. That was how
+a restart loop shed 30 tabs down to 24, one restart at a time. Auto-resume also
+leaves a tab at a plain shell rather than handing it a conversation another tab
+owns.
+
 ## 5. Nothing recovered
 
 Everything lives in the state directory — check it before assuming the state is

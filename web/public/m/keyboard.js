@@ -8,6 +8,8 @@
  * the newline hotkey and clears the preview.
  */
 
+import { setHardwareKeyboardHint } from './focusPolicy.js';
+
 const MOD_KEYS = [
     { label: 'esc',   kind: 'hotkey', combo: 'esc' },
     { label: 'tab',   kind: 'hotkey', combo: 'tab' },
@@ -19,6 +21,113 @@ const MOD_KEYS = [
     { label: '▶',     kind: 'hotkey', combo: 'right', css: 'k-arrow' },
     { label: '↵',     kind: 'hotkey', combo: 'enter', css: 'k-enter' },
 ];
+
+// Browsers do not expose whether a Bluetooth keyboard is connected. The iOS
+// shell supplies that state through a tiny native plugin; the PWA offers a
+// manual override. inputmode="none" keeps hardware typing intact while asking
+// WebKit/Chrome not to open their software keyboard on focus.
+const MODE_KEY = 'soa.m.keyboard-mode';
+const EDITABLE = 'input:not([type="file"]):not([type="hidden"]), textarea, [contenteditable="true"]';
+
+class KeyboardMode {
+    constructor() {
+        this.connected = false;
+        this.preference = 'auto';
+        this.originalModes = new Map();
+        this.listeners = new Set();
+        try {
+            const saved = localStorage.getItem(MODE_KEY);
+            if (saved === 'hardware' || saved === 'touch') this.preference = saved;
+        } catch (_) {}
+
+        this._applyAll();
+        document.addEventListener('pointerdown', e => this.prepare(e.target), true);
+        document.addEventListener('focusin', e => this.prepare(e.target), true);
+        // Login and settings fields can be created after boot. Ignore terminal
+        // paint nodes; that stream changes constantly and never contains inputs.
+        new MutationObserver(records => {
+            for (const record of records) for (const node of record.addedNodes) {
+                if (node.nodeType !== 1 || node.closest?.('#term')) continue;
+                if (node.matches?.(EDITABLE)) this.prepare(node);
+                node.querySelectorAll?.(EDITABLE).forEach(el => this.prepare(el));
+            }
+        }).observe(document.body, { childList: true, subtree: true });
+        this._watchNative();
+    }
+
+    get suppress() {
+        return this.preference === 'hardware' || (this.preference === 'auto' && this.connected);
+    }
+
+    prepare(el) {
+        if (!el?.matches?.(EDITABLE)) return;
+        if (this.suppress) {
+            if (!this.originalModes.has(el)) this.originalModes.set(el, el.getAttribute('inputmode'));
+            el.setAttribute('inputmode', 'none');
+        } else if (this.originalModes.has(el)) {
+            const original = this.originalModes.get(el);
+            if (original === null) el.removeAttribute('inputmode');
+            else el.setAttribute('inputmode', original);
+            this.originalModes.delete(el);
+        }
+    }
+
+    _applyAll() {
+        document.querySelectorAll(EDITABLE).forEach(el => this.prepare(el));
+        for (const el of this.originalModes.keys()) {
+            if (!el.isConnected) this.originalModes.delete(el);
+        }
+        for (const listener of this.listeners) listener();
+        // focusPolicy reads the same answer, so "may the app focus a field by
+        // itself" and "is this a hardware keyboard" never disagree.
+        setHardwareKeyboardHint(this.suppress ? true : this.preference === 'touch' ? false : null);
+    }
+
+    toggle() {
+        this.preference = this.preference === 'auto'
+            ? (this.connected ? 'touch' : 'hardware') : 'auto';
+        try { localStorage.setItem(MODE_KEY, this.preference); } catch (_) {}
+        this._applyAll();
+        if (this.suppress) {
+            try { navigator.virtualKeyboard?.hide(); } catch (_) {}
+        }
+    }
+
+    subscribe(listener) {
+        this.listeners.add(listener);
+        listener();
+        return () => this.listeners.delete(listener);
+    }
+
+    async _watchNative() {
+        const cap = window.Capacitor;
+        if (!cap?.registerPlugin || cap.getPlatform?.() !== 'ios') return;
+        try {
+            const plugin = cap.registerPlugin('HardwareKeyboard');
+            await plugin.addListener('change', ({ connected }) => this._setConnected(connected));
+            const state = await plugin.isConnected();
+            this._setConnected(state.connected);
+        } catch (error) {
+            console.warn('[keyboard] Native keyboard detection unavailable', error);
+        }
+    }
+
+    _setConnected(connected) {
+        if (this.connected === !!connected) return;
+        const wasSuppressed = this.suppress;
+        this.connected = !!connected;
+        this._applyAll();
+        if (this.suppress) {
+            try { navigator.virtualKeyboard?.hide(); } catch (_) {}
+        } else if (wasSuppressed && document.activeElement?.matches?.(EDITABLE)) {
+            // iOS cannot raise the software keyboard without a fresh gesture.
+            // Release focus so the next tap can do that naturally.
+            document.activeElement.blur();
+        }
+    }
+}
+
+export const keyboardMode = new KeyboardMode();
 
 export class VirtualKeyboard {
     constructor(rootEl, { onInput }) {
@@ -43,7 +152,39 @@ export class VirtualKeyboard {
         this.input.spellcheck = true;
         this.input.placeholder = 'Type here…';
         this.input.setAttribute('enterkeyhint', 'send');
-        this.root.appendChild(this.input);
+        const compose = document.createElement('div');
+        compose.className = 'kbd-compose';
+        compose.appendChild(this.input);
+        this.modeButton = document.createElement('button');
+        this.modeButton.type = 'button';
+        this.modeButton.className = 'kbd-mode';
+        compose.appendChild(this.modeButton);
+        this.root.appendChild(compose);
+        keyboardMode.subscribe(() => {
+            const hardware = keyboardMode.suppress;
+            this.root.classList.toggle('hardware', hardware);
+            this.modeButton.textContent = hardware ? '⌨ Hardware' : '⌨ Touch';
+            this.modeButton.setAttribute('aria-pressed', hardware ? 'true' : 'false');
+            this.modeButton.setAttribute('aria-label', hardware
+                ? 'Hardware keyboard mode. Tap to show the touch keyboard.'
+                : 'Touch keyboard mode. Tap to use a hardware keyboard.');
+            this.modeButton.title = keyboardMode.preference === 'auto'
+                ? 'Automatic keyboard mode' : 'Manual keyboard mode; tap to return to automatic';
+        });
+        const toggleMode = () => {
+            keyboardMode.toggle();
+            // Keep the caret in the compose preview. This pointer gesture also
+            // lets iOS show the touch keyboard when the user requests it.
+            this.input.blur();
+            this.input.focus();
+        };
+        this.modeButton.addEventListener('pointerdown', e => {
+            e.preventDefault();
+            toggleMode();
+        });
+        this.modeButton.addEventListener('click', e => {
+            if (e.detail === 0) toggleMode(); // keyboard / assistive activation
+        });
 
         this.input.addEventListener('input', () => this._onInputEvent());
 
@@ -154,7 +295,10 @@ export class VirtualKeyboard {
     }
 
     focus() {
-        if (this.input) this.input.focus();
+        if (this.input) {
+            keyboardMode.prepare(this.input);
+            this.input.focus();
+        }
     }
 
     blur() {

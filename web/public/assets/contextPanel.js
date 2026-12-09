@@ -60,7 +60,7 @@ function ago(ms) {
 // never dragged out of existence.
 const WIDTH_MIN = 190, WIDTH_MAX = 720;
 const BAND_MIN = 42;
-const LS_WIDTH = 'soa_ctx_w', LS_BANDS = 'soa_ctx_bands';
+const LS_WIDTH = 'soa_ctx_w', LS_BANDS = 'soa_ctx_bands', LS_TAB = 'soa_ctx_tab';
 // The panel's top-level view (Context canvas | Code editor) and the code view's
 // Widen state. Per device, like every other panel preference.
 const LS_VIEW = 'soa_ctx_view', LS_CODE_WIDE = 'soa_code_wide';
@@ -157,6 +157,7 @@ class ContextCanvas {
         this.backend = ctx.backend || '';
         this.token = ctx.token || '';
         this.unlock = ctx.unlock || '';
+        this.shell = ctx.shell || null;   // RECALL drives the Time Machine with it
         // Opens the panel when it is tucked away (the Code shortcut needs it).
         this.showPanel = ctx.showPanel || (() => {});
         this._view = lsGet(LS_VIEW, 'context') === 'code' ? 'code' : 'context';
@@ -183,8 +184,21 @@ class ContextCanvas {
     _build() {
         this._sub = el('span', { class: 'ctx-sub', text: 'no session' });
         this._turns = el('span', { class: 'ctx-turns', text: '' });
+        // The rail is one surface with three modes. The header IS the switch:
+        // CANVAS (the session bands below), NOTES (the notepad), RECALL (the
+        // Time Machine's history). Text, not icons — this panel speaks in
+        // letter-spaced micro-labels everywhere else, so the switch does too.
+        this._railBtns = {};
+        const railBtn = (key, label) => {
+            const b = el('button', { class: 'ctx-rail-tab', type: 'button', text: label, onclick: () => this.setRailTab(key) });
+            this._railBtns[key] = b;
+            return b;
+        };
+        this._notesBadge = el('span', { class: 'ctx-rail-n', text: '' });
+        const notesBtn = railBtn('notes', 'NOTES');
+        notesBtn.appendChild(this._notesBadge);
         const head = el('header', { class: 'ctx-head' }, [
-            el('span', { class: 'ctx-brand', text: 'CONTEXT' }),
+            el('span', { class: 'ctx-rail' }, [railBtn('canvas', 'CANVAS'), notesBtn, railBtn('recall', 'RECALL')]),
             this._turns,
         ]);
 
@@ -289,10 +303,45 @@ class ContextCanvas {
             el('div', { class: 'ctx-band-h' }, [el('span', { text: 'PROMPTS' }), this._sub]),
             this._thread,
         ]);
+        // HANDOFF: the tab's context as a provider-neutral document, and the
+        // switch between Claude Code and Codex CLI when one runs out of usage.
+        // The daemon saves one automatically at the limit banner; the buttons
+        // save on demand and hand the SAME tab to the other agent.
+        this._handoffLine = el('span', { class: 'ctx-handoff-line', text: '—' });
+        this._handoffSave = el('button', { class: 'ctx-handoff-btn', type: 'button', text: 'SAVE NOW', onclick: () => this._handoffSaveNow() });
+        this._handoffSwitch = el('button', { class: 'ctx-handoff-btn ctx-handoff-switch', type: 'button', text: 'SWITCH', onclick: () => this._handoffSwitchNow() });
+        this._handoffBand = el('div', { class: 'ctx-band ctx-band-handoff' }, [
+            el('div', { class: 'ctx-band-h' }, [el('span', { text: 'HANDOFF' })]),
+            el('div', { class: 'ctx-handoff' }, [
+                this._handoffLine,
+                el('div', { class: 'ctx-handoff-row' }, [this._handoffSave, this._handoffSwitch]),
+            ]),
+        ]);
+        this._handoff = null;
+        this._handoffAgent = null;
+        this._handoffTick = 0;
+        ensureHandoffStyle();
+
+        // The bands live in a wrapper so NOTES/RECALL can take the column
+        // without touching the band machinery — same flex column, same scroll.
+        this._canvasWrap = el('div', { class: 'ctx-mode ctx-mode-canvas' }, [
+            this._threadBand,
+            this._queueBand,
+            this._factsBand,
+            this._artsBand,
+            this._stepsBand,
+            this._handoffBand,
+        ]);
+        this._notesRoot = el('div', { class: 'ctx-mode ctx-mode-notes', hidden: '' });
+        this._recallRoot = el('div', { class: 'ctx-mode ctx-mode-recall', hidden: '' });
+        // LIBRARY is a drill-in of CANVAS, not a fourth rail mode: it is reached
+        // from the ARTIFACTS band and its Back returns there.
+        this._libRoot = this._buildLibrary();
+        this._libOpen = false;
 
         // The panel's top-level switch: the session canvas, or the code editor.
-        // A segmented pair above the canvas header, so the canvas keeps its
-        // own layout untouched underneath Context.
+        // A segmented pair above the rail, so the rail keeps its own three modes
+        // untouched underneath Context.
         this._viewBtns = {};
         const viewBtn = (key, label, hint) => {
             const b = el('button', {
@@ -316,22 +365,9 @@ class ContextCanvas {
             this.setView(next);
             this._viewBtns[next].focus();
         });
+        this._head = head;
         this._codeRoot = el('div', { class: 'ctx-mode ctx-mode-code', hidden: '' });
         ensureViewStyle();
-
-        // The bands live in a wrapper so the LIBRARY can take the column
-        // without touching the band machinery — same flex column, same scroll.
-        this._canvasWrap = el('div', { class: 'ctx-mode ctx-mode-canvas' }, [
-            this._threadBand,
-            this._queueBand,
-            this._factsBand,
-            this._artsBand,
-            this._stepsBand,
-        ]);
-        // LIBRARY is a drill-in of the canvas: it is reached from the ARTIFACTS
-        // band and its Back returns there.
-        this._libRoot = this._buildLibrary();
-        this._libOpen = false;
 
         this.root.replaceChildren(
             this._widthGrip(),
@@ -339,14 +375,17 @@ class ContextCanvas {
             head,
             this._canvasWrap,
             this._libRoot,
+            this._notesRoot,
+            this._recallRoot,
             this._codeRoot,
         );
+        this.setRailTab(lsGet(LS_TAB, 'canvas'), { save: false });
         this.setView(this._view, { save: false });
     }
 
     // ── Context | Code ──────────────────────────────────────────────────────
-    // Code hides the canvas header and every band by class (CSS), so nothing
-    // the canvas does while parked can leak through.
+    // Code hides the rail and every canvas mode by class (CSS), so nothing the
+    // canvas does while parked — a rail click, the library — can leak through.
     setView(key, { save = true, focus = false } = {}) {
         if (key !== 'code') key = 'context';
         const prev = this._view;
@@ -432,6 +471,45 @@ class ContextCanvas {
         lsSet(LS_CODE_WIDE, this._codeWide ? '1' : '0');
         this._applyWidth();
         if (this._code) this._code.syncWide();
+    }
+
+    // ── Rail modes ──────────────────────────────────────────────────────────
+    // NOTES and RECALL are lazy: the module loads the first time either is
+    // opened, so the default canvas costs nothing new.
+    setRailTab(key, { save = true } = {}) {
+        if (!['canvas', 'notes', 'recall'].includes(key)) key = 'canvas';
+        const leaving = this._railTab;
+        this._railTab = key;
+        for (const [k, b] of Object.entries(this._railBtns)) b.classList.toggle('active', k === key);
+        // Picking any rail mode (CANVAS included) leaves the library.
+        this._libOpen = false;
+        this._libRoot.hidden = true;
+        this._canvasWrap.hidden = key !== 'canvas';
+        this._notesRoot.hidden = key !== 'notes';
+        this._recallRoot.hidden = key !== 'recall';
+        if (save) lsSet(LS_TAB, key);
+        if (leaving === 'notes' && this._notesView) this._notesView.onHide();
+        if (key !== 'canvas') this._mountViews().then(() => {
+            if (key === 'notes' && this._notesView) this._notesView.onShow();
+            if (key === 'recall' && this._recallView) this._recallView.onShow();
+        });
+    }
+
+    async _mountViews() {
+        if (this._viewsP) return this._viewsP;
+        this._viewsP = import('/assets/notesPanel.js?v=kbd-20261029b').then(m => {
+            this._notesView = new m.NotesView(this._notesRoot, {
+                backend: this.backend,
+                onCount: (n) => { this._notesBadge.textContent = n ? String(n) : ''; },
+            });
+            this._recallView = new m.RecallView(this._recallRoot, {
+                getShell: () => this.shell || null,
+            });
+        }).catch(err => {
+            console.warn('[notes] view failed to load', err);
+            this._viewsP = null;
+        });
+        return this._viewsP;
     }
 
     // ── Drag machinery ──────────────────────────────────────────────────────
@@ -596,8 +674,10 @@ class ContextCanvas {
     async tick() {
         if (this.root.closest('.stage')?.classList.contains('no-context')) return;
         if (document.hidden) return;
-        // The poll feeds the canvas bands; parked behind Code it would paint
-        // into hidden nodes every 2.5s for nothing. Switching back repaints.
+        // The poll feeds the canvas bands; parked behind NOTES/RECALL it would
+        // paint into hidden nodes every 2.5s for nothing. Switching back
+        // repaints within one tick.
+        if (this._railTab && this._railTab !== 'canvas') return;
         if (this._view === 'code') return;
         if (this._libOpen) {
             // A tab switch moves "This project" with it; otherwise a light poll.
@@ -640,6 +720,96 @@ class ContextCanvas {
         this._artsMaybeFetch(d.sessionId, (d.workspace && d.workspace.cwd) || this.getCwd());
         this._renderArtifacts();
         this._renderSteps();
+        // The handoff changes rarely (a save, a limit); every 4th poll is plenty.
+        if ((this._handoffTick++ % 4) === 0) this._handoffFetch();
+    }
+
+    // ── HANDOFF band ──────────────────────────────────────────────────────
+    async _handoffFetch() {
+        const id = this.getTabId();
+        if (id == null) { this._renderHandoff(null); return; }
+        try {
+            const r = await fetch(api(this.backend, `/api/tabs/${encodeURIComponent(id)}/handoff`), {
+                credentials: 'include', cache: 'no-store',
+            });
+            if (!r.ok) throw new Error(`${r.status}`);
+            const d = await r.json();
+            if (this.getTabId() !== id) return;   // the user moved on mid-flight
+            this._renderHandoff(d);
+        } catch (_) {
+            this._renderHandoff(null);
+        }
+    }
+
+    _renderHandoff(d) {
+        this._handoff = d;
+        const agent = d && d.agent ? d.agent : null;
+        const other = agent === 'codex' ? 'claude' : 'codex';
+        this._handoffAgent = agent;
+        const NAME = { claude: 'CLAUDE', codex: 'CODEX' };
+        let line = '—';
+        if (d) {
+            const s = d.saved;
+            line = s ? `Saved · ${ago(s.savedAt)} ago · from ${s.fromAgent}${/^limited/.test(s.reason || '') ? ' · at limit' : ''}` : 'Not saved yet';
+            if (d.limited) line += ` · ${NAME[agent] || 'agent'} is LIMITED`;
+        }
+        this._handoffLine.textContent = line;
+        this._handoffBand.classList.toggle('limited', !!(d && d.limited));
+        this._handoffSwitch.textContent = `SWITCH TO ${NAME[other]}`;
+        this._handoffSwitch.title = agent
+            ? `Save the context, quit ${NAME[agent]} in this tab and launch ${NAME[other]} on it`
+            : `Launch ${NAME[other]} in this tab with the saved context`;
+        const dead = !d || d.exited;
+        this._handoffSave.disabled = dead;
+        this._handoffSwitch.disabled = dead;
+    }
+
+    async _handoffSaveNow() {
+        const id = this.getTabId();
+        if (id == null) return;
+        this._handoffSave.disabled = true;
+        this._handoffLine.textContent = 'Saving…';
+        try {
+            const r = await fetch(api(this.backend, `/api/tabs/${encodeURIComponent(id)}/handoff`), {
+                method: 'POST', credentials: 'include', headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ reason: 'manual' }),
+            });
+            const d = await r.json();
+            if (!r.ok || !d.ok) throw new Error(d.error || `${r.status}`);
+            this._renderHandoff(d);
+        } catch (e) {
+            this._handoffLine.textContent = `save failed (${e.message})`;
+            this._handoffSave.disabled = false;
+        }
+    }
+
+    async _handoffSwitchNow() {
+        const id = this.getTabId();
+        if (id == null) return;
+        const agent = this._handoffAgent;
+        const other = agent === 'codex' ? 'claude' : 'codex';
+        const ok = window.confirm(
+            `Switch tab #${id} to ${other.toUpperCase()}?\n\n` +
+            `This saves the context, quits ${agent ? agent.toUpperCase() : 'the running agent'} in this tab ` +
+            `(its current turn ends) and launches ${other.toUpperCase()} with the handoff as its first prompt.`);
+        if (!ok) return;
+        this._handoffSwitch.disabled = true;
+        this._handoffSave.disabled = true;
+        this._handoffLine.textContent = `Switching to ${other}…`;
+        try {
+            const r = await fetch(api(this.backend, `/api/tabs/${encodeURIComponent(id)}/handoff/switch`), {
+                method: 'POST', credentials: 'include', headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ to: other }),
+            });
+            const d = await r.json();
+            if (!r.ok || !d.ok) throw new Error(d.error || `${r.status}`);
+            this._handoffLine.textContent = `Switched ${d.from} → ${d.to}${d.submitted ? '' : ' (launch not submitted)'}`;
+            setTimeout(() => this._handoffFetch(), 3000);
+        } catch (e) {
+            this._handoffLine.textContent = `switch failed (${e.message})`;
+            this._handoffSwitch.disabled = false;
+            this._handoffSave.disabled = false;
+        }
     }
 
     // A turn is keyed by when it was sent, not by its position: the thread grows
@@ -741,7 +911,7 @@ class ContextCanvas {
 
     // The band follows the session: a new session (or tab) fetches at once,
     // otherwise every ARTS_POLL_MS. tick() already stands down while the panel
-    // is closed or the page is hidden.
+    // is closed, behind another rail mode, or the page is hidden.
     _artsMaybeFetch(sessionId, cwd) {
         const key = sessionId ? 's:' + sessionId : (cwd ? 'c:' + cwd : null);
         const tab = this.getTabId();
@@ -895,7 +1065,7 @@ class ContextCanvas {
         ]);
         // Include the view switch: returning from Code leaves focus there.
         this.root.addEventListener('keydown', (e) => {
-            if (e.key !== 'Escape' || !this._libOpen || this._view === 'code') return;
+            if (e.key !== 'Escape' || !this._libOpen || this._view === 'code' || this._railTab !== 'canvas') return;
             e.preventDefault();
             e.stopPropagation();
             this.closeLibrary();
@@ -913,6 +1083,7 @@ class ContextCanvas {
     }
 
     openLibrary() {
+        if (this._railTab !== 'canvas') this.setRailTab('canvas');
         this._libOpen = true;
         this._canvasWrap.hidden = true;
         this._libRoot.hidden = false;
@@ -1210,8 +1381,35 @@ class ContextCanvas {
     }
 }
 
-// The Context | Code switch. Injected here, so the switch ships with this
-// module and needs no stylesheet cache-bust of its own.
+// The HANDOFF band's few rules ride with the module (existing tokens only) so
+// the band cannot ship without its styling, whichever stylesheet build serves it.
+function ensureHandoffStyle() {
+    if (document.getElementById('ctx-handoff-style')) return;
+    const style = document.createElement('style');
+    style.id = 'ctx-handoff-style';
+    style.textContent = `
+.ctx-band-handoff { flex: 0 0 auto; }
+.ctx-handoff { padding: 2px 12px 10px; display: flex; flex-direction: column; gap: 6px; }
+.ctx-handoff-line { font-family: var(--font-mono); font-size: 10px; color: var(--soa-accent-dim); overflow-wrap: anywhere; }
+.ctx-band-handoff.limited .ctx-handoff-line { color: var(--soa-orange, var(--soa-yellow)); }
+.ctx-handoff-row { display: flex; gap: 6px; flex-wrap: wrap; }
+.ctx-handoff-btn {
+    flex: 1 1 auto; padding: 4px 8px; cursor: pointer;
+    font-family: var(--font-mono); font-size: 9.5px; letter-spacing: 0.12em;
+    color: var(--soa-accent); background: rgba(var(--soa-accent-rgb), 0.06);
+    border: 1px solid rgba(var(--soa-accent-rgb), 0.26); border-radius: 2px;
+    transition: background 120ms ease, border-color 120ms ease;
+}
+.ctx-handoff-btn:hover:not(:disabled) { background: rgba(var(--soa-accent-rgb), 0.14); border-color: var(--soa-accent); }
+.ctx-handoff-btn:focus-visible { outline: 1px solid var(--soa-accent); outline-offset: 1px; }
+.ctx-handoff-btn:disabled { opacity: 0.45; cursor: default; }
+.ctx-band-handoff.limited .ctx-handoff-switch { border-color: var(--soa-orange, var(--soa-yellow)); color: var(--soa-orange, var(--soa-yellow)); }
+`;
+    document.head.appendChild(style);
+}
+
+// The Context | Code switch. Injected like the handoff band's rules, so the
+// switch ships with this module and needs no stylesheet cache-bust of its own.
 function ensureViewStyle() {
     if (document.getElementById('ctx-view-style')) return;
     const style = document.createElement('style');

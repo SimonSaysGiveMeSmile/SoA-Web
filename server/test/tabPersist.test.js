@@ -77,11 +77,33 @@ test('clobber guard: transient empty does NOT overwrite a good tabs.json', () =>
 test('close-all: a real empty (after tabs seen) persists and is marked closedByUser', () => {
     reset();
     tabPersist.saveImmediate(mkMgr([{ cwd: '/a' }]));   // sets _liveTabsSeen
+    // A genuine close-all arrives as CLOSE_TAB input, which reports intent via
+    // noteUserClose() (index.js INPUT_KIND.CLOSE_TAB). The tombstone requires
+    // that signal, so the simulation must emit it — an empty list ALONE is
+    // ambiguous with a teardown flush (see the regression test below).
+    tabPersist.noteUserClose();
     tabPersist.saveImmediate(mkMgr([]));                 // genuine user close-all
 
     const saved = tabPersist.load();
     assert.equal(saved.tabs.length, 0);
     assert.equal(saved.closedByUser, true, 'intent marker must be recorded');
+});
+
+test('teardown flush (empty list, ZERO user closes) must NOT tombstone the fleet', () => {
+    // The 2026-09-24 fleet loss. shutdown() flushes via persistableSession(); if
+    // that resolves to a session holding no tabs, the empty write was recorded as
+    // closedByUser. On the next boot the tombstone defeated BOTH self-heal paths
+    // (reconcile noops on closedByUser; the fleet-restore watchdog logs `ok` and
+    // skips), stranding 28 tabs with lastgood sitting right there.
+    reset();
+    tabPersist.saveImmediate(mkMgr([{ cwd: '/a' }, { cwd: '/b' }, { cwd: '/c' }]));
+    tabPersist.saveImmediate(mkMgr([]));   // teardown: no noteUserClose() ever fired
+
+    const saved = tabPersist.load();
+    assert.equal(saved.closedByUser, undefined, 'teardown must not be read as user intent');
+    assert.equal(saved.tabs.length, 3, 'the fleet must survive a teardown flush');
+    // ...and self-heal must still consider the fleet recoverable.
+    assert.notEqual(tabPersist.reconcileTabsFromScrollback().reason, 'closedByUser — respecting intent');
 });
 
 test('reconcile: rebuilds a lost tabs.json from scrollback.json', () => {
@@ -311,4 +333,59 @@ test('reconcile: an old tombstone (long after the last healthy snapshot) is resp
         savedAt: new Date(good.getTime() + 10 * 60 * 1000).toISOString(), tabs: [], closedByUser: true,
     }));
     assert.equal(tabPersist.reconcileTabsFromScrollback().action, 'noop');
+});
+
+// ── 2026-11-16: a restart loop shed the fleet 30 → 24 ───────────────────────
+// launchd's SIGTERM kills the tab shells with the daemon; each PTY exit used to
+// persist the survivors. Neither shrink was early or below half, so the boot
+// guard never fired.
+
+const SIX = ['/a', '/b', '/c', '/d', '/e', '/f'].map(cwd => ({ cwd }));
+
+test('mass shell exit: shells dying together do NOT shrink tabs.json', () => {
+    reset();
+    tabPersist.saveImmediate(mkMgr(SIX));
+    const t = Date.now();
+    tabPersist.noteShellExit(t); tabPersist.noteShellExit(t + 10); tabPersist.noteShellExit(t + 20);
+    tabPersist.saveImmediate(mkMgr(SIX.slice(0, 3)));
+    assert.equal(tabPersist.load().tabs.length, 6);
+});
+
+test('mass shell exit: explicit user closes during the hold still persist', () => {
+    reset();
+    tabPersist.saveImmediate(mkMgr(SIX));
+    for (let i = 0; i < 3; i++) { tabPersist.noteUserClose(); tabPersist.noteShellExit(); }
+    tabPersist.saveImmediate(mkMgr(SIX.slice(0, 3)));
+    assert.equal(tabPersist.load().tabs.length, 3);
+});
+
+test('single shell exit (user typed exit) still persists the smaller list', () => {
+    reset();
+    tabPersist.saveImmediate(mkMgr(SIX));
+    tabPersist.noteShellExit();
+    tabPersist.saveImmediate(mkMgr(SIX.slice(0, 5)));
+    assert.equal(tabPersist.load().tabs.length, 5);
+});
+
+test('shutdown: once beginShutdown() runs, no write can drop tabs', () => {
+    reset();
+    tabPersist.saveImmediate(mkMgr(SIX));
+    tabPersist.beginShutdown();
+    tabPersist.saveImmediate(mkMgr(SIX.slice(0, 5)));
+    assert.equal(tabPersist.load().tabs.length, 6);
+    // growth is still fine
+    tabPersist.saveImmediate(mkMgr([...SIX, { cwd: '/g' }]));
+    assert.equal(tabPersist.load().tabs.length, 7);
+});
+
+test('reconcile from lastgood keeps each tab\'s own sessionId', () => {
+    reset();
+    const mgr = mkMgr([{ cwd: '/x' }, { cwd: '/x' }]);
+    mgr.tabs.get(1).sessionId = 'aaaaaaaa-1'; mgr.tabs.get(1).agent = 'claude';
+    mgr.tabs.get(2).sessionId = 'bbbbbbbb-2'; mgr.tabs.get(2).agent = 'codex';
+    tabPersist.saveImmediate(mgr);
+    fs.writeFileSync(tabPersist.STATE_FILE, JSON.stringify({ tabs: [] }));
+    tabPersist.reconcileTabsFromScrollback();
+    const tabs = tabPersist.load().tabs;
+    assert.deepEqual(tabs.map(t => [t.sessionId, t.agent]), [['aaaaaaaa-1', 'claude'], ['bbbbbbbb-2', 'codex']]);
 });

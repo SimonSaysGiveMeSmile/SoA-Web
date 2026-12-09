@@ -105,3 +105,11 @@
 @media(hover:hover) and (pointer:fine){.quota-accounts .qa-card>.qa-gauge:is(:hover,:focus-visible):not(:disabled){transform:scale(1.035);filter:brightness(1.15)}}
 .quota-accounts .qa-card>.qa-gauge:active:not(:disabled){transform:scale(.97);transition-duration:.08s}
 @media(prefers-reduced-motion:reduce){.quota-accounts .qa-card>.qa-gauge{transition:none;transform:none!important}}
+/* Desktop parity (2026-11-19): Range coloured by pace state, cost rows that
+   are unknown read dim, a hot block/today figure reads yellow. */
+.qa-range[data-state=limited]{color:var(--soa-red,#e5534b)}
+.qa-range:not([data-state=limited]):not([data-state=estimated]){color:var(--qa-muted)}
+.qa-local-costs .qa-cost-v{color:var(--qa-fg);font-variant-numeric:tabular-nums;white-space:nowrap}
+.qa-local-costs .unknown .qa-cost-v{color:var(--qa-muted)}
+.qa-local-costs [data-state=hot] .qa-cost-v{color:var(--soa-yellow,#e6c84a)}
+.qa-bars i{min-height:0}

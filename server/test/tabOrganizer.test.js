@@ -88,4 +88,10 @@ test('tab organizer: search matches every word across title, cwd and id', async 
     assert.ok(o.matches('API dev', t));
     assert.ok(o.matches('#12', t));
     assert.ok(!o.matches('server web', t));
+    // Prefix matching across title + cwd, case-insensitive.
+    const g = { id: 12, title: 'goaly', cwd: '/Users/x/Desktop/goaly' };
+    assert.ok(o.matches('', g));
+    assert.ok(o.matches('GOA desk', g));
+    assert.ok(o.matches('#12', g));
+    assert.ok(!o.matches('goaly api', g));
 });

@@ -1,5 +1,42 @@
 import UIKit
 import Capacitor
+import GameController
+
+// Local Capacitor plugin: the web client cannot inspect Bluetooth devices,
+// but Game Controller reports whether iOS has a hardware keyboard attached.
+@objc(HardwareKeyboardPlugin)
+public class HardwareKeyboardPlugin: CAPPlugin, CAPBridgedPlugin {
+    public let identifier = "HardwareKeyboardPlugin"
+    public let jsName = "HardwareKeyboard"
+    public let pluginMethods: [CAPPluginMethod] = [
+        CAPPluginMethod(name: "isConnected", returnType: CAPPluginReturnPromise)
+    ]
+
+    override public func load() {
+        NotificationCenter.default.addObserver(self, selector: #selector(keyboardChanged),
+                                               name: .GCKeyboardDidConnect, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(keyboardChanged),
+                                               name: .GCKeyboardDidDisconnect, object: nil)
+    }
+
+    deinit { NotificationCenter.default.removeObserver(self) }
+
+    @objc func isConnected(_ call: CAPPluginCall) {
+        call.resolve(["connected": GCKeyboard.coalesced != nil])
+    }
+
+    @objc private func keyboardChanged(_ notification: Notification) {
+        notifyListeners("change", data: ["connected": GCKeyboard.coalesced != nil])
+    }
+}
+
+@objc(SoaBridgeViewController)
+public class SoaBridgeViewController: CAPBridgeViewController {
+    override open func capacitorDidLoad() {
+        super.capacitorDidLoad()
+        bridge?.registerPluginInstance(HardwareKeyboardPlugin())
+    }
+}
 
 @UIApplicationMain
 class AppDelegate: UIResponder, UIApplicationDelegate {

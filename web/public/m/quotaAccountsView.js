@@ -13,12 +13,190 @@ function el(tag, attrs = {}, children = []) {
     return node;
 }
 const button = (text, label, fn) => el('button', { type: 'button', text, 'aria-label': label, onclick: fn });
-const duration = ms => {
-    const minutes = Math.max(0, Math.ceil(ms / 60000)), hours = Math.floor(minutes / 60);
-    return hours >= 24 ? `${Math.floor(hours / 24)}d ${hours % 24}h` : hours ? `${hours}h ${minutes % 60}m` : `${minutes}m`;
+// ── Shared figures (2026-11-19) ─────────────────────────────────────────
+// Pure helpers that reproduce the desktop TOKEN USAGE card (assets/widgets.js)
+// number for number, so the phone sheet and the sidebar never disagree on a
+// burn rate, a dollar figure, a range or which rings a card draws.
+export const fmtTok = n => {
+    n = n || 0;
+    if (n >= 1e6) return (n / 1e6).toFixed(n >= 1e7 ? 0 : 1) + 'M';
+    if (n >= 1e3) return (n / 1e3).toFixed(n >= 1e5 ? 0 : 1) + 'k';
+    return String(Math.round(n));
 };
-const number = n => n >= 1e6 ? (n / 1e6).toFixed(1).replace(/\.0$/, '') + 'M' : n >= 1e3 ? Math.round(n / 1e3) + 'k' : String(Math.round(n));
-const money = n => Number.isFinite(n) ? '≈$' + (n >= 1000 ? (n / 1000).toFixed(1) + 'k' : n >= 10 ? Math.round(n) : n.toFixed(2)) : '—';
+// Dollars always carry cents; only five-figure sums collapse to k on a card.
+const usdFmt = new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+export const fmtUsd = n => '$' + usdFmt.format(Number.isFinite(n) ? n : 0);
+export const fmtUsdTight = n => {
+    if (!Number.isFinite(n)) return '—';
+    if (n >= 10000) return '$' + (n / 1000).toFixed(1) + 'k';
+    return fmtUsd(n);
+};
+export const fmtDur = ms => {
+    const s = Math.max(0, Math.round(ms / 1000));
+    const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60);
+    if (h >= 24) return `${Math.floor(h / 24)}d ${h % 24}h`;
+    return h ? `${h}h ${m}m` : `${m}m`;
+};
+// Per-session "leaning hard on the model" thresholds (est. USD), the same as
+// soa-usage-alert and the desktop TOP SESSIONS highlight.
+export const HOT_COST = { block: 20, today: 60 };
+// Burn as shown: the mean of the last BURN_AVG_MIN one-minute buckets.
+export const BURN_AVG_MIN = 5;
+export const burnAvg = h => {
+    const v = (h || []).slice(-BURN_AVG_MIN).filter(n => n !== null);
+    return v.length ? v.reduce((s, n) => s + n, 0) / v.length : null;
+};
+// The last 12 one-minute buckets, or null when the collector reading is not
+// current. Missing/negative buckets stay gaps (null), never made-up zeros.
+export function burnHistory(activity, fresh = true, now = Date.now()) {
+    const series = activity?.series;
+    const current = fresh && activity?.available !== false && activity?.hasData &&
+        Number.isFinite(activity?.updatedAt) && Math.abs(now - activity.updatedAt) < 15000;
+    const valid = current && Array.isArray(series) && series.length >= 1 && activity.seriesMinutes === series.length &&
+        Number.isFinite(series.at(-1)) && series.at(-1) >= 0;
+    return valid ? series.slice(-12).map(n => Number.isFinite(n) && n >= 0 ? n : null) : null;
+}
+// Shared zero-based bar scale: the next 1/2/5/10 step above the peak.
+export function burnCeiling(histories) {
+    const peak = Math.max(0, ...histories.flatMap(h => h || []).filter(n => n !== null));
+    const magnitude = 10 ** Math.floor(Math.log10(peak || 1));
+    return [1, 2, 5, 10].map(n => n * magnitude).find(n => n >= peak) || magnitude * 10;
+}
+export function burnReading(activity, history) {
+    const burn = burnAvg(history);
+    return {
+        burn,
+        value: burn === null ? '—' : `${activity?.partialHistory && burn > 0 ? '≈' : ''}${fmtTok(burn)}`,
+        unit: burn === null ? '' : ' tok/min',
+        title: burn === null ? 'Current token activity is unavailable.' :
+            'Burn, 5-minute average: recorded tokens per minute over the last 5 minutes on this device. Includes input, output and cache tokens. Refreshes every 2.5 seconds as usage records arrive.' +
+            (activity?.partialHistory ? ' Some local history is incomplete; this rate is approximate.' : ''),
+    };
+}
+// windowStatus.session: 'reported' | 'not-reported' | 'retired'.
+export const sessionRetired = q => q?.windowStatus?.session === 'retired';
+export const sessionReported = q => q?.windowStatus?.session === 'reported' || (q?.windowStatus?.session !== 'retired' && !!q?.windows?.session);
+// 'single' = the weekly ring alone. A provider that merely does not report a
+// session window follows its neighbour, so side-by-side cards match.
+export function cardLayout(q, other) {
+    if (sessionRetired(q)) return 'single';
+    if (sessionReported(q)) return 'dual';
+    return sessionRetired(other) ? 'single' : 'dual';
+}
+export const blockRowShown = (claude, codex) => cardLayout(claude, codex) === 'dual' && cardLayout(codex, claude) === 'dual';
+export const limitCurrent = (w, now = Date.now()) => Number.isFinite(w?.usedPercent) && w.usedPercent >= 0 && w.usedPercent <= 100 &&
+    (w.resetsAt == null || w.resetsAt > now);
+export const periodLabel = (key, w) => {
+    const d = w?.windowMinutes || (key === 'weekly' ? 10080 : 300);
+    return d % 1440 === 0 ? `${d / 1440}d` : d % 60 === 0 ? `${d / 60}h` : `${d}m`;
+};
+// API-list-price estimates; never a bill. cells.* is null where unknown.
+export function costFor(provider, activity, codexCosts, { quotaFresh = true, blockRow = true, now = Date.now() } = {}) {
+    const NONE = { block: null, today: null, week: null };
+    if (provider === 'codex') {
+        const data = codexCosts, age = now - data?.updatedAt;
+        const fresh = quotaFresh && data?.available && data.status === 'ready' &&
+            data.basis === 'standard-api-equivalent' && Number.isFinite(age) && age >= -5000 && age <= 15000;
+        const cells = { ...NONE }, partial = {}, details = {};
+        const basis = 'Estimated USD at Standard API prices for tokens recorded on this device; not subscription charges.';
+        const labels = { block: data?.blockBasis === 'quota-window' ? 'Current 5-hour quota window' : 'Last 5 hours',
+            today: 'Today, since local midnight', week: 'Last 7 days' };
+        for (const key of Object.keys(cells)) {
+            const w = data?.windows?.[key];
+            if (fresh && Number.isFinite(w?.cost) && w.cost >= 0) cells[key] = w.cost;
+            partial[key] = !!w?.partial;
+            details[key] = `${labels[key]}: ${cells[key] === null ? 'unavailable' : `≈${fmtUsd(cells[key])}`}. ${basis}` +
+                (w?.unpriced ? ` ${w.unpriced} responses have no published rate or usable token count and are excluded (*).` : '') +
+                (data?.unreadableFiles ? ' Some local records could not be read (*).' : '');
+        }
+        return { cells, partial, details, hot: cells.block !== null && cells.block >= HOT_COST.block,
+            title: fresh ? basis : data?.status === 'indexing' ? 'Reading local Codex usage records…' : 'Codex cost data unavailable. Retrying.' };
+    }
+    const b = activity?.block, today = activity?.today, week = activity?.week;
+    const live = !!(b && b.active && Number.isFinite(b.cost));
+    const cells = {
+        block: live ? b.cost : null,
+        today: Number.isFinite(today?.cost) ? today.cost : null,
+        week: Number.isFinite(week?.cost) ? week.cost : null,
+    };
+    if (cells.block === null && cells.today === null && cells.week === null) {
+        return { cells: NONE, partial: {}, details: {}, hot: false, title: 'No usage records on this device yet, so there is nothing to price.' };
+    }
+    return { cells, partial: {}, details: {}, hot: live && b.cost >= HOT_COST.block,
+        title: [
+            'Estimated from the token records on this device at API list prices. This is NOT a bill — a subscription does not charge these amounts, and other devices are not counted.',
+            !blockRow ? '' :
+            live ? `This 5-hour block: ≈${fmtUsd(b.cost)}${Number.isFinite(b.projectedCost) ? `, on track for ≈${fmtUsd(b.projectedCost)} by its reset` : ''}.`
+                 : 'No 5-hour block is active right now, so 5H is blank.',
+            Number.isFinite(today?.cost) ? `Today, since midnight: ≈${fmtUsd(today.cost)}.` : '',
+            Number.isFinite(week?.cost) ? `Last 7 days: ≈${fmtUsd(week.cost)}.` : '',
+        ].filter(Boolean).join(' ') };
+}
+// Range: weekly pace first; a still-reported session window only as fallback.
+export function rangeFor(quota, layout, quotaFresh = true, now = Date.now()) {
+    const windows = quotaFresh && quota?.status !== 'unavailable' ? Object.entries(quota?.windows || {})
+        .filter(([, w]) => limitCurrent(w, now) && Number.isFinite(w.updatedAt) && w.updatedAt > 0 && w.updatedAt <= now + 5000 && now - w.updatedAt <= 300000)
+        .map(([key, w]) => ({ key, w, pace: quota.pace?.[key] })) : [];
+    const usable = windows.filter(({ w, pace }) => pace?.updatedAt === w.updatedAt && Number.isFinite(pace?.remainingMs) && pace.remainingMs >= 0 &&
+        ['limited', 'estimated', 'reset-first'].includes(pace.state));
+    const candidates = usable.filter(({ key }) => key !== 'session' || layout === 'dual');
+    const weeklyPace = candidates.find(({ key }) => key === 'weekly');
+    const beforeReset = candidates.filter(({ pace }) => pace.state !== 'reset-first');
+    const choice = weeklyPace || (beforeReset.length ? beforeReset : candidates).sort((a, b) => a.pace.remainingMs - b.pace.remainingMs)[0];
+    const sessionFirst = choice?.key === 'weekly' && candidates.find(({ key, pace }) => key === 'session' &&
+        ['limited', 'estimated'].includes(pace.state) && pace.remainingMs < choice.pace.remainingMs);
+    const trend = !windows.length ? 'unknown' : windows.every(({ pace }) => pace?.state === 'steady') ? 'steady' : 'warming';
+    const out = { value: '—', state: choice?.pace.state || trend, window: choice?.key || '',
+        title: !windows.length ? 'No current quota reading is available to estimate range.' :
+            trend === 'steady' ? 'The reported percentage has not moved. An unchanged percentage cannot establish unlimited range.' :
+            'Range uses up to 10 minutes of official quota changes, with at least 2 minutes of observations.' };
+    if (choice) {
+        const { key, w, pace } = choice;
+        const windowName = key === 'weekly' ? 'Weekly' : w.windowMinutes === 300 ? '5h' : `${w.windowMinutes / 60}h`;
+        out.value = pace.state === 'limited' ? 'At limit' : pace.state === 'reset-first' ? 'Reset first' :
+            pace.remainingMs < 60000 ? '≈ <1m' : `≈ ${fmtDur(pace.remainingMs)}`;
+        out.title = pace.state === 'limited' ? `${windowName} quota is at 100% in the latest report.` :
+            `${windowName} quota only. Estimated time to 100% at the recent pace, based on ${Math.round(pace.sampledMs / 60000)} minutes of official account readings. ` +
+            (pace.state === 'reset-first' ? 'This quota resets before the projected limit.' : 'The estimate changes with your usage.') +
+            (Number.isFinite(pace.percentPerHour) ? ` Recent consumption: ${pace.percentPerHour.toFixed(1)} percentage points/hour.` : '') +
+            (sessionFirst ? ` The 5-hour session quota is on pace to run out sooner, in about ${fmtDur(sessionFirst.pace.remainingMs)}.` : '');
+    }
+    return out;
+}
+// Live figures count up instead of jumping once per poll: roll(el, [numbers],
+// render) tweens linearly over ROLL_MS on one shared animation frame loop. The
+// first value, a hidden page and prefers-reduced-motion set the text directly.
+const ROLL_MS = 2400;
+const rolling = new Set();
+let rollRaf = 0;
+const rollReduced = () => { try { return matchMedia('(prefers-reduced-motion: reduce)').matches; } catch (_) { return false; } };
+function rollFrame(now) {
+    rollRaf = 0;
+    for (const node of rolling) {
+        const r = node._qaRoll;
+        const k = Math.min(1, (now - r.start) / ROLL_MS);
+        r.cur = r.to.map((t, i) => r.from[i] + (t - r.from[i]) * k);
+        node.textContent = r.render(r.cur);
+        if (k >= 1) rolling.delete(node);
+    }
+    if (rolling.size) rollRaf = requestAnimationFrame(rollFrame);
+}
+export function roll(node, values, render) {
+    if (!node) return;
+    const to = values.map(v => (Number.isFinite(v) ? v : 0));
+    const r = node._qaRoll;
+    if (!r || r.to.length !== to.length || document.hidden || rollReduced()) {
+        node._qaRoll = { from: to, to, cur: to, start: 0, render };
+        rolling.delete(node);
+        node.textContent = render(to);
+        return;
+    }
+    if (to.every((t, i) => t === r.to[i])) { r.render = render; if (!rolling.has(node)) node.textContent = render(r.cur); return; }
+    node._qaRoll = { from: r.cur, to, cur: r.cur, start: performance.now(), render };
+    rolling.add(node);
+    if (!rollRaf) rollRaf = requestAnimationFrame(rollFrame);
+}
+export function unroll(node) { if (node) { rolling.delete(node); node._qaRoll = null; } }
 const providerName = p => p === 'codex' ? 'Codex' : 'Claude';
 let sequence = 0;
 export class QuotaAccountsView {
@@ -78,12 +256,15 @@ export class QuotaAccountsView {
         }
         this.details.hidden = !account || !!(account.system && this.onDetails);
         if (this.details.hidden) return;
-        const q = account.quota || {}, rows = [el('strong', { text: account.label })];
-        for (const [key, label] of [['weekly', 'Weekly'], ['session', q.windows?.session?.windowMinutes === 300 ? 'Session · 5h' : 'Session']]) {
-            const w = q.windows?.[key];
-            if (!w || !Number.isFinite(w.usedPercent) || w.resetsAt !== null && w.resetsAt <= Date.now()) continue;
+        const q = account.quota || {}, rows = [el('strong', { text: account.label })], layout = this.layoutFor(account);
+        for (const key of ['weekly', 'session']) {
+            const w = q.windows?.[key], minutes = w?.windowMinutes;
+            if (key === 'session' && layout === 'single' || !limitCurrent(w)) continue;
+            const label = key === 'weekly' ? (minutes && minutes !== 10080 ? `${minutes / 1440}-day` : 'Weekly') :
+                (minutes && minutes !== 300 ? (minutes % 60 === 0 ? `${minutes / 60}-hour` : `${minutes}-minute`) : 'Session · 5h');
+            const left = Number.isFinite(w.resetsAt) && w.resetsAt > 0 ? w.resetsAt - Date.now() : null;
             rows.push(el('div', { class: 'qa-detail-row' }, [el('span', { text: label }), el('strong', { text: `${Math.round(w.usedPercent)}%` }),
-                el('span', { class: 'qa-detail-reset', text: Number.isFinite(w.resetsAt) ? `Resets in ${duration(w.resetsAt - Date.now())}` : 'Reset not reported' })]));
+                el('span', { class: 'qa-detail-reset', text: left === null ? 'Reset not reported' : left > 0 ? `Resets in ${fmtDur(left)}` : 'Awaiting reset update' })]));
         }
         if (rows.length === 1) rows.push(el('span', { text: 'Usage not reported' }));
         const source = q.source === 'codex-app-server' ? 'Codex' : q.source === 'claude-code-statusline' ? 'Claude Code' : 'Claude';
@@ -151,7 +332,17 @@ export class QuotaAccountsView {
         this.render(); return true;
     }
     setOffline() { if (!this.dead) { this.online = false; this.render(); } }
-    setActivity(provider, data, costs) { this.activity[provider] = { data, costs }; this.renderCards(); }
+    // fresh = the last read of this provider's local collector succeeded (the
+    // desktop's _<src>Fresh); desktop callers omit it.
+    setActivity(provider, data, costs, fresh = true) { this.activity[provider] = { data, costs, fresh }; this.renderCards(); }
+    // The two local providers' quota readings, for layout decisions.
+    providerQuota(provider) { return this.data?.data?.[provider] || this.data?.accounts.find(a => a.system && a.provider === provider)?.quota || null; }
+    layoutFor(account) {
+        // Desktop _cardLayout(key): a saved account's card key is never
+        // 'claude', so its neighbour is always the local Claude card.
+        const other = account.system ? (account.provider === 'claude' ? 'codex' : 'claude') : 'claude';
+        return cardLayout(account.system ? this.providerQuota(account.provider) || account.quota : account.quota, this.providerQuota(other));
+    }
     createRow(account) {
         const name = el('input', { type: 'text', maxlength: '48', 'aria-label': `Name for ${account.label}`, autocomplete: 'off',
             onchange: () => this.act({ action: 'update', id: account.id, label: name.value }) });
@@ -256,15 +447,21 @@ export class QuotaAccountsView {
             return;
         }
         const accounts = this.data.accounts.filter(a => a.visible), ids = new Set(accounts.map(a => a.id));
-        this.grid.classList.toggle('qa-has-session-cost', accounts.some(a => a.system && a.quota?.windows?.session));
+        // The 5-hour cost row exists only while both local cards still have a
+        // session window; otherwise it goes on every card and TODAY leads.
+        const blockRow = blockRowShown(this.providerQuota('claude'), this.providerQuota('codex'));
+        this.grid.classList.toggle('qa-has-session-cost', blockRow);
         for (const [id, c] of this.cards) if (!ids.has(id)) { c.card.remove(); this.cards.delete(id); }
         this.empty.hidden = accounts.length > 0;
         const now = Date.now();
+        // One zero-based scale for both providers' bars, as on the desktop.
+        const histories = Object.fromEntries(['claude', 'codex'].map(p => [p, burnHistory(this.activity[p]?.data, this.activity[p]?.fresh, now)]));
+        const ceiling = burnCeiling(Object.values(histories));
         for (const a of accounts) {
             const c = this.cards.get(a.id) || this.createCard(a), q = a.quota || {}, paused = !this.data.monitoring || !a.enabled;
-            const current = w => w && Number.isFinite(w.usedPercent) && (w.resetsAt === null || w.resetsAt > now);
-            const week = current(q.windows?.weekly) ? q.windows.weekly : null;
-            const session = current(q.windows?.session) ? q.windows.session : null;
+            const layout = this.layoutFor(a);
+            const week = limitCurrent(q.windows?.weekly, now) ? q.windows.weekly : null;
+            const session = layout === 'dual' && limitCurrent(q.windows?.session, now) ? q.windows.session : null;
             const fresh = this.online && !paused && q.status === 'ready' && q.updatedAt && now - q.updatedAt < 300000;
             c.title.textContent = a.label; c.title.title = a.label;
             c.hide.setAttribute('aria-label', `Hide ${a.label} from panel`); c.hide.disabled = !this.online;
@@ -274,55 +471,86 @@ export class QuotaAccountsView {
             c.gauge.disabled = paused;
             c.percent.textContent = week ? `${Math.round(week.usedPercent)}%` : '—';
             c.sessionPct.textContent = session ? `${Math.round(session.usedPercent)}%` : '—';
-            c.gauge.dataset.layout = session || a.provider === 'codex' && this.data.accounts.some(x => x.provider === 'claude' && x.visible && x.quota?.windows?.session) ? 'dual' : 'single';
+            c.period.textContent = periodLabel('weekly', q.windows?.weekly);
+            c.sessionRow.firstChild.textContent = periodLabel('session', q.windows?.session);
+            c.gauge.dataset.layout = layout;
             for (const [row, w] of [[c.percent.parentNode, week], [c.sessionRow, session]]) row.dataset.level = w?.usedPercent >= 95 ? 'critical' : w?.usedPercent >= 80 ? 'high' : '';
             for (const [key, w] of [['weekly', week], ['session', session]]) {
                 const r = c.rings[key];
                 r.circle.setAttribute('stroke-dashoffset', String(r.length * (1 - (w?.usedPercent || 0) / 100)));
                 r.circle.style.visibility = w && w.usedPercent > 0 ? '' : 'hidden';
-                r.group.style.display = key === 'session' && c.gauge.dataset.layout === 'single' ? 'none' : '';
+                r.group.style.display = key === 'session' && layout === 'single' ? 'none' : '';
                 r.group.dataset.level = w?.usedPercent >= 95 ? 'critical' : w?.usedPercent >= 80 ? 'high' : '';
             }
             c.session.textContent = session ? `${session.windowMinutes === 300 ? '5h' : 'Session'} · ${Math.round(session.usedPercent)}%` : '';
             c.session.hidden = true;
-            const next = [week, session].filter(w => w && Number.isFinite(w.resetsAt)).sort((a, b) => a.resetsAt - b.resetsAt)[0];
-            c.reset.textContent = next ? `↻ ${next === week ? '7d' : '5h'} ${duration(next.resetsAt - now)}` : '—';
-            c.reset.title = next ? `${next === week ? 'Weekly' : 'Session'} resets ${new Date(next.resetsAt).toLocaleString()}` : 'Reset time not reported';
+            const next = [['weekly', week], ['session', session]].filter(([, w]) => w && Number.isFinite(w.resetsAt)).sort((x, y) => x[1].resetsAt - y[1].resetsAt)[0];
+            const left = next ? fmtDur(next[1].resetsAt - now) : '—';
+            c.reset.textContent = next ? `↻ ${periodLabel(next[0], next[1])} ${left}` : '—';
+            c.reset.title = next ? `Next reset: ${next[0] === 'session' ? 'session' : 'weekly'} quota in ${left}. ${new Date(next[1].resetsAt).toLocaleString()}` : 'Next reset time not reported.';
             const connection = q.connection?.state;
             c.state.textContent = !this.online ? 'Offline' : paused ? 'Paused' : connection === 'sign-in-required' ? 'Connect in Accounts' : connection === 'reconnect' ? 'Reconnect' : q.official?.error === 'rate limited' && !fresh ? `Rate limited · retrying${Number.isFinite(q.official.retryAt) ? ' at ' + new Date(q.official.retryAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : ''}` :
                 !q.available ? 'Waiting for usage' : !fresh ? 'Cached' : '';
             c.state.title = q.updatedAt ? `Last reading ${new Date(q.updatedAt).toLocaleString()}` : 'No reading yet';
             c.state.hidden = !c.state.textContent;
             c.resume.hidden = !paused; c.resume.disabled = !this.online;
-            const pace = q.pace?.weekly;
-            c.range.textContent = fresh && pace?.state === 'limited' ? 'At limit' : fresh && pace?.state === 'estimated' ? `Range ≈ ${duration(pace.remainingMs)}` : fresh && pace?.state === 'reset-first' ? 'Reset before limit' : '';
-            c.range.hidden = !c.range.textContent;
-            this.paintActivity(a, c, fresh);
+            const range = rangeFor(q, layout, this.online, now);
+            c.range.textContent = `Range ${range.value}`;
+            c.range.title = range.title;
+            c.range.dataset.state = range.state;
+            c.range.dataset.rangeWindow = range.window;
+            c.range.hidden = false; // desktop paints Range on paused cards too
+            this.paintActivity(a, c, { histories, ceiling, blockRow });
         }
         this.renderDetails();
     }
-    paintActivity(a, c, fresh) {
-        const entry = a.system && this.activity[a.provider], d = entry?.data;
-        const valid = fresh && d?.available !== false && d?.hasData && Number.isFinite(d.updatedAt) && Date.now() - d.updatedAt < 15000;
-        c.activity.hidden = !valid;
-        if (!valid) return;
-        // These older local collectors are provider-wide. Explicitly label the
-        // scope; never attach their totals to additional account profiles.
-        const series = Array.isArray(d.series) ? d.series.slice(-12) : [];
-        const burn = series.at(-1);
-        const costsFresh = entry?.costs?.available && entry.costs.status === 'ready' && Number.isFinite(entry.costs.updatedAt) && Date.now() - entry.costs.updatedAt < 15000;
-        const cost = a.provider === 'codex' ? (costsFresh ? entry.costs.windows : null) : { today: d.today, week: d.week, block: d.block?.active ? d.block : null };
-        const signature = JSON.stringify([series, cost, !!a.quota?.windows?.session]);
-        if (c.activity.dataset.signature === signature) return;
-        c.activity.dataset.signature = signature;
-        const top = el('div', { class: 'qa-local-burn' }, [el('span', { text: 'This Mac' }), el('strong', { text: Number.isFinite(burn) ? (d.partialHistory ? '≈' : '') + number(burn) + ' tok/min' : '—' })]);
-        const chart = el('div', { class: 'qa-bars', role: 'img', 'aria-label': 'Local token activity, one-minute bars' });
-        const max = Math.max(1, ...Object.values(this.activity).flatMap(e => Date.now() - e.data?.updatedAt < 15000 ? e.data?.series || [] : []).filter(Number.isFinite));
-        for (const value of series) { const bar = el('i'); bar.style.height = (Number.isFinite(value) ? Math.max(1, value / max * 100) : 0) + '%'; chart.append(bar); }
-        const windows = [...(a.quota?.windows?.session ? [['block', '5h']] : []), ['today', 'Today'], ['week', '7d']];
-        const costs = el('div', { class: 'qa-local-costs', title: 'Local API-price estimates, not subscription charges or all-account spend. An asterisk means some records could not be priced.' },
-            windows.map(([key, label]) => el('span', { 'data-period': key, text: label + ' ' + money(cost?.[key]?.cost) + (cost?.[key]?.partial ? '*' : '') })));
-        c.activity.replaceChildren(top, chart, costs);
+    createActivity(c) {
+        const burnLabel = el('span', { text: 'Burn' }), burnValue = el('strong');
+        const burn = el('div', { class: 'qa-local-burn' }, [burnLabel, burnValue]);
+        const chart = el('div', { class: 'qa-bars', role: 'img' });
+        const bars = Array.from({ length: 12 }, () => { const bar = el('i'); chart.append(bar); return bar; });
+        const cells = {};
+        for (const [key, label] of [['block', 'Cost 5h'], ['today', 'Today'], ['week', '7d']]) {
+            const l = el('span', { class: 'qa-cost-l', text: label }), v = el('span', { class: 'qa-cost-v', text: '—' });
+            cells[key] = { el: el('span', { 'data-period': key }, [l, ' ', v]), l, v };
+        }
+        const costs = el('div', { class: 'qa-local-costs' }, Object.values(cells).map(x => x.el));
+        c.activity.replaceChildren(burn, chart, costs);
+        return (c.act = { burn, burnValue, chart, bars, costs, cells });
+    }
+    paintActivity(a, c, { histories, ceiling, blockRow }) {
+        // The local collectors are provider-wide: only the two local CLI cards
+        // carry them, never additional account profiles. Shown regardless of
+        // the account quota's freshness; burn reads — once the reading ages.
+        const entry = a.system ? this.activity[a.provider] : null;
+        c.activity.hidden = !entry;
+        if (!entry) return;
+        const x = c.act || this.createActivity(c), d = entry.data, history = histories[a.provider];
+        const reading = burnReading(d, history);
+        x.burnValue.textContent = reading.value + reading.unit;
+        x.burn.title = reading.title;
+        const chartTitle = history ? `${history.length} min · 1-min bars · shared scale 0–${fmtTok(ceiling)} tok/min` : 'Burn history unavailable';
+        x.chart.style.visibility = history ? '' : 'hidden';
+        x.chart.title = chartTitle; x.chart.setAttribute('aria-label', chartTitle);
+        x.chart.dataset.scale = String(ceiling);
+        x.bars.forEach((bar, i) => {
+            const n = history?.[i - (12 - history.length)] ?? null;
+            bar.style.height = (n === null ? 0 : 100 * n / ceiling) + '%';
+            bar.dataset.tokens = n === null ? '' : String(n);
+        });
+        const money = costFor(a.provider, d, entry.costs, { quotaFresh: this.online, blockRow });
+        x.costs.title = money.title;
+        x.cells.block.el.hidden = !blockRow;
+        x.cells.today.l.textContent = blockRow ? 'Today' : 'Cost today';
+        for (const [key, cell] of Object.entries(x.cells)) {
+            const n = money.cells[key];
+            if (n === null || n === undefined) { unroll(cell.v); cell.v.textContent = '—'; }
+            else { const star = money.partial?.[key] ? '*' : ''; roll(cell.v, [n], ([v]) => `≈${fmtUsdTight(v)}${star}`); }
+            cell.el.title = money.details?.[key] || money.title;
+            cell.el.classList.toggle('unknown', n === null || n === undefined);
+            cell.el.dataset.state = key === 'block' && money.hot ? 'hot' :
+                key === 'today' && !blockRow && Number.isFinite(n) && n >= HOT_COST.today ? 'hot' : '';
+        }
     }
     destroy() { this.dead = true; for (const c of this.controllers) c.abort(); this.controllers.clear(); this.root.remove(); }
 }

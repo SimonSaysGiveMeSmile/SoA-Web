@@ -1006,6 +1006,23 @@ function collectFromDOM(prev) {
     };
 }
 
+// PERMISSIONS: the sidebar's permissions panel, mounted on first open of the
+// tab. Same module URL as app.js imports, so it shares the live instance.
+const WIDGETS_URL = '/assets/widgets.js?v=vms-20261208b';
+function buildPermissionsPane(close, onDispose) {
+    const pane = el('div', { class: 'settings-perms' });
+    const hint = el('p', { class: 'settings-hint', text: tr('widget.permissions.help') });
+    const host = el('div', { class: 'settings-perms-host' });
+    pane.append(hint, host);
+    pane._mount = () => {
+        if (pane._mounted) return;
+        pane._mounted = true;
+        import(WIDGETS_URL).then(m => onDispose(m.mountPermissionsPane(host, { close })))
+            .catch(() => { host.textContent = 'Permissions could not load. Reload and try again.'; });
+    };
+    return pane;
+}
+
 export function openSettingsModal({ tab: openTab } = {}) {
     if (document.getElementById('settings-modal')) return;
 
@@ -1014,7 +1031,11 @@ export function openSettingsModal({ tab: openTab } = {}) {
     // transparent click-catcher that still closes on an outside click / Escape.
     const backdrop = el('div', { class: 'soa-modal-backdrop soa-settings-drop', id: 'settings-modal' });
     const card = el('div', { class: 'soa-modal soa-settings' });
-    const close = () => { backdrop.remove(); document.removeEventListener('keydown', escHandler); };
+    let disposePerms = null;
+    const close = () => {
+        backdrop.remove(); document.removeEventListener('keydown', escHandler);
+        if (disposePerms) { try { disposePerms(); } catch (_) {} disposePerms = null; }
+    };
     const escHandler = e => { if (e.key === 'Escape') close(); };
     document.addEventListener('keydown', escHandler);
     backdrop.addEventListener('click', e => { if (e.target === backdrop) close(); });
@@ -1029,9 +1050,11 @@ export function openSettingsModal({ tab: openTab } = {}) {
         connection: buildConnPane(),
         env:        buildEnvPane(),
         automation: buildAutomationPane(),
+        permissions: buildPermissionsPane(() => close(), d => { if (backdrop.isConnected) disposePerms = d; else d(); }),
     };
     Object.values(panes).forEach(p => p.classList.add('settings-pane'));
     (panes[defaultTab] || panes.appearance).classList.add('settings-pane--active');
+    if (defaultTab === 'permissions') panes.permissions._mount();
 
     const tabDefs = [
         ['profile',    'Profile'],
@@ -1041,6 +1064,7 @@ export function openSettingsModal({ tab: openTab } = {}) {
         ['connection', tr('settings.tab.connection')],
         ['env',        tr('settings.tab.env')],
         ['automation', tr('settings.tab.automation')],
+        ['permissions', tr('widget.permissions')],
     ];
     const tabs = tabDefs.map(([k, label]) => {
         const isActive = k === defaultTab;
@@ -1050,6 +1074,7 @@ export function openSettingsModal({ tab: openTab } = {}) {
             card.querySelectorAll('.settings-pane').forEach(x => x.classList.remove('settings-pane--active'));
             t.classList.add('settings-tab--active');
             panes[k].classList.add('settings-pane--active');
+            if (panes[k]._mount) panes[k]._mount();
         });
         return t;
     });

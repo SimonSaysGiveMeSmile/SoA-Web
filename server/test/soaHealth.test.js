@@ -455,3 +455,20 @@ test('companion: parseHealthLink reads the push link; healthLinkHash round-trips
     assert.equal(m.parseHealthLink(''), null);
     assert.equal(m.parseHealthLink('#health=abcd&pid=1').pid, null);
 });
+
+test('storage parsers: df, smartctl NVMe log, ioreg byte counters', () => {
+    const h = require('../../scripts/soa-health');
+    const d = h.parseDfRoot('Filesystem 1024-blocks Used Available Capacity Mounted\n/dev/disk3s1 1000000 900000 100000 90% /');
+    assert.equal(d.totalBytes, 1000000 * 1024);
+    assert.equal(d.freeBytes, 100000 * 1024);
+    assert.equal(d.usedPct, 90);
+    assert.equal(h.parseDfRoot(''), null);
+    const s = h.parseSmart({ model_name: 'X', nvme_smart_health_information_log: { percentage_used: 4, available_spare: 100, media_errors: 0, data_units_written: 2, data_units_read: 3, power_on_hours: 10 } });
+    assert.equal(s.wearPct, 4);
+    assert.equal(s.writtenBytes, 2 * 512000);
+    assert.equal(s.readBytes, 3 * 512000);
+    assert.equal(h.parseSmart({}), null);
+    const io = h.parseIoreg('"Bytes (Read)"=5 "Bytes (Write)"=7 | "Bytes (Read)"=50 "Bytes (Write)"=70');
+    assert.deepEqual(io, { writtenBytes: 70, readBytes: 50 });
+    assert.equal(h.parseIoreg('nothing'), null);
+});

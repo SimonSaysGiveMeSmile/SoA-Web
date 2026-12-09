@@ -402,8 +402,15 @@ function sessionMaps(hours = 72) {
 //   - everything interpolated is validated or single-quoted: these lines are
 //     typed into a live shell.
 // `--last` / `--continue` survive only where there was never an id at all.
+// Every Codex launch skips the startup update check. Its prompt defaults to
+// "Update now" (a `curl … | sh` reinstall), so the first Enter that
+// automation types into a freshly resumed tab — auto-resume's `continue`, a
+// nudge, a replayed prompt — would run an installer instead of reaching the
+// conversation. Updating Codex stays the owner's call, made by hand.
 const CODEX_NO_UPDATE = ' -c check_for_update_on_startup=false';   // an update prompt would eat the resume
-const SAFE_SID = /^[A-Za-z0-9_-]{8,128}$/;
+// Real ids are UUIDs; the rule only has to keep the line shell-safe and not
+// let an id read as a flag (no leading '-').
+const SAFE_SID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const SAFE_MODEL = /^[A-Za-z0-9._:\[\]-]{1,64}$/;
 function shellQuote(s) { return `'${String(s).replace(/'/g, `'\\''`)}'`; }
 
@@ -551,7 +558,7 @@ function extractCtxPct(text) {
 // ultracode") — the transcript carries the model but not the effort, so we read
 // it off the same footer the status detector sees. Whitespace-flexible: the
 // cursor-positioned footer strips to no spaces ("◉xhigh·/effort").
-const EFFORT_LV = 'ultracode|xhigh|high|medium|low|minimal';
+const EFFORT_LV = 'ultracode|ultra|max|xhigh|high|medium|low|minimal';
 function extractEffort(text) {
     if (!text) return null;
     const t = strip(String(text)).slice(-1000);
@@ -576,14 +583,19 @@ const SUBMIT_DELAY_MS = Math.max(0, parseInt(process.env.SOA_WEB_SUBMIT_DELAY_MS
 // when the Tab is GC'd; node-pty has no per-tab write lock of its own.
 const _submitChain = new WeakMap();
 function submitToTab(tab, text) {
-    if (!tab) return;
+    if (!tab) return Promise.resolve(false);
     const prev = _submitChain.get(tab) || Promise.resolve();
     const next = prev.then(() => new Promise((resolve) => {
-        try { tab.write(String(text)); } catch (_) { return resolve(); }
-        const t = setTimeout(() => { try { tab.write('\r'); } catch (_) {} resolve(); }, SUBMIT_DELAY_MS);
+        if (tab.exited) return resolve(false);
+        try { tab.write(String(text)); } catch (_) { return resolve(false); }
+        const t = setTimeout(() => {
+            if (tab.exited) return resolve(false);
+            try { tab.write('\r'); resolve(true); } catch (_) { resolve(false); }
+        }, SUBMIT_DELAY_MS);
         if (t.unref) t.unref();
     }));
     _submitChain.set(tab, next.catch(() => {}));
+    return next;
 }
 
 // Chain-aware raw write (NO trailing Enter). Shares the per-tab FIFO with
@@ -607,6 +619,12 @@ function writeToTab(tab, text) {
 // NOT — a bare `claude` there starts a FRESH session, losing pre-restart
 // context (see feedback: never bare-claude after a restart), so the restore
 // paths pass coldFallback:false and a failed resume leaves the shell.
+// Shell-side form of index.js's SANE_TERM_RESET: mouse tracking
+// (1000/1002/1003/1006/1015), alt screen (1049), bracketed paste (2004), cursor
+// shown, keypad normal. Single-quoted so the shell passes the escapes to printf
+// verbatim. `;` (not `&&`) around the CLI, so it runs on failure too: without
+// the trailing reset an exited TUI leaves mouse tracking on and every pointer
+// move lands on the zsh prompt as input.
 // Reset BEFORE as well as after a CLI: the previous TUI may have exited with
 // mouse reporting armed. Otherwise a resumed Codex can receive pointer reports
 // as prompt text until it exits, when a trailing-only reset would finally run.
@@ -632,7 +650,9 @@ const SANE_SHELL_RESET =
 // every later restart, so one wrong guess would become permanent.
 function launchClaude(tab, cwd, { resume = true, model = '', sessionId = null, sessionCwd = null, coldFallback = true, agent = null, guess = true, claimed = null, exact = true } = {}) {
     const kind = agent || (tab && tab.agent) || agentForCwd(cwd) || 'claude';
-    if (tab && tab.agent !== kind) { tab.sessionId = null; tab.sessionCwd = null; }   // another kind's id is not ours
+    // Another kind's id is not ours. A tab with no recorded kind keeps its id:
+    // it is about to become `kind`, and its remembered thread is the best answer.
+    if (tab && tab.agent && tab.agent !== kind) { tab.sessionId = null; tab.sessionCwd = null; }
     if (tab) tab.agent = kind;
     let sid = resume ? (sessionId || (tab && tab.sessionId) || null) : null;
     let known = !!sid && (sid !== sessionId || exact);   // identity, not a guess
@@ -946,6 +966,7 @@ class SessionManager {
         // Fire due resume schedules even when no client is connected.
         this._schedTimer = setInterval(() => this._fireDue(), 15_000);
         if (this._schedTimer.unref) this._schedTimer.unref();
+        require('./taskControl').install(this, { submit: submitToTab });
     }
 
     _saveState() { saveManagerState(this.state); }
@@ -1827,6 +1848,11 @@ class SessionManager {
                 // The prompt the user just submitted is what the banner rejected.
                 if (s.lastInput && now - s.lastInput.at < REJECT_WINDOW_MS) this._queueForResume(id, s, s.lastInput.text);
                 this._emit('limited', id, { detail: `${det.agent}: ${det.label}` });
+                // Capture the tab's context the moment the provider runs out, so
+                // the other agent can pick the work up (agentHandoff.js). Saved
+                // only — switching is the user's call. Lazy require: agentHandoff
+                // depends on this module.
+                try { require('./agentHandoff').autoSave(this.session, id, { detail: `${det.agent}: ${det.label}` }); } catch (_) {}
                 if (this.state.autoResume && det.resetAt != null) {
                     this.schedule(id, det.resetAt + 2 * 60_000, this.state.autoResumeText, { auto: true, agent: det.agent, queued: s.limit.queued });
                 }
@@ -2035,6 +2061,10 @@ class SessionManager {
                 effort: metadata.effort,
                 modelSource: metadata.modelSource,
                 modelObservedAt: metadata.modelObservedAt,
+                // The conversation this tab owns. Lands in every fleet snapshot
+                // (soa-channels polls /api/manager), so a restore from any
+                // point in time can reopen each tab's OWN thread.
+                sessionId: (tab && tab.sessionId) || null,
                 status: s.status,
                 ctxPct: s.ctxPct,
                 attention: s.status === 'attention',
@@ -2187,6 +2217,7 @@ function mount(app, requireAuthed, sessions) {
     // oversight, the same way recovering your own tabs is not (see
     // /api/fleet/restore). The manager surface below stays paid.
     const qsession = (req) => (req.session && req.session.tabMgr) ? req.session : primary();
+    require('./agentTranscript').mount(app, requireAuthed, qsession);
 
     app.get('/api/queue', requireAuthed, (req, res) => {
         const s = qsession(req);
@@ -2197,16 +2228,18 @@ function mount(app, requireAuthed, sessions) {
         // The reason a queue is not moving is the most useful thing the UI can
         // show, so it ships with the list rather than needing a second call.
         const gate = Number.isFinite(tab) ? m.queueGate(tab) : null;
-        res.json({ ok: true, queue, gate });
+        res.json({ ok: true, queue, gate, taskEffort: !!m._taskControl });
     });
 
     app.post('/api/queue', requireAuthed, express.json({ limit: '32kb' }), (req, res) => {
         const s = qsession(req);
         if (!s) return res.status(503).json({ ok: false, error: 'no active session' });
-        const { id, text } = req.body || {};
+        const { id, text, effort } = req.body || {};
         const tabId = parseInt(id, 10);
         if (!Number.isFinite(tabId)) return res.status(400).json({ ok: false, error: 'tab id required' });
-        const entry = module.exports.ensure(s).queueAdd(tabId, text);
+        let entry;
+        try { entry = module.exports.ensure(s).queueAdd(tabId, text, { effort }); }
+        catch (error) { return res.status(400).json({ ok: false, error: error.message }); }
         if (!entry) return res.status(400).json({ ok: false, error: 'empty, unknown tab, or queue full' });
         res.json({ ok: true, entry });
     });
@@ -2374,7 +2407,7 @@ function mount(app, requireAuthed, sessions) {
                 // For a cohort ('all'/'limited') silently exclude self — schedule the
                 // rest of the fleet, just never a self-nudge into the manager's own tab.
                 if (self != null) targets = targets.filter(tid => tid !== self);
-                const scheduled = targets.map(tid => ({ tabId: tid, scheduleId: man.schedule(tid, at, text) }));
+                const scheduled = targets.map(tid => ({ tabId: tid, scheduleId: man.schedule(tid, at, text, { effort: body.effort }) }));
                 return res.json({ ok: true, at, text, scheduled });
             }
             if (action === 'schedules') {

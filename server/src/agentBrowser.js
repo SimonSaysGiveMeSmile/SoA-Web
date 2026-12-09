@@ -356,10 +356,25 @@ function listInstances() {
 
 function ensure(tabId) { return _getOrCreate(tabId).ensure(); }
 
-function mount(app, requireAuthed, sessions) {
+// Agents reach this from localhost (`soa-browser`, no cookie); the SoA panel
+// and the phone reach it with their cookie / ?t= token. Everyone else — a
+// tunnel visitor holding only the public URL — is turned away: this endpoint
+// drives a real browser on this machine, which can load the daemon as a LOCAL
+// caller, so leaving it open handed the whole fleet to anyone with the URL.
+// Local callers skip requireAuthed on purpose: without a cookie it would mint
+// (and persist) a fresh empty session for every CLI call. Fails closed: with no
+// isLocal predicate, every caller must authenticate.
+function localOrAuthed(isLocal, requireAuthed) {
+    return (req, res, next) => {
+        let local = false;
+        try { local = typeof isLocal === 'function' && !!isLocal(req); } catch (_) { local = false; }
+        return local ? next() : requireAuthed(req, res, next);
+    };
+}
+
+function mount(app, requireAuthed, sessions, { isLocal } = {}) {
     _sessions = sessions;
-    // Agents reach this from localhost; the SoA panel reaches it authed.
-    app.post('/api/agent-browser', express.json({ limit: '256kb' }), async (req, res) => {
+    app.post('/api/agent-browser', localOrAuthed(isLocal, requireAuthed), express.json({ limit: '256kb' }), async (req, res) => {
         const body = req.body || {};
         const action = String(body.action || '');
         if (action === 'list') { res.json({ ok: true, instances: listInstances() }); return; }
@@ -372,4 +387,4 @@ function mount(app, requireAuthed, sessions) {
     });
 }
 
-module.exports = { mount, command, subscribe, subscribeAll, unsubscribe, unsubscribeAll, teardown, teardownAll, listInstances, ensure };
+module.exports = { mount, localOrAuthed, command, subscribe, subscribeAll, unsubscribe, unsubscribeAll, teardown, teardownAll, listInstances, ensure };
