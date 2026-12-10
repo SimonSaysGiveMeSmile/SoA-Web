@@ -432,7 +432,7 @@ At the end of this session the Mac itself was the binding constraint:
 
 ```
 load average 25.95 on 18 cores
-git pack-objects  92%   (a repack of ~/Desktop/whop-dev)
+git pack-objects  92%   (a repack of a large monorepo)
 git index-pack    90%   (a fetch --recurse-submodules)
   parent: git log --oneline -S "…"   ← a pickaxe search over the monorepo
 OrbStack Helper   65%
@@ -542,7 +542,7 @@ verified directly and cost real time to discover:
 
 | CLAUDE.md says | This machine actually |
 |---|---|
-| Repo at `~/Desktop/Hireal/soa-web` | `~/.s0a-local/app` |
+| Repo at `~/<dev-checkout>/soa-web` | `~/.s0a-local/app` |
 | State dir `~/.soa-web-local` | `~/.s0a-local/state` (the former does not exist) |
 | Install dir `~/.soa-web`, mirror edits into it | No mirror step — the daemon serves this repo directly |
 | Logs in `~/.soa-web/logs` | `~/.s0a-local/logs/{out,err}.log` |
@@ -631,7 +631,7 @@ stat -f '%Sm %N' server/src/*.js
 - **Artifacts missing from the context canvas.** `contextCanvas.js` resolves a
   tab's Claude session from `~/.claude/history.jsonl`, which records only
   `{project, sessionId}` — **the cwd, never the tab**. With four tabs on
-  `~/Desktop/whop-dev`, they all bind to whichever session prompted last, so a
+  one project directory, they all bind to whichever session prompted last, so a
   tab gets a neighbour's transcript: wrong prompts, and its own published
   artifact invisible. Proven: `aa147002…jsonl` (what the canvas read) had
   `artifacts=0`; `3aa96e46…jsonl` (the tab that actually published) had the URL.
@@ -681,9 +681,8 @@ stat -f '%Sm %N' server/src/*.js
 
 ### Artifact watches held by this session
 
-Session-local, so they die with it. Watching: `Clone Run Timelines`,
-`Agent Run Autopsy`, `Whop Engineering Record`, `Cloning happywags.co`,
-`Artifact Smoke Test`. All five are also registered on this tab's context canvas
+Session-local, so they die with it. Watching five artifacts
+(titles omitted here). All five are also registered on this tab's context canvas
 (`soa-ctx artifacts`).
 
 ### Standing preferences observed

@@ -176,66 +176,66 @@ function fakeTab(mgr, { id, cwd, title } = {}) {
 }
 
 test('tab: default title is cwd basename', () => {
-    const tab = new Tab({ id: 1, cwd: '/tmp/projects/Hireal' });
-    assert.equal(tab.title, 'Hireal');
+    const tab = new Tab({ id: 1, cwd: '/tmp/projects/Acme' });
+    assert.equal(tab.title, 'Acme');
     assert.equal(tab.userRenamed, false);
-    assert.equal(tab.autoTitleBase, 'Hireal');
+    assert.equal(tab.autoTitleBase, 'Acme');
 });
 
 test('tabManager: auto-titled siblings on same folder get -1, -2', () => {
     const mgr = new TabManager();
-    fakeTab(mgr, { id: 1, cwd: '/tmp/projects/Hireal' });
-    fakeTab(mgr, { id: 2, cwd: '/tmp/projects/Hireal' });
+    fakeTab(mgr, { id: 1, cwd: '/tmp/projects/Acme' });
+    fakeTab(mgr, { id: 2, cwd: '/tmp/projects/Acme' });
     mgr._refreshAutoTitles();
-    assert.deepEqual(mgr.list().map(t => t.title), ['Hireal-1', 'Hireal-2']);
+    assert.deepEqual(mgr.list().map(t => t.title), ['Acme-1', 'Acme-2']);
 });
 
 test('tabManager: lone auto-titled tab stays bare; adding a sibling suffixes both', () => {
     const mgr = new TabManager();
-    fakeTab(mgr, { id: 1, cwd: '/work/Hireal' });
+    fakeTab(mgr, { id: 1, cwd: '/work/Acme' });
     mgr._refreshAutoTitles();
-    assert.equal(mgr.get(1).title, 'Hireal');
-    fakeTab(mgr, { id: 2, cwd: '/work/Hireal' });
+    assert.equal(mgr.get(1).title, 'Acme');
+    fakeTab(mgr, { id: 2, cwd: '/work/Acme' });
     mgr._refreshAutoTitles();
-    assert.deepEqual(mgr.list().map(t => t.title), ['Hireal-1', 'Hireal-2']);
+    assert.deepEqual(mgr.list().map(t => t.title), ['Acme-1', 'Acme-2']);
 });
 
 test('tabManager: user-renamed tab is excluded from auto-title pool', () => {
     const mgr = new TabManager();
-    fakeTab(mgr, { id: 1, cwd: '/a/Hireal' });
-    fakeTab(mgr, { id: 2, cwd: '/b/Hireal' });
+    fakeTab(mgr, { id: 1, cwd: '/a/Acme' });
+    fakeTab(mgr, { id: 2, cwd: '/b/Acme' });
     mgr._refreshAutoTitles();
-    // Pin id 1 as "Main"; id 2 is now the only auto "Hireal" left, so it
+    // Pin id 1 as "Main"; id 2 is now the only auto "Acme" left, so it
     // should revert to bare.
     mgr.rename(1, 'Main');
     assert.equal(mgr.get(1).title, 'Main');
-    assert.equal(mgr.get(2).title, 'Hireal');
+    assert.equal(mgr.get(2).title, 'Acme');
     assert.equal(mgr.get(1).userRenamed, true);
 });
 
 test('tabManager: clearing a user rename re-joins the auto-title pool', () => {
     const mgr = new TabManager();
-    fakeTab(mgr, { id: 1, cwd: '/a/Hireal' });
-    fakeTab(mgr, { id: 2, cwd: '/b/Hireal' });
+    fakeTab(mgr, { id: 1, cwd: '/a/Acme' });
+    fakeTab(mgr, { id: 2, cwd: '/b/Acme' });
     mgr._refreshAutoTitles();
     mgr.rename(1, 'Main');
-    assert.deepEqual(mgr.list().map(t => t.title), ['Main', 'Hireal']);
+    assert.deepEqual(mgr.list().map(t => t.title), ['Main', 'Acme']);
     mgr.rename(1, '');
-    assert.deepEqual(mgr.list().map(t => t.title), ['Hireal-1', 'Hireal-2']);
+    assert.deepEqual(mgr.list().map(t => t.title), ['Acme-1', 'Acme-2']);
     assert.equal(mgr.get(1).userRenamed, false);
 });
 
 test('tabManager: cwd change rewrites auto title and re-runs disambiguation', () => {
     const mgr = new TabManager();
-    const a = fakeTab(mgr, { id: 1, cwd: '/w/Hireal' });
-    const b = fakeTab(mgr, { id: 2, cwd: '/w/Hireal' });
+    const a = fakeTab(mgr, { id: 1, cwd: '/w/Acme' });
+    const b = fakeTab(mgr, { id: 2, cwd: '/w/Acme' });
     mgr._refreshAutoTitles();
-    assert.deepEqual(mgr.list().map(t => t.title), ['Hireal-1', 'Hireal-2']);
+    assert.deepEqual(mgr.list().map(t => t.title), ['Acme-1', 'Acme-2']);
     // Simulate `cd ../other` on tab 2.
     b.cwd = '/w/other';
     b.autoTitleBase = 'other';
     mgr._refreshAutoTitles();
-    assert.deepEqual(mgr.list().map(t => t.title), ['Hireal', 'other']);
+    assert.deepEqual(mgr.list().map(t => t.title), ['Acme', 'other']);
 });
 
 test('auth: issuedAt reads iat from a signed cookie and rejects tampering', () => {

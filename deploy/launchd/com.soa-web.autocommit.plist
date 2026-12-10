@@ -19,11 +19,11 @@
     <key>ProgramArguments</key>
     <array>
         <string>/bin/bash</string>
-        <string>/Users/YOUR_USER/Desktop/Hireal/soa-web/scripts/soa-autocommit</string>
+        <string>/Users/YOUR_USER/path/to/soa-web/scripts/soa-autocommit</string>
     </array>
 
     <key>WorkingDirectory</key>
-    <string>/Users/YOUR_USER/Desktop/Hireal/soa-web</string>
+    <string>/Users/YOUR_USER/path/to/soa-web</string>
 
     <key>RunAtLoad</key>
     <true/>
