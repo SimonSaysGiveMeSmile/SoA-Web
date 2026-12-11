@@ -14,7 +14,7 @@
  * the row, and connects with the ordinary pairing flow — nothing downstream
  * changes.
  *
- * The shape is lifted from iDiet's account layer (local-first, Supabase Auth,
+ * The shape is lifted from an earlier app's account layer (local-first, Supabase Auth,
  * one JSONB-ish row per identity, Row-Level Security as the boundary) with the
  * same three properties kept on purpose:
  *

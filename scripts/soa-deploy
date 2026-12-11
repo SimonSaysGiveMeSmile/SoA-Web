@@ -68,7 +68,7 @@ if [ -z "$DEV_ROOT" ]; then
     if top="$(git rev-parse --show-toplevel 2>/dev/null)" && [ -d "$top/server/src" ]; then
         DEV_ROOT="$top"
     else
-        DEV_ROOT="$HOME/Desktop/Hireal/soa-web"
+        echo "soa-deploy: run from your dev checkout or set DEV_ROOT" >&2; exit 1
     fi
 fi
 
