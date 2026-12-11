@@ -1,7 +1,7 @@
 # Cloud account: "find my desktop"
 
 An optional account layer so a phone can get back to its desktop when the
-pairing QR and the tunnel are both gone. Lifted from the iDiet account layer
+pairing QR and the tunnel are both gone. Lifted from an earlier app's account layer
 (local-first, Supabase Auth, one row per identity, Row-Level Security as the
 boundary, cloud sync that switches itself off when unconfigured).
 
@@ -26,9 +26,9 @@ next tick. Everything else follows from that:
   (`server/src/clientAuth.js`) stays the factor no URL and no row can carry, so
   a leaked account still cannot open a password-gated desktop.
 
-## How the iDiet structure maps
+## How the original structure maps
 
-| iDiet | SoA-Web |
+| Original app | SoA-Web |
 |---|---|
 | Browser owns the journal | Daemon owns the fleet; the row is a cache of its doors |
 | Supabase Auth, email + password | Same (GoTrue REST, no SDK, no new dependency) |
@@ -36,7 +36,7 @@ next tick. Everything else follows from that:
 | `stripImages()` before upload | The password never leaves; the token is a switch (`publishToken`) |
 | Two-clock merge on sign-in | Not needed: the desktop is the single writer of its row; the phone only reads |
 | `getSupabase()` returns null without env | `project()` returns null without `SOA_CLOUD_URL` + `SOA_CLOUD_ANON_KEY` or the state file |
-| `idiet-owner` outside the synced payload | `installId` (primary key) and `publishToken` live in the state file, never in the row |
+| Owner marker kept outside the synced payload | `installId` (primary key) and `publishToken` live in the state file, never in the row |
 
 ## Where every byte lives
 
@@ -113,11 +113,11 @@ binding it gives them nothing they lack.
 
 ## What to change on the way out
 
-- **Google sign-in (PKCE)** as in iDiet needs a browser redirect; the desktop
+- **Google sign-in (PKCE)** as in the original app needs a browser redirect; the desktop
   widget could open the OAuth URL and finish on `/api/cloud/callback`. Email +
   password was chosen because the daemon is headless.
 - **`state` JSONB** is deliberately free-form so per-user settings (theme,
-  voice, widget layout) can ride the same row later — that is where iDiet's
+  voice, widget layout) can ride the same row later — that is where the original app's
   two-clock merge would come back, because then two devices write.
 - **Sharing** (a read-only viewer for someone else) is *not* this: no public
   policy exists, on purpose.

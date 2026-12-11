@@ -65,7 +65,7 @@ function writeRollout(name, { id, cwd, model, startMs, steps, limits, pad = 0, c
 }
 
 const LIMITS = {
-    limit_id: 'codex', plan_type: 'self_serve_business_prolite',
+    limit_id: 'codex', plan_type: 'team',
     primary: { used_percent: 87.5, window_minutes: 10080, resets_at: Math.floor(Date.now() / 1000) + 3600 },
     secondary: { used_percent: 20, window_minutes: 300, resets_at: Math.floor(Date.now() / 1000) + 600 },
     credits: { has_credits: true, unlimited: false, balance: null },
@@ -113,7 +113,7 @@ test('codex usage: a live session reports its limits, model, project and totals'
     const now = Date.now();
     writeRollout('rollout-a.jsonl', {
         id: 'aaaaaaaa-1111-2222-3333-444444444444',
-        cwd: '/Users/x/Desktop/whop-dev', model: 'gpt-6-astra',
+        cwd: '/Users/x/Desktop/acme-dev', model: 'gpt-6-astra',
         startMs: now - 60000,
         steps: [{ at: now - 50000, tokens: 1000 }, { at: now - 10000, tokens: 500 }],
         limits: LIMITS,
@@ -121,12 +121,12 @@ test('codex usage: a live session reports its limits, model, project and totals'
     const d = codexUsage.snapshot();
     assert.equal(d.available, true);
     assert.equal(d.hasData, true);
-    assert.equal(d.planType, 'self_serve_business_prolite');
+    assert.equal(d.planType, 'team');
     assert.equal(d.limits.primary.label, 'WEEKLY');
     assert.equal(d.limits.primary.usedPercent, 87.5);
     assert.equal(d.limits.secondary.label, '5H WINDOW');
     const s = d.sessions[0];
-    assert.equal(s.project, 'whop-dev');
+    assert.equal(s.project, 'acme-dev');
     assert.equal(s.model, 'gpt-6-astra', 'the model comes from the instruction provenance');
     assert.equal(s.total.tok, usageTotal(1500));
     assert.equal(s.today.tok, usageTotal(1500), 'a session that began today IS today');
@@ -140,7 +140,7 @@ test('codex usage: context is measured against the window codex reported', () =>
     const now = Date.now();
     writeRollout('rollout-ctx.jsonl', {
         id: '99999999-1111-2222-3333-444444444444',
-        cwd: '/Users/x/Desktop/whop-ios-dev', model: 'gpt-6-astra',
+        cwd: '/Users/x/Desktop/acme-ios-dev', model: 'gpt-6-astra',
         startMs: now - 60000,
         // 200k in, 20k out on the newest request against a 258,400 window.
         steps: [{ at: now - 40000, tokens: 10 }, { at: now - 5000, tokens: 200000 }],
@@ -163,7 +163,7 @@ test('codex usage: only the part after midnight counts as today', () => {
     // what makes this one subtraction rather than a sum over a day of records.
     writeRollout('rollout-b.jsonl', {
         id: 'bbbbbbbb-1111-2222-3333-444444444444',
-        cwd: '/Users/x/Desktop/whop-ios-dev', model: 'gpt-5.6-sol',
+        cwd: '/Users/x/Desktop/acme-ios-dev', model: 'gpt-5.6-sol',
         startMs: mid - 3 * 3600 * 1000,
         steps: [
             { at: mid - 2 * 3600 * 1000, tokens: 9000 },   // yesterday
@@ -203,7 +203,7 @@ test('codex usage: a record larger than any probe does not cost the session its 
     // of these, gave up, and skipped the whole file.
     writeRollout('rollout-huge.jsonl', {
         id: 'dddddddd-1111-2222-3333-444444444444',
-        cwd: '/Users/x/Desktop/whop-dev', model: 'gpt-6-astra',
+        cwd: '/Users/x/Desktop/acme-dev', model: 'gpt-6-astra',
         startMs: now - 300000,
         steps: [
             { at: now - 240000, tokens: 4000 },
@@ -229,11 +229,11 @@ test('codex usage: one thread split across two rollout files is not double count
     // counter restarts from where it left off. Summing the files would bill the
     // shared history twice; the largest cumulative is the thread's real total.
     writeRollout('rollout-e1.jsonl', {
-        id, cwd: '/Users/x/Desktop/whop-dev', model: 'gpt-6-astra',
+        id, cwd: '/Users/x/Desktop/acme-dev', model: 'gpt-6-astra',
         startMs: now - 400000, steps: [{ at: now - 300000, tokens: 5000 }], limits: LIMITS,
     });
     writeRollout('rollout-e2.jsonl', {
-        id, cwd: '/Users/x/Desktop/whop-dev', model: 'gpt-6-astra',
+        id, cwd: '/Users/x/Desktop/acme-dev', model: 'gpt-6-astra',
         startMs: now - 200000,
         // The resumed file carries the thread's running total forward.
         cumStart: 5000,
