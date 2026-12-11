@@ -36,7 +36,7 @@
         <key>PATH</key>
         <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
         <key>SOA_WEB_STATE_DIR</key>
-        <string>/Users/test/.s0a-local/state</string>
+        <string>/Users/YOUR_USER/.soa-web-local</string>
     </dict>
 </dict>
 </plist>

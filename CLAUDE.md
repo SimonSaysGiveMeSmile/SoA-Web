@@ -579,8 +579,7 @@ and an action that outlives ~8 s becomes a job the panel polls
 (`GET /api/jobs/<id>`), because the proxy drops a request idle for 15 s.
 CONNECT opens a tab and types `ssh <alias>`. Plist:
 `deploy/launchd/com.soa-web.vms.plist`; log `~/.s0a-local/logs/vms.log`;
-tests `server/test/soaVms.test.js`. The VM agent lives in
-`~/Desktop/Side-Proj/vmaxxing/vm/vmdash/` and answers only tailnet/loopback peers.
+tests `server/test/soaVms.test.js`. The VM agent (`vmdash`, kept in a separate repo) answers only tailnet/loopback peers.
 
 ## Backup doors (soa-doors)
 
@@ -735,8 +734,8 @@ stored with it. `navigator.storage.persist()` is requested best-effort.
 
 ## Cloud account (optional "find my desktop")
 
-`server/src/cloudAccount.js` is an OPTIONAL account layer lifted from the iDiet
-structure (Supabase Auth + one row per identity behind RLS, off until
+`server/src/cloudAccount.js` is an OPTIONAL account layer lifted from an earlier
+app's structure (Supabase Auth + one row per identity behind RLS, off until
 configured): the desktop signs in (sidebar **ACCOUNT** widget, or
 `SOA_CLOUD_URL` + `SOA_CLOUD_ANON_KEY`) and keeps ONE `soa_instances` row per
 install current with its doors — tunnel URL, LAN URLs, the pairing token
@@ -993,7 +992,7 @@ The production instance is the **consolidated daemon**: launchd label
 `app.s0a.web.local`, port `:4010`, code `~/.soa-web/server/src`, static
 `~/.soa-web/web/public`, state dir `~/.soa-web-local` (`SOA_WEB_STATE_DIR`).
 
-Edit this repo (`~/Desktop/Hireal/soa-web`), then mirror changed files
+Edit this repo (your dev checkout), then mirror changed files
 to the install dir (`~/.soa-web`) — that is the code the live daemon runs (it
 reads code only at startup). Static client files (`web/public/**`) take effect
 on reload (bump the SW `VERSION` in `web/public/m/sw.js`). Server changes
@@ -1016,7 +1015,7 @@ stable.
 ## Self-healing (no more manual restores)
 
 The supervision plists are tracked in `deploy/launchd/` in the **canonical
-repo** (`~/Desktop/Hireal/soa-web/deploy/launchd/`; the install dir
+repo** (`<dev-checkout>/deploy/launchd/`; the install dir
 `~/.soa-web` has no copy, and the daemon's own `app.s0a.web.local.plist` lives
 only in `~/Library/LaunchAgents`). Layers of supervision (all `gui/501`
 launchd jobs):

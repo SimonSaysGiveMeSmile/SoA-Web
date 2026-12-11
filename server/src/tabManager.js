@@ -159,8 +159,8 @@ class Tab {
         this.cwd = cwd || process.cwd();
         this.command = command || DEFAULT_SHELL;
         this.args = args || [];
-        // Default the tab label to the cwd's folder name so "Hireal" shows
-        // up as "Hireal" instead of "tab 1". A caller-supplied title wins,
+        // Default the tab label to the cwd's folder name so "Acme" shows
+        // up as "Acme" instead of "tab 1". A caller-supplied title wins,
         // and so does any later user rename (tracked via userRenamed).
         this.autoTitleBase = path.basename(this.cwd) || 'terminal';
         this.title = title || this.autoTitleBase;
@@ -369,7 +369,7 @@ class TabManager {
                 this.onExit(id, code);
                 this._forget(id);
                 // A tab closing can un-collide its neighbors — e.g. the
-                // only other "Hireal" left shouldn't keep a -N suffix.
+                // only other "Acme" left shouldn't keep a -N suffix.
                 this._refreshAutoTitles();
                 this.onTabsChange(this.list());
             },
