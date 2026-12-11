@@ -332,7 +332,7 @@ test('synchronous microphone startup failure returns to Off and allows retry', t
 // ── fuzzy project matching ──────────────────────────────────────────────
 test('project matching scores titles and cwd basenames', () => {
     const tabs = [
-        { id: 1, title: 'soa-web', cwd: '/Users/x/Desktop/Hireal/soa-web' },
+        { id: 1, title: 'soa-web', cwd: '/Users/x/Desktop/Acme/soa-web' },
         { id: 2, title: 'iPlan', cwd: '/Users/x/Desktop/work/iPlan' },
         { id: 3, title: 'manager', cwd: '/Users/x/.soa-web' },
     ];

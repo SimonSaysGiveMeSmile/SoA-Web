@@ -2,7 +2,7 @@
 -- signed in on that desktop. Run once in the Supabase SQL editor of YOUR
 -- project (Dashboard → SQL → New query → paste → Run). See docs/cloud-account.md.
 --
--- Lifted from iDiet's health_states: one row per identity, Row-Level Security
+-- Lifted from an earlier app's per-user state table: one row per identity, Row-Level Security
 -- as the boundary. The anon key is public; these four policies are the wall.
 
 create table if not exists public.soa_instances (
