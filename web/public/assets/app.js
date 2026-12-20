@@ -2110,6 +2110,10 @@ class Shell {
 
         // Theme toggle (toolbar): flip between dark and light. The full set
         // (Auto/Dark/Light/Dim) lives in Settings; this is the quick switch.
+        // Camera (toolbar): photo → the active terminal (see _openCamera).
+        const camBtn = $('#toggle-camera');
+        if (camBtn) camBtn.addEventListener('click', () => this._openCamera());
+
         const themeBtn = $('#toggle-theme');
         if (themeBtn) {
             themeBtn.addEventListener('click', () => this._toggleTheme());
@@ -5029,18 +5033,70 @@ class Shell {
         // type its path into the prompt — like dragging a file into Claude Code.
         try {
             const p = await this._uploadPastedImage(blob);
-            if (p) {
-                // Deliver the path as a *bracketed paste* (ESC[200~ … ESC[201~),
-                // not typed keystrokes — that's how a drag-drop reaches Claude
-                // Code, which is what makes it attach the image (vs. plain text).
-                this.bridge.input(INPUT_KIND.TERM_KEYS, { id, text: '\x1b[200~' + p + '\x1b[201~' });
-                this.audio.play('granted');
-                return;
-            }
+            if (p) { this._pasteImagePath(id, p); return; }
         } catch (err) {
             console.warn('[paste-image] upload failed, falling back to Ctrl+V', err);
         }
         this._pasteFallbackCtrlV(id);
+    }
+
+    // Deliver an uploaded image's path as a *bracketed paste* (ESC[200~ …
+    // ESC[201~), not typed keystrokes — that's how a drag-drop reaches Claude
+    // Code, which is what makes it attach the image (vs. plain text).
+    _pasteImagePath(id, p) {
+        this.bridge.input(INPUT_KIND.TERM_KEYS, { id, text: '\x1b[200~' + this._shellQuote(p) + '\x1b[201~' });
+        this.audio.play('granted');
+    }
+
+    // Top-bar camera: take a photo (or pick an image) and send it to the
+    // active terminal through the same upload + bracketed paste as a pasted
+    // clipboard image. The overlay is loaded on first use.
+    async _openCamera() {
+        const btn = $('#toggle-camera');
+        let mod;
+        try {
+            mod = await import('/assets/cameraCapture.js?v=camera-20261220b');
+        } catch (err) {
+            console.warn('[camera] module failed to load', err);
+            this._showCameraLoadError();
+            return;
+        }
+        if (btn) btn.setAttribute('aria-expanded', 'true');
+        this.audio.play('panels');
+        mod.openCameraCapture({
+            targetLabel: () => {
+                const id = this.activeId;
+                if (id == null) return '';
+                const rt = this.tabs.get(id);
+                return '#' + id + ((rt && rt.title) ? ' ' + rt.title : '');
+            },
+            send: async (blob) => {
+                // The tab active at the moment of Send, not when the overlay opened.
+                const id = this.activeId;
+                if (id == null || !this.tabs.has(id)) throw new Error('no terminal tab is open');
+                const p = await this._uploadPastedImage(blob);
+                this._pasteImagePath(id, p);
+            },
+            onClose: () => {
+                if (btn) btn.setAttribute('aria-expanded', 'false');
+                const rt = this.tabs.get(this.activeId);
+                if (rt && this.viewMode === 'tabs') rt.focus();
+            },
+        });
+    }
+
+    // The camera overlay could not be fetched (offline, a tunnel blip): say so
+    // in the .soa-toast chrome rather than leave the button doing nothing.
+    _showCameraLoadError() {
+        const old = document.getElementById('soa-camera-toast');
+        if (old) old.remove();
+        const toast = el('div', {
+            id: 'soa-camera-toast', class: 'soa-toast', role: 'alert', 'aria-live': 'assertive',
+        }, [el('div', { class: 'soa-toast-body' }, [el('p', { class: 'soa-toast-title',
+            text: 'Camera could not load — check the connection and try again.' })])]);
+        document.body.appendChild(toast);
+        requestAnimationFrame(() => toast.setAttribute('data-show', '1'));
+        setTimeout(() => { toast.removeAttribute('data-show'); setTimeout(() => toast.remove(), 320); }, 6000);
     }
 
     _pasteFallbackCtrlV(id) {

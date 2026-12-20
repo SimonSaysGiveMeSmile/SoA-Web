@@ -62,7 +62,9 @@ export class MobileFullscreen {
         const disarm = () => kinds.forEach(k => document.removeEventListener(k, onTap, true));
         const onTap = (e) => {
             // Leave taps that open the help or the button itself to their own handlers.
-            if (e.target?.closest?.('#btn-fullscreen, #btn-fullscreen-menu, #fullscreen-help, #install-hint')) return;
+            // The camera/photo buttons too: requestFullscreen spends the tap's user
+            // activation, and the file picker they open needs it.
+            if (e.target?.closest?.('#btn-fullscreen, #btn-fullscreen-menu, #fullscreen-help, #install-hint, #btn-topcam, #camera-menu, #btn-camera')) return;
             disarm();
             if (this.barless || this.element) return;
             const p = root.requestFullscreen
