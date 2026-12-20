@@ -28,6 +28,7 @@ import { Dictation } from './dictation.js';
 import { openHealthSheet, sameOrigin, parseHealthLink, healthLinkHash } from './health.js';
 import { openArtifactsSheet } from './artifacts.js';
 import { ChatAttachments } from './chat-attachments.js';
+import { shrinkPhoto, photoBlocker, shortTitle } from './camera.js';
 import { MobileFullscreen } from './fullscreen.js';
 import { mountCompanionLayout } from './layoutPrefs.js';
 import { SessionHistory, openHistory } from './session-history.js';
@@ -607,6 +608,9 @@ class App {
         this.btnCamera   = document.getElementById('btn-camera');
         this.btnFocus = document.getElementById('btn-focus');
         this.cameraInput = document.getElementById('camera-input');
+        this.photoInput  = document.getElementById('photo-input');
+        this.btnTopCam   = document.getElementById('btn-topcam');
+        this.cameraMenu  = document.getElementById('camera-menu');
         this.btnSettings = document.getElementById('btn-settings');
         // Tab jump: a persistent chip in the top bar shows the CURRENT tab (which
         // otherwise scrolls off among 20+ pills) and opens a searchable sheet of
@@ -2623,14 +2627,19 @@ class App {
 
         // Camera / photo → upload → drop the file path into the active terminal
         // (Claude reads the image, text-in-image included).
-        if (this.btnCamera && this.cameraInput) {
-            this.btnCamera.addEventListener('click', () => this.cameraInput.click());
-            this.cameraInput.addEventListener('change', () => {
-                const file = this.cameraInput.files && this.cameraInput.files[0];
-                this.cameraInput.value = '';           // allow re-picking the same file
+        // Top bar 📷: one tap = the device camera (capture="environment");
+        // long-press / right-click = a two-item menu (camera or library). The
+        // ⋯ sheet's tile is the library. Each input's .click() runs inside a
+        // tap, which iOS requires for a file picker to open.
+        for (const input of [this.cameraInput, this.photoInput]) {
+            input?.addEventListener('change', () => {
+                const file = input.files && input.files[0];
+                input.value = '';                      // allow re-picking the same file
                 if (file) this._sendPhoto(file);
             });
         }
+        if (this.btnCamera) this.btnCamera.addEventListener('click', () => (this.photoInput || this.cameraInput)?.click());
+        if (this.btnTopCam && this.cameraInput) this._wireTopCamera();
 
         // Focus hides only app controls; browser fullscreen has its own button.
         if (this.btnFocus) {
@@ -4375,32 +4384,109 @@ class App {
     }
 
     // ── Camera / photo → prompt ──────────────────────────────────────────
+    _wireTopCamera() {
+        const btn = this.btnTopCam, menu = this.cameraMenu;
+        const HOLD_MS = 450;
+        let timer = null, held = false;
+        const closeMenu = () => {
+            if (!menu || menu.hidden) return;
+            menu.hidden = true;
+            btn.setAttribute('aria-expanded', 'false');
+        };
+        const openMenu = () => {
+            if (!menu) return;
+            const r = btn.getBoundingClientRect();
+            menu.hidden = false;
+            // Under the button, kept on screen (the button sits near the right edge).
+            const w = menu.offsetWidth || 180;
+            menu.style.top = Math.round(r.bottom + 6) + 'px';
+            menu.style.left = Math.round(Math.max(8, Math.min(window.innerWidth - w - 8, r.right - w))) + 'px';
+            btn.setAttribute('aria-expanded', 'true');
+            menu.querySelector('button')?.focus({ preventScroll: true });
+            if ('vibrate' in navigator) try { navigator.vibrate(8); } catch (_) {}
+        };
+        btn.addEventListener('pointerdown', () => {
+            held = false;
+            clearTimeout(timer);
+            timer = setTimeout(() => { held = true; openMenu(); }, HOLD_MS);
+        });
+        for (const ev of ['pointerup', 'pointerleave', 'pointercancel']) btn.addEventListener(ev, () => clearTimeout(timer));
+        // Long-press on iOS/Android would otherwise also raise the system
+        // callout / context menu; on desktop right-click is the "hold".
+        btn.addEventListener('contextmenu', e => { e.preventDefault(); clearTimeout(timer); if (!held) { held = true; openMenu(); } });
+        btn.addEventListener('click', e => {
+            if (held) { held = false; e.preventDefault(); return; }   // the hold opened the menu
+            closeMenu();
+            this.cameraInput.click();
+        });
+        menu?.addEventListener('click', e => {
+            const pick = e.target.closest('[data-pick]')?.dataset.pick;
+            if (!pick) return;
+            closeMenu();
+            (pick === 'library' ? (this.photoInput || this.cameraInput) : this.cameraInput).click();
+        });
+        document.addEventListener('pointerdown', e => {
+            if (menu && !menu.hidden && !menu.contains(e.target) && e.target !== btn) closeMenu();
+        }, true);
+        document.addEventListener('keydown', e => { if (e.key === 'Escape') closeMenu(); });
+    }
+
     async _sendPhoto(file) {
         if (this._currentView === 'chat-view') {
-            this._chatAttachments.add([file]);
+            // add() drops a file silently with no tab or mid-send: say why instead.
+            const chatBlocker = () => this._activeTabId == null ? 'No terminal is open — open a tab first.'
+                : this._chatAttachments.busy ? 'Wait for the current send to finish, then add the photo.' : '';
+            let blocked = chatBlocker();
+            if (blocked) { this._voiceStatus(blocked); return; }
+            const tabId = this._activeTabId;
+            // Shrink first: a full-size camera shot often exceeds the 10 MB
+            // draft cap, so hold the result under it (8 MB leaves headroom).
+            this._voiceStatus('Preparing photo…');
+            const img = await shrinkPhoto(file, { maxBytes: 8 * 1024 * 1024 });
+            blocked = chatBlocker();
+            if (blocked) { this._voiceStatus(blocked); return; }
+            this._chatAttachments.add([img], tabId);
             return;
         }
         const id = this._activeTabId;
-        if (id == null || this.socket?.state !== SocketState.CONNECTED) return;
+        const connected = () => this.socket?.state === SocketState.CONNECTED;
+        const blocked = photoBlocker({ connected: connected(), tabId: id });
+        if (blocked) { this._toast(blocked, 4500); return; }
+        const name = shortTitle(this._tabName(id));
+        // Held up until the request settles; the upload itself gives up after
+        // 90 s so a stalled tunnel ends in a 'Photo not sent' toast.
+        this._toast('Sending photo…', 120000);
         try {
-            const path = await this._uploadImage(file);
-            if (path && this.socket?.state === SocketState.CONNECTED) {
-                // Bracketed paste (ESC[200~ … ESC[201~) so Claude Code treats the
-                // path like a drag-drop and attaches the image, not as typed text.
-                this.socket.sendInput('term-keys', { id, text: '\x1b[200~' + this._quotePath(path) + '\x1b[201~' });
-                if ('vibrate' in navigator) try { navigator.vibrate(12); } catch (_) {}
-            }
-        } catch (_) {
-            this._showNotice({ level: 'warn', text: 'Photo upload failed — is the desktop reachable?' });
+            const img = await shrinkPhoto(file);
+            const path = await this._uploadImage(img, { timeoutMs: 90000 });
+            if (!connected()) throw new Error('Connection lost before the photo could be pasted.');
+            // Bracketed paste (ESC[200~ … ESC[201~) so Claude Code treats the
+            // path like a drag-drop and attaches the image, not as typed text.
+            this.socket.sendInput('term-keys', { id, text: '\x1b[200~' + this._quotePath(path) + '\x1b[201~' });
+            if ('vibrate' in navigator) try { navigator.vibrate(12); } catch (_) {}
+            this._toast('Photo sent to ' + name, 3000);
+        } catch (err) {
+            const why = err?.name === 'AbortError' ? 'the upload timed out; is the desktop reachable?'
+                : err && err.message && !(err instanceof TypeError) && err.message !== 'bad response'
+                ? err.message : 'is the desktop reachable?';
+            this._toast('Photo not sent — ' + why, 5000);
+            this._showNotice({ level: 'warn', text: 'Photo upload failed — ' + why });
         }
     }
 
-    async _uploadImage(blob) {
-        const res = await fetch(this._apiUrl('/api/paste-image'), {
-            method: 'POST', credentials: 'include',
-            headers: { 'Content-Type': blob.type || 'image/jpeg' }, body: blob,
-        });
-        const data = await res.json().catch(() => null);
+    async _uploadImage(blob, { timeoutMs = 0 } = {}) {
+        const ctl = timeoutMs > 0 && typeof AbortController === 'function' ? new AbortController() : null;
+        const timer = ctl ? setTimeout(() => ctl.abort(), timeoutMs) : null;
+        let res, data;
+        try {
+            res = await fetch(this._apiUrl('/api/paste-image'), {
+                method: 'POST', credentials: 'include', signal: ctl?.signal,
+                headers: { 'Content-Type': blob.type || 'image/jpeg' }, body: blob,
+            });
+            data = await res.json().catch(() => null);
+        } finally {
+            clearTimeout(timer);
+        }
         if (!res.ok) throw new Error(data?.passwordRequired ? 'Unlock this desktop again to upload images.' : data?.error || 'Image upload failed (' + res.status + ').');
         if (!data || !data.ok || !data.path) throw new Error('bad response');
         return data.path;
@@ -6273,13 +6359,13 @@ class App {
     }
 
     // Generic brief toast (reuses the agent-toast element).
-    _toast(msg) {
+    _toast(msg, ms = 2500) {
         const toast = document.getElementById('agent-toast');
         if (!toast) return;
         clearTimeout(this._toastTimer);
         toast.textContent = msg;
         toast.classList.add('visible');
-        this._toastTimer = setTimeout(() => toast.classList.remove('visible'), 2500);
+        this._toastTimer = setTimeout(() => toast.classList.remove('visible'), ms);
     }
 
     _showAgentToast(tabName) {

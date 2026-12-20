@@ -1,0 +1,120 @@
+/* Camera → terminal overlay (cameraCapture.js). Theme tokens with fallbacks,
+   like the other lazily loaded panels, so the design packs re-tint it. */
+
+.cam-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 19000;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: max(12px, env(safe-area-inset-top, 12px)) 12px max(12px, env(safe-area-inset-bottom, 12px));
+    background: rgba(0, 0, 0, 0.6);
+    box-sizing: border-box;
+}
+.cam-card {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    width: min(720px, 100%);
+    max-height: 100%;
+    padding: 12px;
+    box-sizing: border-box;
+    background: var(--soa-bg, #0b0f12);
+    color: var(--soa-accent, #aacfd1);
+    border: 1px solid var(--soa-accent-dim, rgba(170, 207, 209, 0.35));
+    box-shadow: 0 16px 40px rgba(0, 0, 0, 0.5);
+}
+.cam-head { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
+.cam-title {
+    margin: 0;
+    font-family: var(--font-display, inherit);
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.2em;
+    text-transform: uppercase;
+}
+.cam-target {
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    font-size: 12px;
+    opacity: 0.75;
+}
+.cam-stage {
+    position: relative;
+    flex: 1 1 auto;
+    min-height: 200px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: #000;
+    overflow: hidden;
+}
+.cam-video, .cam-still {
+    display: block;
+    max-width: 100%;
+    max-height: min(68vh, 68dvh);
+    object-fit: contain;
+}
+.cam-video[hidden], .cam-still[hidden], .cam-msg[hidden] { display: none; }
+.cam-video.is-mirror { transform: scaleX(-1); }
+.cam-msg {
+    position: absolute;
+    left: 12px; right: 12px; bottom: 12px;
+    margin: 0;
+    padding: 8px 10px;
+    font-size: 13px;
+    line-height: 1.4;
+    color: #f5f5f7;
+    background: rgba(0, 0, 0, 0.7);
+    text-align: center;
+}
+.cam-msg:empty { display: none; }
+.cam-msg.is-error { color: #fff; background: rgba(160, 30, 30, 0.85); }
+.cam-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+}
+.cam-gap { flex: 1 1 auto; }
+.cam-btn {
+    min-height: 34px;
+    padding: 6px 12px;
+    background: transparent;
+    color: var(--soa-accent, #aacfd1);
+    border: 1px solid var(--soa-accent-dim, rgba(170, 207, 209, 0.35));
+    font-family: var(--font-display, inherit);
+    font-size: 11px;
+    letter-spacing: 0.15em;
+    text-transform: uppercase;
+    cursor: pointer;
+}
+.cam-btn[hidden] { display: none; }
+.cam-btn:hover { border-color: var(--soa-accent, #aacfd1); }
+.cam-btn:disabled { opacity: 0.5; cursor: default; }
+.cam-btn.is-primary { background: var(--soa-accent, #aacfd1); color: var(--soa-bg, #0b0f12); border-color: var(--soa-accent, #aacfd1); }
+.cam-btn:focus-visible { outline: 2px solid var(--soa-accent, #aacfd1); outline-offset: 2px; }
+.cam-overlay.is-busy .cam-stage { opacity: 0.7; }
+
+/* Phones: the buttons become a full-width, thumb-sized row under the picture. */
+@media (max-width: 560px) {
+    .cam-overlay { padding-left: 0; padding-right: 0; }
+    .cam-card { border-left: none; border-right: none; }
+    .cam-gap { display: none; }
+    .cam-btn { flex: 1 1 auto; min-height: 44px; }
+}
+
+/* Status banner after Send (.soa-toast supplies the card and the slide). */
+.soa-toast--camera {
+    top: auto;
+    bottom: max(16px, env(safe-area-inset-bottom, 16px));
+    transform: translate(-50%, 120%);
+    align-items: center;
+}
+.soa-toast--camera[data-show="1"] { transform: translate(-50%, 0); }
+.soa-toast--camera .soa-toast-icon { background: var(--soa-green, #5dbd5a); }
+.soa-toast--camera.is-error .soa-toast-icon { background: var(--soa-red, #ff3b30); }
+.soa-toast--camera .soa-toast-title { margin: 0; }
