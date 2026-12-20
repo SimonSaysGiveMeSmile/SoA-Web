@@ -1,6 +1,6 @@
 // Camera → terminal. The top bar's camera button opens this overlay: a live
 // preview from the device camera (getUserMedia, back camera preferred), with
-// Capture / Retake / Send / Cancel and a "Choose file…" fallback. Send hands a
+// CAPTURE / RETAKE / SEND / CANCEL and a CHOOSE FILE fallback. Send hands a
 // JPEG blob to the caller, which uploads it through the same /api/paste-image
 // path a pasted clipboard image takes and bracketed-pastes the stored path into
 // the active terminal, so the agent attaches it like a dropped file.
@@ -12,7 +12,7 @@
 // (Cancel, Esc, the backdrop, a successful Send, Capture, the page going
 // hidden) stops the tracks, so the camera light never stays on behind you.
 
-const VER = 'camera-20261220b';
+const VER = 'camera-20261220d';
 
 // Long edge of the image sent to the agent. Big enough to read a whiteboard or
 // a screen photo, small enough to upload quickly over the tunnel and not to
@@ -55,21 +55,21 @@ export function describeCameraError(err) {
         case 'NotAllowedError':
         case 'PermissionDeniedError':
         case 'SecurityError':
-            return 'Camera permission was denied. Allow the camera for this site in the browser settings, or choose a file instead.';
+            return 'Camera permission was denied. Allow the camera for this site in the browser settings, or use CHOOSE FILE.';
         case 'NotFoundError':
         case 'DevicesNotFoundError':
         case 'OverconstrainedError':
-            return 'No camera was found on this device. Choose a file instead.';
+            return 'No camera was found on this device. Use CHOOSE FILE instead.';
         case 'NotReadableError':
         case 'TrackStartError':
         case 'AbortError':
-            return 'The camera is busy (another app may be using it). Close it and retry, or choose a file instead.';
+            return 'The camera is busy (another app may be using it). Close that app and TRY AGAIN, or use CHOOSE FILE.';
         case 'insecure':
-            return 'The live camera needs a secure page (https or localhost). Choose a file or take a photo with the picker instead.';
+            return 'The live camera needs a secure page (https or localhost). Use CHOOSE FILE instead.';
         case 'unsupported':
-            return 'This browser has no camera access. Choose a file instead.';
+            return 'This browser has no camera access. Use CHOOSE FILE instead.';
         default:
-            return 'Could not start the camera' + (err && err.message ? ` (${err.message})` : '') + '. Choose a file instead.';
+            return 'Could not start the camera' + (err && err.message ? ` (${err.message})` : '') + '. Use CHOOSE FILE instead.';
     }
 }
 
@@ -104,18 +104,19 @@ function ensureCss() {
     }));
 }
 
-// A short status banner at the bottom of the screen (the .soa-toast chrome).
-export function showToast(text, kind) {
+// "Photo sent": the .soa-toast chrome in the .soa-toast--restore placement
+// (bottom), one at a time. Errors are not toasted here: while the overlay is
+// open they show inline, and a load failure uses the top .soa-toast (app.js).
+export function showToast(text) {
     ensureCss();
     const old = document.getElementById('soa-camera-toast');
     if (old) old.remove();
-    const ok = kind !== 'error';
     const toast = h('div', {
         id: 'soa-camera-toast',
-        class: 'soa-toast soa-toast--camera' + (ok ? '' : ' is-error'),
-        role: ok ? 'status' : 'alert', 'aria-live': ok ? 'polite' : 'assertive',
+        class: 'soa-toast soa-toast--restore soa-toast--camera',
+        role: 'status', 'aria-live': 'polite',
     }, [
-        h('div', { class: 'soa-toast-icon', 'aria-hidden': 'true', text: ok ? '✓' : '!' }),
+        h('div', { class: 'soa-toast-icon', 'aria-hidden': 'true', text: '✓' }),
         h('div', { class: 'soa-toast-body' }, [h('p', { class: 'soa-toast-title', text })]),
     ]);
     document.body.appendChild(toast);
@@ -123,7 +124,7 @@ export function showToast(text, kind) {
     setTimeout(() => {
         toast.removeAttribute('data-show');
         setTimeout(() => toast.remove(), 320);
-    }, ok ? 3200 : 6000);
+    }, 3200);
 }
 
 function canvasToBlob(canvas, type) {
@@ -175,7 +176,7 @@ function drawScaled(source, sw, sh, opaque = true) {
 // downscaled JPEG. A file the browser cannot decode is sent unchanged only if
 // the server knows its type; otherwise (HEIC on Chrome / Firefox) it throws
 // a message the overlay shows, rather than handing the agent a broken ".png".
-export const UNSENDABLE_MSG = "This image format can't be sent (HEIC?). Export it as JPEG or PNG and pick it again.";
+export const UNSENDABLE_MSG = "This image format can't be sent (HEIC?). Export it as JPEG or PNG and choose it again.";
 async function prepareFile(file) {
     let src = null, w = 0, hgt = 0, done = () => {};
     try {
@@ -246,23 +247,26 @@ export function openCameraCapture({ send, targetLabel, onClose } = {}) {
     // secure context, so it is the phone's way in when the live camera is not.
     const shootIn = h('input', { type: 'file', accept: 'image/*', capture: 'environment', hidden: true, tabindex: '-1' });
 
-    const btn = (cls, text, title) => h('button', { type: 'button', class: 'cam-btn ' + cls, title: title || text, text });
-    const bCapture = btn('cam-capture is-primary', 'Capture', 'Take the photo (Space)');
-    const bRetake = btn('cam-retake', 'Retake');
-    const bSend = btn('cam-send is-primary', 'Send', 'Send the photo to the terminal (Enter)');
-    const bFlip = btn('cam-flip', 'Flip', 'Switch between the front and back camera');
-    const bFile = btn('cam-file', 'Choose file…', 'Pick an image file instead');
-    const bShoot = btn('cam-shoot', 'Phone camera', 'Take a photo with the device camera app');
-    const bCancel = btn('cam-cancel', 'Cancel', 'Close (Esc)');
+    // The shared modal buttons (.soa-modal-copy / .soa-modal-close); labels
+    // in caps like every other SoA action, titles say what happens.
+    const btn = (cls, text, title, base = 'soa-modal-copy') =>
+        h('button', { type: 'button', class: base + ' cam-btn ' + cls, title, text });
+    const bCapture = btn('cam-capture is-primary', 'CAPTURE', 'Take the photo (Space)');
+    const bRetake = btn('cam-retake', 'RETAKE', 'Discard this photo and take another');
+    const bSend = btn('cam-send is-primary', 'SEND', 'Send the photo to the terminal (Enter)');
+    const bFlip = btn('cam-flip', 'FLIP', 'Switch between the front and back camera');
+    const bFile = btn('cam-file', 'CHOOSE FILE', 'Send an image file instead');
+    const bShoot = btn('cam-shoot', 'PHONE CAMERA', 'Take the photo with the device camera app');
+    const bCancel = btn('cam-cancel', 'CANCEL', 'Close without sending (Esc)', 'soa-modal-close');
 
-    const target = h('span', { class: 'cam-target' });
-    const head = h('div', { class: 'cam-head' }, [
-        h('h2', { class: 'cam-title', id: 'cam-title', text: 'Camera → terminal' }), target,
-    ]);
+    // Title alone in the title bar (packs restyle it, e.g. classic's blue
+    // bar); the destination is its own note line under it, one "→" only.
+    const head = h('div', { class: 'soa-modal-title cam-title', id: 'cam-title', text: 'CAMERA' });
+    const target = h('p', { class: 'soa-modal-note cam-target' });
     const bar = h('div', { class: 'cam-bar' }, [bFile, bShoot, bFlip, h('span', { class: 'cam-gap' }), bCancel, bRetake, bCapture, bSend]);
-    const card = h('div', { class: 'cam-card', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'cam-title' },
-        [head, stage, bar, fileIn, shootIn]);
-    const root = h('div', { class: 'cam-overlay' }, [card]);
+    const card = h('div', { class: 'soa-modal cam-card', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'cam-title' },
+        [head, target, stage, bar, fileIn, shootIn]);
+    const root = h('div', { class: 'soa-modal-backdrop cam-overlay' }, [card]);
 
     const coarse = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;
     const support = cameraSupport(window);
@@ -275,7 +279,7 @@ export function openCameraCapture({ send, targetLabel, onClose } = {}) {
     const refreshTarget = () => {
         let label = '';
         try { label = targetLabel ? String(targetLabel() || '') : ''; } catch (_) {}
-        target.textContent = label ? 'to ' + label : '';
+        target.textContent = label ? '→ ' + label : '';
     };
 
     // mode: 'live' (preview running) · 'still' (an image awaits Send) · 'none'
@@ -291,7 +295,8 @@ export function openCameraCapture({ send, targetLabel, onClose } = {}) {
         bSend.hidden = mode !== 'still';
         // Retake after a still; "Try again" after the camera failed to start.
         bRetake.hidden = mode === 'live' || support !== 'ok';
-        bRetake.textContent = mode === 'still' ? 'Retake' : 'Try again';
+        bRetake.textContent = mode === 'still' ? 'RETAKE' : 'TRY AGAIN';
+        bRetake.title = mode === 'still' ? 'Discard this photo and take another' : 'Start the camera again';
         video.classList.toggle('is-mirror', facing === 'user');
         bShoot.hidden = !(coarse && support !== 'ok');
         bSend.disabled = sending;
@@ -299,7 +304,7 @@ export function openCameraCapture({ send, targetLabel, onClose } = {}) {
         bCancel.disabled = sending;   // an upload in flight cannot be called back
         bFile.disabled = sending;
         bShoot.disabled = sending;
-        bSend.textContent = sending ? 'Sending…' : 'Send';
+        bSend.textContent = sending ? 'SENDING…' : 'SEND';
         root.classList.toggle('is-busy', sending);
     };
 
@@ -419,9 +424,9 @@ export function openCameraCapture({ send, targetLabel, onClose } = {}) {
             close();
         } catch (err) {
             sending = false;
+            // One place for the error: inline, with the next step.
             const why = (err && err.message) || 'upload failed';
-            setMsg('Could not send the photo: ' + why, true);
-            showToast('Photo not sent: ' + why, 'error');
+            setMsg('Could not send the photo (' + why + '). Check the connection and SEND again.', true);
             render();
         }
     };

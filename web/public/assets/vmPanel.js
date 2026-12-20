@@ -8,6 +8,13 @@
  * status agent over Tailscale. CONNECT opens a SoA tab and types `ssh <alias>`
  * into it, through the page's own tab API.
  *
+ * VM VIEW offers the VM on its own: "Only this VM" opens the VM's own SoA
+ * dashboard (its public link, paired with its own token) in a new browser tab,
+ * so nothing from this Mac is in it; "Terminal" is CONNECT. PHONE shows a QR
+ * that pairs a phone with the VM directly, so the phone keeps reaching the VM
+ * when this Mac is off. The link + token are fetched only when one of these is
+ * opened (never by the poll) and are dropped when it closes or after PAIR_TTL_MS.
+ *
  *   mountVmPanel(container, { urlFor, openShell }) → { refresh, destroy }
  *     urlFor(path)          '/api/vms' → absolute URL under /preview/6087
  *     openShell(title, line) opens a tab and runs one line in it
@@ -16,13 +23,14 @@
 export const VMS_PORT = 6087;
 export const VMS_PREFIX = '/preview/' + VMS_PORT;
 
-const VER = 'vms-20261208b';
+const VER = 'vms-20261220b';
 const TIMEOUT_MS = 14000;
 const JOB_POLL_MS = 2000;
 const JOB_MAX_MS = 90000;
 // The same shape soa-vms enforces; checked again before anything is typed.
 const SSH_RE = /^(?:[a-z_][a-z0-9_.-]{0,31}@)?[a-z0-9](?:[a-z0-9._-]{0,252})$/i;
 const CONFIRM_MS = 4000;
+const PAIR_TTL_MS = 120000;
 
 const $el = (tag, props = {}, children = []) => {
     const n = document.createElement(tag);
@@ -146,6 +154,11 @@ export function mountVmPanel(container, ctx) {
     let addError = '';
     const armed = new Map();         // key → timeout id (two-tap confirm)
     const connectError = new Map();  // id → message
+    // id → {mode: 'menu'|'phone', seq, loading, error, info, timer}. `info`
+    // holds the VM's pairing token: it never goes into the redraw signature,
+    // and it is dropped with the entry (close, a TTL, destroy).
+    const views = new Map();
+    let viewSeq = 0;
 
     const toolbar = $el('div', { class: 'vm-toolbar' });
     const list = $el('div', { class: 'vm-list' });
@@ -248,14 +261,10 @@ export function mountVmPanel(container, ctx) {
         const actions = $el('div', { class: 'vm-actions' }, [
             vm.ssh && SSH_RE.test(vm.ssh) ? $el('button', {
                 class: 'vm-btn', type: 'button', text: 'CONNECT', title: `Open a tab and run: ssh ${vm.ssh}`,
-                onclick: async (ev) => {
-                    const btn = ev.currentTarget;
-                    btn.disabled = true;
-                    try { await openShell(`VM ${vm.name}`, `ssh ${vm.ssh}`); connectError.delete(vm.id); }
-                    catch (e) { connectError.set(vm.id, 'Could not open a tab: ' + e.message); render(); }
-                    finally { btn.disabled = false; }
-                },
+                onclick: ev => connect(vm, ev.currentTarget),
             }) : null,
+            viewToggle(vm, 'menu', 'VM VIEW', 'Use this VM on its own — its own dashboard, or a terminal on it'),
+            viewToggle(vm, 'phone', 'PHONE', 'Pair a phone with this VM directly — works when this Mac is off'),
             $el('button', {
                 class: 'vm-btn ghost', type: 'button', text: isOpen ? 'LESS ▴' : 'MORE ▾', 'aria-expanded': String(isOpen),
                 onclick: () => { if (open.has(vm.id)) open.delete(vm.id); else { open.add(vm.id); loadDetails(vm.id); } render(); },
@@ -267,9 +276,158 @@ export function mountVmPanel(container, ctx) {
             }),
         ]);
         kids.push(actions);
+        if (views.has(vm.id)) kids.push(viewBox(vm));
         if (connectError.has(vm.id)) kids.push($el('div', { class: 'vm-issues bad', text: connectError.get(vm.id) }));
         if (isOpen) kids.push(detailView(vm));
         return $el('div', { class: 'vm-card lvl-' + (!s.reachable ? 'down' : s.level) }, kids);
+    }
+
+    async function connect(vm, btn) {
+        if (btn) btn.disabled = true;
+        try { await openShell(`VM ${vm.name}`, `ssh ${vm.ssh}`); connectError.delete(vm.id); }
+        catch (e) { connectError.set(vm.id, 'Could not open a tab: ' + e.message); render(); }
+        finally { if (btn) btn.disabled = false; }
+    }
+
+    // ── VM VIEW / PHONE ────────────────────────────────────────────────
+    // Same treatment as MORE ▾ / LESS ▴: a ghost button whose chevron says
+    // whether its section is open.
+    function viewToggle(vm, mode, label, title) {
+        const on = !!(views.has(vm.id) && views.get(vm.id).mode === mode);
+        return $el('button', {
+            class: 'vm-btn ghost', type: 'button', text: `${label} ${on ? '▴' : '▾'}`,
+            'aria-expanded': String(on), title, onclick: () => toggleView(vm, mode),
+        });
+    }
+
+    function closeView(id) {
+        const v = views.get(id);
+        if (!v) return;
+        clearTimeout(v.timer);
+        views.delete(id);
+    }
+
+    function toggleView(vm, mode) {
+        const cur = views.get(vm.id);
+        closeView(vm.id);
+        if (!cur || cur.mode !== mode) {
+            const v = { mode, seq: ++viewSeq, loading: true, error: null, errorKind: null, info: null, expires: Date.now() + PAIR_TTL_MS };
+            v.timer = setTimeout(() => { if (views.get(vm.id) === v) { closeView(vm.id); render(); } }, PAIR_TTL_MS);
+            views.set(vm.id, v);
+            loadPair(vm, v);
+        }
+        render();
+    }
+
+    async function loadPair(vm, v) {
+        try {
+            const info = await call(urlFor, `/api/vms/${encodeURIComponent(vm.id)}/pair${v.mode === 'phone' ? '?qr=1' : ''}`);
+            if (views.get(vm.id) !== v) return;          // closed or reopened meanwhile
+            v.info = info;
+        } catch (e) {
+            if (views.get(vm.id) !== v) return;
+            v.error = e.message;
+            v.errorKind = e.kind || null;
+        }
+        v.loading = false;
+        v.seq = ++viewSeq;
+        if (!destroyed && !armed.size) render();
+    }
+
+    function noLinkHelp(info) {
+        const why = [];
+        if (info.passwordSet !== true) why.push(info.passwordSet === false ? 'set a PAIRING PASSWORD' : 'check it has a PAIRING PASSWORD');
+        why.push('tap START');
+        return [
+            $el('div', { class: 'vm-issues warn', text: 'No public link on this VM yet' + (info.state && info.state !== 'idle' ? ` · ${String(info.state).toUpperCase()}` : '') }),
+            $el('div', { class: 'vm-hint', text: `On the VM's own dashboard, open MOBILE LINK, ${why.join(', then ')}. A phone reaches the VM only through that link (it has no Tailscale).` }),
+        ];
+    }
+
+    // Same as MOBILE LINK's copy: the label flips to ✓ for ~1.4s.
+    function copyText(btn, text) {
+        const label = btn.textContent;
+        const done = () => { btn.textContent = '✓'; setTimeout(() => { btn.textContent = label; }, 1400); };
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(text).then(done, () => {});
+            return;
+        }
+        const ta = document.createElement('textarea');
+        ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+        document.body.appendChild(ta); ta.select();
+        try { document.execCommand('copy'); done(); } catch (_) {}
+        document.body.removeChild(ta);
+    }
+
+    function viewBox(vm) {
+        const v = views.get(vm.id);
+        const info = v.info;
+        const kids = [];
+        const head = $el('div', { class: 'vm-out-h' }, [
+            $el('span', { text: v.mode === 'phone' ? 'PAIR A PHONE WITH THIS VM' : 'VM VIEW' }),
+            $el('button', { class: 'vm-mini', type: 'button', text: '✕', title: 'Close', 'aria-label': 'Close', onclick: () => { closeView(vm.id); render(); } }),
+        ]);
+        kids.push(head);
+        const body = $el('div', { class: 'vm-view-b' });
+        kids.push(body);
+        if (v.mode === 'menu') {
+            const only = v.loading
+                ? $el('button', { class: 'vm-btn', type: 'button', text: 'ONLY THIS VM…', disabled: true, title: 'Asking the VM for its link…' })
+                : info && info.url && info.dashUrl
+                    ? $el('button', {
+                        class: 'vm-btn', type: 'button', text: 'ONLY THIS VM ↗',
+                        title: `Open ${info.url} in a new tab — the VM's own dashboard, nothing from this Mac`,
+                        // A button, not a link: the token-bearing URL never sits in an
+                        // href (middle/Cmd-click would skip a click handler), and the
+                        // view (with the token) is dropped the moment it is used.
+                        onclick: () => {
+                            const u = info.dashUrl;
+                            closeView(vm.id); render();
+                            window.open(u, '_blank', 'noopener,noreferrer');
+                        },
+                    })
+                    : $el('button', { class: 'vm-btn', type: 'button', text: 'ONLY THIS VM', disabled: true, title: 'Needs the VM\'s public link — see below' });
+            const term = vm.ssh && SSH_RE.test(vm.ssh)
+                ? $el('button', { class: 'vm-btn', type: 'button', text: 'TERMINAL', title: `Open a tab and run: ssh ${vm.ssh}`, onclick: ev => connect(vm, ev.currentTarget) })
+                : $el('button', { class: 'vm-btn', type: 'button', text: 'TERMINAL', disabled: true, title: 'Add an ssh alias to this VM first' });
+            body.append(
+                $el('div', { class: 'vm-view-opt' }, [only, $el('span', { class: 'vm-hint', text: 'The VM\'s own dashboard in a new tab · nothing from this Mac' })]),
+                $el('div', { class: 'vm-view-opt' }, [term, $el('span', { class: 'vm-hint', text: vm.ssh ? `A tab here running ssh ${vm.ssh}` : 'Needs an ssh alias' })]),
+            );
+        }
+        if (v.loading) body.appendChild($el('div', { class: 'vm-hint', text: 'Asking the VM for its link…' }));
+        else if (v.error) {
+            body.appendChild($el('div', { class: 'vm-issues bad', text: 'Could not get the VM\'s link: ' + v.error }));
+            if (v.errorKind === 'net') body.appendChild($el('div', { class: 'vm-hint', text: 'Is Tailscale on here, and the VM running?' }));
+        }
+        else if (info && !info.url) body.append(...noLinkHelp(info));
+        else if (info && !info.dashUrl) body.appendChild($el('div', { class: 'vm-issues warn', text: 'The VM has a public link but sent no pairing token' + (info.reason ? `: ${info.reason}` : '') }));
+        else if (info && v.mode === 'phone') {
+            if (info.qr) {
+                body.append(
+                    // MOBILE LINK's QR frame (.mqr-qr/.mqr-img), so both QRs read the same.
+                    $el('div', { class: 'mqr-qr' }, [
+                        $el('img', { class: 'mqr-img vm-qr', alt: 'pairing QR for this VM', src: 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(info.qr) }),
+                    ]),
+                    $el('div', { class: 'vm-hint', text: 'Scan with the phone\'s camera. It pairs with the VM itself, so it keeps working when this Mac is off.' + (info.passwordSet ? ' The VM asks for its pairing password once.' : '') }),
+                );
+            } else body.appendChild($el('div', { class: 'vm-issues warn', text: 'Could not draw the QR here: soa-vms has no qrcode module. Use the link below.' }));
+            // MOBILE LINK's URL row (.mqr-urls/.mqr-url/.mqr-copy), with its ✓ flip.
+            const link = `${info.url}/m/`;
+            body.appendChild($el('div', { class: 'mqr-urls' }, [
+                $el('div', { class: 'mqr-url' }, [
+                    $el('span', { class: 'mqr-tag', text: 'PUB' }),
+                    $el('span', { class: 'mqr-u', text: link }),
+                    $el('button', { class: 'mqr-copy', type: 'button', text: 'copy', title: 'Copy the VM\'s phone link', onclick: ev => copyText(ev.currentTarget, link) }),
+                ]),
+            ]));
+            const at = new Date(v.expires).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+            body.appendChild($el('div', { class: 'vm-hint', text: `This view closes at ${at}` }));
+        }
+        if (!v.loading && !v.error && info && info.url && info.token && info.passwordSet === false) {
+            body.appendChild($el('div', { class: 'vm-issues warn', text: 'No pairing password on this VM: anyone with its link gets its shell. Set one under MOBILE LINK → PAIRING PASSWORD.' }));
+        }
+        return $el('div', { class: 'vm-out vm-view' }, kids);
     }
 
     function detailView(vm) {
@@ -409,7 +567,8 @@ export function mountVmPanel(container, ctx) {
             return;
         }
         // Nothing changed → leave the DOM alone (keeps focus, selection, scroll).
-        const sig = JSON.stringify([vms, [...open], [...details].map(([k, d]) => [k, d.data, d.error, !!d.loading]), [...output], [...connectError], lastError && lastError.message]);
+        // Views go in by sequence number only, never with their link/token.
+        const sig = JSON.stringify([vms, [...open], [...details].map(([k, d]) => [k, d.data, d.error, !!d.loading]), [...output], [...connectError], [...views].map(([k, v]) => [k, v.mode, v.seq]), lastError && lastError.message]);
         if (sig === lastDrawn) return;
         lastDrawn = sig;
         const scroll = list.scrollTop;
@@ -434,6 +593,7 @@ export function mountVmPanel(container, ctx) {
         // A change (add/remove/restart) landed mid-fetch: that answer is stale.
         if (again) { again = false; return refresh(); }
         for (const id of open) if (vms.some(v => v.id === id)) loadDetails(id);
+        for (const id of [...views.keys()]) if (!vms.some(v => v.id === id)) closeView(id);
         // Never redraw under an armed confirm: the user is mid-tap.
         if (!armed.size) render();
     }
@@ -444,6 +604,7 @@ export function mountVmPanel(container, ctx) {
         destroy() {
             destroyed = true;
             disarm();
+            for (const id of [...views.keys()]) closeView(id);
             root.remove();
         },
     };

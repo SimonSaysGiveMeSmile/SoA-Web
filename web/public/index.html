@@ -1882,7 +1882,7 @@ SOA_WEB_PASSWORD=hunter2 npm install &amp;&amp; npm start</pre>
         <!-- Camera: take a photo (or pick an image) and paste it into the
              active terminal, like dropping a file on Claude Code. Opens the
              lazily loaded assets/cameraCapture.js overlay. -->
-        <button id="toggle-camera" class="camera-toggle" type="button" aria-haspopup="dialog" aria-label="Camera — send a photo to the terminal" title="Camera — send a photo to the active terminal"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M3 8.5A1.5 1.5 0 0 1 4.5 7h2.6l1.6-2.2h6.6L16.9 7h2.6A1.5 1.5 0 0 1 21 8.5v9a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5z"/><circle cx="12" cy="13" r="3.6"/></svg></button>
+        <button id="toggle-camera" class="camera-toggle" type="button" aria-haspopup="dialog" aria-expanded="false" aria-label="Camera — send a photo to the terminal" title="Camera — send a photo to the active terminal"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M3 8.5A1.5 1.5 0 0 1 4.5 7h2.6l1.6-2.2h6.6L16.9 7h2.6A1.5 1.5 0 0 1 21 8.5v9a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5z"/><circle cx="12" cy="13" r="3.6"/></svg><span class="camera-toggle-label" hidden>CAMERA</span></button>
         <button id="toggle-theme" data-icon="☀" title="Switch light / dark theme (full options in Settings)" aria-pressed="false" aria-label="Toggle light or dark theme">☀ THEME</button>
         <button id="toggle-more" class="more-toggle" data-icon="⋯" title="More actions" aria-haspopup="true" aria-expanded="false" aria-controls="more-menu" aria-label="More actions">⋯ MORE</button>
         <button id="user-chip" class="user-chip" title="Profile &amp; settings (Ctrl+Shift+S)" aria-label="Profile and settings">
@@ -2023,7 +2023,7 @@ SOA_WEB_PASSWORD=hunter2 npm install &amp;&amp; npm start</pre>
   <script src="/assets/voice-commands.js?v=voice-commands-sync-20261119"></script>
   <script src="/assets/voice-audio.js?v=2"></script>
   <script src="/assets/voice-vision.js?v=2"></script>
-  <script type="module" src="/assets/app.js?v=camera-topbar-20261220b"></script>
+  <script type="module" src="/assets/app.js?v=vms-camera-20261220d"></script>
   <script>
     // Cloudflare Web Analytics — loaded only when a token is configured (Vercel
     // env SOA_WEB_CF_ANALYTICS_TOKEN). Skipped on dev / self-host so localhost

@@ -18,7 +18,7 @@
 
 import { Bridge, INPUT_KIND } from '/assets/bridge.js?v=19';
 import { AudioFX } from '/assets/audiofx.js?v=18';
-import { mountSidebar, setSidebarHidden } from '/assets/widgets.js?v=vms-20261208b';
+import { mountSidebar, setSidebarHidden } from '/assets/widgets.js?v=vms-20261220b';
 import { t as tr, getLang, setLang, applyStatic, LANGS } from '/assets/i18n.js?v=35';
 import { getSettings, onSettings, openSettingsModal, saveSettings, iso2ToFlagEmoji } from '/assets/settings.js?v=web-20261102';
 import { PERF, ptime, pstream, prender } from '/assets/perf.js?v=2';
@@ -5055,7 +5055,7 @@ class Shell {
         const btn = $('#toggle-camera');
         let mod;
         try {
-            mod = await import('/assets/cameraCapture.js?v=camera-20261220b');
+            mod = await import('/assets/cameraCapture.js?v=camera-20261220d');
         } catch (err) {
             console.warn('[camera] module failed to load', err);
             this._showCameraLoadError();
@@ -5086,14 +5086,17 @@ class Shell {
     }
 
     // The camera overlay could not be fetched (offline, a tunnel blip): say so
-    // in the .soa-toast chrome rather than leave the button doing nothing.
+    // in the .soa-toast chrome (red "!" icon) rather than leave the button
+    // doing nothing. Top placement, like _showStatusToast; the bottom
+    // .soa-toast--restore placement is kept for "Photo sent" only.
     _showCameraLoadError() {
         const old = document.getElementById('soa-camera-toast');
         if (old) old.remove();
         const toast = el('div', {
             id: 'soa-camera-toast', class: 'soa-toast', role: 'alert', 'aria-live': 'assertive',
-        }, [el('div', { class: 'soa-toast-body' }, [el('p', { class: 'soa-toast-title',
-            text: 'Camera could not load — check the connection and try again.' })])]);
+        }, [el('div', { class: 'soa-toast-icon', 'aria-hidden': 'true', text: '!' }),
+            el('div', { class: 'soa-toast-body' }, [el('p', { class: 'soa-toast-title',
+                text: 'Camera could not load. Check the connection and try again.' })])]);
         document.body.appendChild(toast);
         requestAnimationFrame(() => toast.setAttribute('data-show', '1'));
         setTimeout(() => { toast.removeAttribute('data-show'); setTimeout(() => toast.remove(), 320); }, 6000);
@@ -8713,7 +8716,7 @@ async function _doBoot() {
     // naming only the top-level file. Without the guard that error killed
     // boot dead with no retry and no way to pair a backend.
     try {
-        await import('/assets/app-wc.js?v=vms-20261208b');
+        await import('/assets/app-wc.js?v=vms-20261220b');
     } catch (err) {
         console.error('[soa-web] sandbox module graph failed to load', err);
         // Name the actual failing resource(s) — the error string won't.
@@ -9024,7 +9027,7 @@ function renderMobileWelcome() {
         const v = document.querySelector('.mwel'); if (v) v.remove();
         if (boot) boot.classList.remove('hidden');
         const bs = $('#boot-status'); if (bs) bs.textContent = tr('boot.opening');
-        import('/assets/app-wc.js?v=vms-20261208b').catch((err) => renderSandboxFailure(err));
+        import('/assets/app-wc.js?v=vms-20261220b').catch((err) => renderSandboxFailure(err));
     });
 
     // Language switcher — flips the page and re-renders the welcome in place.

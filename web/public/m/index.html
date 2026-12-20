@@ -69,7 +69,7 @@
             <!-- Camera: one tap opens the device camera and the shot goes straight
                  to the active terminal (or the chat draft in CHAT). Long-press
                  (or right-click) offers the photo library instead. -->
-            <button class="bb-btn bb-icon" id="btn-topcam" type="button" title="Camera — send a photo to the terminal (hold for photo library)" aria-label="Take a photo and send it to the terminal" aria-haspopup="menu">📷</button>
+            <button class="bb-btn bb-icon" id="btn-topcam" type="button" title="Camera — send a photo to the terminal (hold for photo library)" aria-label="Take a photo and send it to the terminal" aria-haspopup="menu" aria-expanded="false">📷</button>
             <button class="bb-btn bb-icon" id="btn-mic" type="button" title="Open voice chat" aria-label="Open voice chat">🎤</button>
             <button class="bb-btn bb-icon" id="btn-fullscreen" type="button" title="Full screen — hide browser bars" aria-label="Full screen — hide browser bars" aria-pressed="false">⛶</button>
             <!-- Overflow trigger — pinned OUTSIDE the scrolling #controls strip so
@@ -81,9 +81,9 @@
         <!-- capture → the rear camera directly; photo-input → the library/files. -->
         <input id="camera-input" type="file" accept="image/*" capture="environment" hidden />
         <input id="photo-input" type="file" accept="image/*" hidden />
-        <div id="camera-menu" class="camera-menu" role="menu" hidden>
-            <button type="button" role="menuitem" data-pick="camera">📷 Take photo</button>
-            <button type="button" role="menuitem" data-pick="library">🖼 Photo library</button>
+        <div id="camera-menu" class="tab-menu camera-menu" role="menu" aria-label="Camera" hidden>
+            <button type="button" role="menuitem" data-pick="camera">TAKE PHOTO</button>
+            <button type="button" role="menuitem" data-pick="library">PHOTO LIBRARY</button>
         </div>
 
         <nav id="tabs" aria-label="Open tabs"></nav>
@@ -411,8 +411,8 @@
                     <span class="overflow-cap" id="dictate-cap">Dictate</span>
                 </div>
                 <div class="overflow-tile">
-                    <button class="bb-btn bb-icon overflow-btn" id="btn-camera" title="Send a photo from your library to the terminal">🖼</button>
-                    <span class="overflow-cap">Library</span>
+                    <button class="bb-btn bb-icon overflow-btn" id="btn-camera" type="button" title="Send a photo from your library to the terminal" aria-label="Photo library"><svg class="vc-i" viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4.5" width="18" height="15" rx="1.6"/><circle cx="8.5" cy="9.5" r="1.6"/><path d="m4 17.5 4.8-4.6 3.4 3.2 2.6-2.4 5.2 4.6"/></svg></button>
+                    <span class="overflow-cap">Photo library</span>
                 </div>
                 <div class="overflow-tile">
                     <button class="bb-btn bb-icon overflow-btn" id="chat-history" type="button" title="Saved conversation history" aria-label="History"><svg class="vc-i" viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.2 12a8.8 8.8 0 1 0 2.6-6.2"/><path d="M3 4.2V9h4.8"/><path d="M12 7.6V12l3.1 1.9"/></svg></button>
@@ -437,6 +437,10 @@
                 <div class="overflow-tile">
                     <button class="bb-btn bb-icon overflow-btn" id="btn-mac" type="button" title="Use the Mac: tap, scroll and type on its screen" aria-label="Control the Mac desktop"><svg class="vc-i" viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="1.6"/><path d="M9 20h6M12 16v4"/><path d="M10.5 7.8v5.4l1.5-1.4 1 2.1 1.1-.5-1-2.1h2.1Z"/></svg></button>
                     <span class="overflow-cap">Mac</span>
+                </div>
+                <div class="overflow-tile">
+                    <button class="bb-btn bb-icon overflow-btn" id="btn-computers" type="button" title="Computers: switch to another computer or a cloud VM" aria-label="Computers"><svg class="vc-i" viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="5" width="11" height="8" rx="1.2"/><path d="M6 16.5h4M8 13v3.5"/><rect x="15" y="4" width="6.5" height="15" rx="1.2"/><path d="M17 7.5h2.5M17 10.5h2.5"/></svg></button>
+                    <span class="overflow-cap">Computers</span>
                 </div>
                 <div class="overflow-tile">
                     <button class="bb-btn bb-icon overflow-btn" id="btn-usage-accounts" type="button" aria-label="Account usage" title="Account usage"><svg class="vc-i" viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="12" cy="12" r="8.5" opacity=".35"/><path d="M12 3.5a8.5 8.5 0 0 1 8.5 8.5" stroke-linecap="round"/><circle cx="12" cy="12" r="4.5" opacity=".6"/></svg></button>
@@ -486,6 +490,8 @@
             <p class="reconnect-diag" id="reconnect-diag" hidden></p>
             <button class="reconnect-btn" id="reconnect-retry" hidden>RETRY NOW</button>
             <div class="reconnect-saved" id="reconnect-saved" hidden></div>
+            <button class="reconnect-btn" id="reconnect-vm" hidden>OPEN VM</button>
+            <button class="reconnect-btn" id="reconnect-computers" hidden>COMPUTERS</button>
             <button class="reconnect-btn" id="reconnect-history">READ SAVED HISTORY</button>
             <button class="reconnect-btn" id="reconnect-password" hidden>CONNECT WITH PASSWORD</button>
             <button class="reconnect-btn" id="reconnect-cloud" hidden>FIND MY DESKTOP</button>

@@ -35,6 +35,7 @@ import { SessionHistory, openHistory } from './session-history.js';
 import { SavedLinks, describeLink } from './saved-links.js';
 import { loadRecord, saveRecord, reconcile, isArchived, archivedIds, setArchived, archivedAt, markUsed, lastUsed, sortIds, matches, ago as agoText, SORT_MODES, SORT_LABELS, SORT_HINTS } from './tabOrganizer.js';
 import { CloudClient, readCloudConfig, saveCloudConfig, readCloudSession, saveCloudSession, CLOUD_KEY } from './cloud-account.js';
+import { openComputersSheet, readComputers, writeComputers, recordCurrent, forgetLinked, learnVms, rememberBack, fallbackCandidates, pingComputer, switchPlan, LEARN_EVERY_MS } from './computers.js';
 
 // Open the Mac control page. Inside a Home Screen app on iOS, window.open
 // hands the page to an in-app browser sheet that keeps its own bars and has
@@ -495,6 +496,10 @@ function readToken() {
         if (!t) t = hashParams.get('t');
         altOrigin = hashParams.get('alt');
         if (!backend) backend = hashParams.get('backend');
+        // Arrived from another computer's ⋯ → Computers (computers.js): keep
+        // a token-less way back to it; its own origin still holds its token.
+        const from = hashParams.get('from');
+        if (from) { try { rememberBack(localStorage, from, location.origin); } catch (_) {} }
     }
     if (!t) {
         const pathMatch = location.pathname.match(/^\/s\/([A-Za-z0-9_-]+)/);
@@ -1523,6 +1528,9 @@ class App {
             if (unlockOwner() === originOf(link.backend)) saveUnlock('');
             if (this.socket && this.socket.token === link.token) this._forgottenToken = link.token;
             if (link.id === this._linkId) this._linkId = null;
+            // computers.js keeps its own copy of the token for Switch.
+            try { writeComputers(localStorage,
+                forgetLinked(readComputers(localStorage, location.origin), { token: link.token, backend: link.backend })); } catch (_) {}
         }
     }
 
@@ -1604,6 +1612,7 @@ class App {
 
         this._wireSocket();
         this._wireDoors(token);
+        this._wireComputers();
         this._wireUi();
         this._buildDiagPanel();
         this._wireWebPreview();
@@ -2496,6 +2505,83 @@ class App {
                 break;
             case 'ok': set(''); break;
         }
+    }
+
+    // Computers (computers.js): the paired computer and the cloud VMs it can
+    // reach, so a phone whose Mac is off can still open a VM's own SoA. VMs
+    // are learned from this computer's soa-vms while connected; once this
+    // link has been down ~15s (and no backup door took over) the reconnect
+    // card offers the best VM that answers.
+    _wireComputers() {
+        const btn = document.getElementById('btn-computers');
+        if (btn) btn.addEventListener('click', () => this._openComputers());
+        document.getElementById('reconnect-computers')?.addEventListener('click', () => this._openComputers());
+        const store = (() => { try { return localStorage; } catch (_) { return null; } })();
+        if (!store) return;
+        this._cmpStore = store;
+        const learn = () => learnVms({ urlFor: p => this._proxyUrl('/preview/6087' + p), storage: store, pageOrigin: location.origin })
+            .catch(() => {});
+        let learnTimer = null;
+        let downTimer = null;
+        let offered = false;   // the VM is probed once per outage, not every retry
+        this.socket.addEventListener('state', (ev) => {
+            const st = ev.detail.state;
+            if (st === SocketState.CONNECTED) {
+                clearTimeout(downTimer); downTimer = null; offered = false;
+                const vmBtn = document.getElementById('reconnect-vm');
+                if (vmBtn) vmBtn.hidden = true;
+                const token = this.socket.token;
+                // A connection the user forgot stays up but is not saved again.
+                if (token && this._forgottenToken !== token) writeComputers(store, recordCurrent(readComputers(store, location.origin),
+                    { backend: this._historySource, token, pageOrigin: location.origin }));
+                if (!learnTimer) { learn(); learnTimer = setInterval(learn, LEARN_EVERY_MS); }
+            } else if ((st === SocketState.DISCONNECTED || st === SocketState.CONNECTING) && !downTimer && !offered) {
+                downTimer = setTimeout(() => { downTimer = null; offered = true; this._offerVm(); }, 15000);
+            }
+        });
+    }
+
+    _openComputers() {
+        if (!this._cmpStore) return;
+        openComputersSheet({ storage: this._cmpStore, pageOrigin: location.origin,
+            currentBackend: this._historySource, onSwitch: (c) => this._switchComputer(c) });
+    }
+
+    async _offerVm() {
+        const btn = document.getElementById('reconnect-vm');
+        if (!btn || !this._cmpStore || (this.socket && this.socket.state === SocketState.CONNECTED)) return;
+        const comps = document.getElementById('reconnect-computers');
+        const list = readComputers(this._cmpStore, location.origin);
+        if (comps) comps.hidden = list.length < 2;
+        // Only a computer that answered as SoA is offered (a dead tunnel's
+        // edge still answers, with an error page).
+        let up = null;
+        for (const c of fallbackCandidates(list, this._historySource).slice(0, 3)) {
+            const st = await pingComputer(c.backend, { pageOrigin: location.origin });
+            if (this.socket && this.socket.state === SocketState.CONNECTED) return;
+            if (st === 'ok') { up = c; break; }
+        }
+        if (!up) return;
+        btn.textContent = 'OPEN ' + up.name.toUpperCase();
+        btn.onclick = () => this._switchComputer(up, { verified: true });
+        btn.hidden = false;
+    }
+
+    async _switchComputer(c, { verified = false } = {}) {
+        const plan = switchPlan(c, { pageOrigin: location.origin, currentBackend: this._historySource });
+        if (!plan) return;
+        // A token rides in the URL fragment only to a computer that just
+        // answered as SoA, never to whatever now holds a rotated tunnel host.
+        if (plan.mode === 'navigate' && c.token && !verified
+            && await pingComputer(c.backend, { pageOrigin: location.origin }) !== 'ok') {
+            this._toast(`${c.name} is not reachable`);
+            return;
+        }
+        try { this._saveHistory(); } catch (_) {}
+        if (plan.mode === 'navigate') { location.assign(plan.url); return; }
+        try { localStorage.setItem(STORAGE_KEY, JSON.stringify(plan.record)); } catch (_) { return; }
+        if (this.socket) { try { this.socket.close(); } catch (_) {} this.socket = null; }
+        location.reload();
     }
 
     _wireUi() {
@@ -4348,7 +4434,7 @@ class App {
     async _sendPhoto(file) {
         if (this._currentView === 'chat-view') {
             // add() drops a file silently with no tab or mid-send: say why instead.
-            const chatBlocker = () => this._activeTabId == null ? 'No terminal is open — open a tab first.'
+            const chatBlocker = () => this._activeTabId == null ? photoBlocker({ connected: true, tabId: null })
                 : this._chatAttachments.busy ? 'Wait for the current send to finish, then add the photo.' : '';
             let blocked = chatBlocker();
             if (blocked) { this._voiceStatus(blocked); return; }
@@ -4364,7 +4450,7 @@ class App {
         }
         const id = this._activeTabId;
         const connected = () => this.socket?.state === SocketState.CONNECTED;
-        const blocked = photoBlocker({ connected: connected(), tabId: id });
+        const blocked = photoBlocker({ connected: connected(), tabId: id, short: true });
         if (blocked) { this._toast(blocked, 4500); return; }
         const name = shortTitle(this._tabName(id));
         // Held up until the request settles; the upload itself gives up after
@@ -4373,18 +4459,27 @@ class App {
         try {
             const img = await shrinkPhoto(file);
             const path = await this._uploadImage(img, { timeoutMs: 90000 });
-            if (!connected()) throw new Error('Connection lost before the photo could be pasted.');
+            if (!connected()) throw Object.assign(new Error('connection lost before the paste'), { short: 'connection lost' });
             // Bracketed paste (ESC[200~ … ESC[201~) so Claude Code treats the
             // path like a drag-drop and attaches the image, not as typed text.
             this.socket.sendInput('term-keys', { id, text: '\x1b[200~' + this._quotePath(path) + '\x1b[201~' });
             if ('vibrate' in navigator) try { navigator.vibrate(12); } catch (_) {}
             this._toast('Photo sent to ' + name, 3000);
         } catch (err) {
-            const why = err?.name === 'AbortError' ? 'the upload timed out; is the desktop reachable?'
-                : err && err.message && !(err instanceof TypeError) && err.message !== 'bad response'
-                ? err.message : 'is the desktop reachable?';
-            this._toast('Photo not sent — ' + why, 5000);
-            this._showNotice({ level: 'warn', text: 'Photo upload failed — ' + why });
+            // Toast: the outcome plus a few words (it is one ~32-character
+            // line). The terminal notice carries the full reason and next step,
+            // in the same 'Photo not sent: <why>' form.
+            const told = err && err.message && err.name !== 'AbortError' && !(err instanceof TypeError) && err.message !== 'bad response';
+            // Name the failure once: drop _uploadImage's own 'Image upload
+            // failed' wrapper and start the reason lower-case ('failed: <msg>').
+            const why = told ? err.message.replace(/\.$/, '').replace(/^Image upload failed \((\d+)\)$/, 'the desktop answered $1')
+                    .replace(/^[A-Z](?=[a-z])/, c => c.toLowerCase())
+                : err?.name === 'AbortError' ? 'upload timed out' : 'desktop not reachable';
+            const short = told ? (err.short || 'see terminal')
+                : err?.name === 'AbortError' ? 'timed out' : 'unreachable';
+            this._toast('Photo not sent: ' + short, 5000);
+            this._showNotice({ level: 'warn', text: 'Photo not sent: ' + why
+                + (told ? '' : '. Check the desktop is on and connected, then try again.') });
         }
     }
 
@@ -4401,7 +4496,9 @@ class App {
         } finally {
             clearTimeout(timer);
         }
-        if (!res.ok) throw new Error(data?.passwordRequired ? 'Unlock this desktop again to upload images.' : data?.error || 'Image upload failed (' + res.status + ').');
+        // `short` is the few words the camera's one-line toast shows.
+        if (!res.ok) throw Object.assign(new Error(data?.passwordRequired ? 'Unlock this desktop again to upload images.' : data?.error || 'Image upload failed (' + res.status + ').'),
+            { short: data?.passwordRequired ? 'unlock first' : 'desktop refused' });
         if (!data || !data.ok || !data.path) throw new Error('bad response');
         return data.path;
     }

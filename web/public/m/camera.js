@@ -53,10 +53,11 @@ export function planPhoto({ type, size, width, height } = {}, opts = {}) {
     return { action: 'encode', width: fit.width, height: fit.height, mime: 'image/jpeg', quality };
 }
 
-// Why a photo cannot go to a terminal right now, or '' when it can.
-export function photoBlocker({ connected, tabId } = {}) {
-    if (!connected) return 'Not connected to the desktop — photo not sent.';
-    if (tabId == null) return 'No terminal is open — open a tab first.';
+// Why a photo cannot go to a terminal right now, or '' when it can. `short`
+// is the one-line toast form (#agent-toast fits ~32 characters): outcome first.
+export function photoBlocker({ connected, tabId, short = false } = {}) {
+    if (!connected) return short ? 'Photo not sent: offline' : 'Not connected to the desktop. Photo not sent.';
+    if (tabId == null) return short ? 'Photo not sent: no tab open' : 'No terminal open. Open a tab first.';
     return '';
 }
 

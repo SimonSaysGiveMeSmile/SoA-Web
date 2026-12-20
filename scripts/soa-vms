@@ -34,6 +34,12 @@
  *     POST /api/vms/<id>/action           {action: logs|restart, unit}; answers
  *                                         within ~8 s, else {pending, job}
  *     GET  /api/jobs/<job>                that action's outcome, once done
+ *     GET  /api/vms/<id>/pair[?qr=1]      the VM's own public link + pairing
+ *                                         token (from its vmdash GET /api/pair),
+ *                                         the "only this VM" dashboard and phone
+ *                                         links built from them, and (qr=1) an
+ *                                         SVG QR of the phone link. Asked for on
+ *                                         demand only; the token is never logged.
  */
 'use strict';
 
@@ -87,6 +93,18 @@ const HOSTNAME_RE = /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z
 const SSH_RE = /^(?:[a-z_][a-z0-9_.-]{0,31}@)?[a-z0-9](?:[a-z0-9._-]{0,252})$/i;
 const UNIT_RE = /^(app\.s0a\.web\.local|com\.soa-web\.[a-z0-9-]+)\.(service|timer)$/;
 const ID_RE = /^[a-z0-9-]{1,40}$/;
+// A SoA pairing token as the daemon mints it (base64url / hex), nothing else:
+// it ends up in a URL the browser opens and in a QR code.
+const TOKEN_RE = /^[A-Za-z0-9_-]{16,128}$/;
+
+// → the https origin of a VM's public link, or null. Only https (a pairing
+// token never rides plain http over the internet), no userinfo, path dropped.
+function cleanPublicUrl(u) {
+    if (typeof u !== 'string' || !u || u.length > 2048) return null;
+    let x; try { x = new URL(u); } catch (_) { return null; }
+    if (x.protocol !== 'https:' || x.username || x.password || !x.hostname) return null;
+    return x.origin;
+}
 
 function cleanHost(h) {
     if (typeof h !== 'string') throw new ApiError('BAD_HOST', 'host is required');
@@ -318,7 +336,7 @@ function summarize(vm, st) {
         disk: { used: diskUsed, total: st.disk ? st.disk.total : 0, pct: diskP },
         net: { rx: last.rx || 0, tx: last.tx || 0 },
         agents: (st.agents || []).map(a => ({ pid: a.pid, kind: a.kind, rss: a.rss, cwd: a.cwd })),
-        soa: st.soa || null,
+        soa: soaView(st.soa),
         units: { total: units.length, failed: failed.map(u => u.unit) },
         tailscale: st.tailscale ? { state: st.tailscale.state, ip: st.tailscale.ip, name: st.tailscale.name } : null,
         plan: st.plan ? Object.assign({}, st.plan, { monthly }) : (monthly != null ? { monthly } : null),
@@ -326,6 +344,16 @@ function summarize(vm, st) {
         // The last ~5 min at the agent's 5 s cadence, for the sparklines.
         spark: hist.slice(-60).map(h => [Math.round(h.cpu * 10) / 10, Math.round(h.mem * 10) / 10]),
     };
+}
+
+// Only the SoA fields the panel uses. publicUrl / passwordSet come from newer
+// agents (absent on older ones); a non-https link is dropped, never shown.
+function soaView(s) {
+    if (!s || typeof s !== 'object') return null;
+    const out = { ping: s.ping === true ? true : s.ping === false ? false : null, tabs: Number.isInteger(s.tabs) ? s.tabs : null };
+    if (s.publicUrl !== undefined) out.publicUrl = cleanPublicUrl(s.publicUrl);
+    if (typeof s.passwordSet === 'boolean') out.passwordSet = s.passwordSet;
+    return out;
 }
 
 function publicVm(vm) {
@@ -381,6 +409,17 @@ function jobView(j) {
     return { ok: true, job: j.id, done: j.done, action: j.action, unit: j.unit, exit: j.exit ?? null, output: j.output ?? '', error: j.error || null };
 }
 
+// The QR encoder the daemon's MOBILE LINK uses (the repo's `qrcode`), rendered
+// here so the phone link (token inside) never travels in a URL to anyone.
+let QR = undefined;
+async function qrSvg(text) {
+    if (QR === undefined) { try { QR = require('qrcode'); } catch (_) { QR = null; } }
+    if (!QR) return null;
+    try {
+        return await QR.toString(text, { type: 'svg', errorCorrectionLevel: 'M', margin: 2, width: 220, color: { dark: '#05080d', light: '#aacfd1' } });
+    } catch (_) { return null; }
+}
+
 // ── handlers ────────────────────────────────────────────────────────────
 const handlers = [
     ['GET', /^\/api\/health$/, () => ({ ok: true, version: VERSION, port: server.address().port })],
@@ -399,6 +438,44 @@ const handlers = [
                 securityUpdates: (st.security || {}).security ?? null, rebootRequired: !!st.rebootRequired,
             },
         };
+    }],
+    ['GET', /^\/api\/vms\/([^/]+)\/pair$/, async (m, body, url) => {
+        const vm = findVm(m[1]);
+        let p;
+        try { p = await agentRequest(vm, 'GET', '/api/pair', null, FETCH_TIMEOUT_MS); } catch (e) {
+            // An agent from before /api/pair answers 404 (AGENT_ERROR, 400).
+            if (e instanceof ApiError && e.code === 'AGENT_ERROR' && e.status === 400) throw new ApiError('NO_PAIR', 'this VM\'s agent is too old to share its pairing link (update vmdash)', 501);
+            throw e;
+        }
+        const state = typeof p.state === 'string' && /^[a-z-]{1,20}$/.test(p.state) ? p.state : null;
+        // With no daemon session vmdash cannot ask the daemon, and reports
+        // password: false regardless: that is "unknown" (null), not "none".
+        const passwordSet = state === 'no-session' ? null
+            : typeof p.passwordSet === 'boolean' ? p.passwordSet
+            : typeof p.password === 'boolean' ? p.password
+            : p.password && typeof p.password === 'object' ? !!p.password.enabled : null;
+        const base = { ok: true, vm: publicVm(vm), state, passwordSet };
+        if (p.ok === false || p.url == null || p.url === '') {
+            const why = typeof p.error === 'string' ? p.error.slice(0, 200) : null;
+            return Object.assign(base, { url: null, reason: why });
+        }
+        const pub = cleanPublicUrl(p.url);
+        if (!pub) throw new ApiError('BAD_PAIR', 'the VM reported a public link that is not https', 502);
+        // vmdash reports token: null when its daemon has no primary session.
+        if (p.token == null) return Object.assign(base, { url: pub, reason: 'the VM\'s SoA daemon has no session to share yet (open its dashboard once)' });
+        if (typeof p.token !== 'string' || !TOKEN_RE.test(p.token)) throw new ApiError('BAD_PAIR', 'the VM reported a malformed pairing token', 502);
+        // The desktop dashboard pairs from ?backend=&t= (app.js pickBackendFromURL,
+        // which strips both at once); the phone app reads #t= (m/app.js readToken).
+        // TODO: switch dashUrl to #backend=&t= once pickBackendFromURL reads the
+        // fragment and the VMs run that build (keeps the token off the request line).
+        const dash = new URL('/', pub);
+        dash.searchParams.set('backend', pub);
+        dash.searchParams.set('t', p.token);
+        const phone = `${pub}/m/#t=${encodeURIComponent(p.token)}`;
+        const out = Object.assign(base, { url: pub, token: p.token, dashUrl: dash.toString(), phoneUrl: phone });
+        if (url.searchParams.get('qr') === '1') out.qr = await qrSvg(phone);
+        log('pair', vm.id, 'link served', state || '');
+        return out;
     }],
     ['POST', /^\/api\/vms$/, (m, body) => {
         const reg = registry();
@@ -533,7 +610,7 @@ const server = http.createServer({ requestTimeout: 30000, headersTimeout: 15000 
     }
     try {
         const body = req.method === 'POST' ? await readBody(req) : null;
-        send(res, 200, await hit[2](m, body));
+        send(res, 200, await hit[2](m, body, url));
     } catch (e) {
         if (e instanceof ApiError) return send(res, e.status, { ok: false, error: e.message, code: e.code });
         log('error', req.method, url.pathname, e && e.message);
