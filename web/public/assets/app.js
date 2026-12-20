@@ -5055,7 +5055,7 @@ class Shell {
         const btn = $('#toggle-camera');
         let mod;
         try {
-            mod = await import('/assets/cameraCapture.js?v=camera-20261220b');
+            mod = await import('/assets/cameraCapture.js?v=camera-20261220d');
         } catch (err) {
             console.warn('[camera] module failed to load', err);
             this._showCameraLoadError();
@@ -5086,14 +5086,17 @@ class Shell {
     }
 
     // The camera overlay could not be fetched (offline, a tunnel blip): say so
-    // in the .soa-toast chrome rather than leave the button doing nothing.
+    // in the .soa-toast chrome (red "!" icon) rather than leave the button
+    // doing nothing. Top placement, like _showStatusToast; the bottom
+    // .soa-toast--restore placement is kept for "Photo sent" only.
     _showCameraLoadError() {
         const old = document.getElementById('soa-camera-toast');
         if (old) old.remove();
         const toast = el('div', {
             id: 'soa-camera-toast', class: 'soa-toast', role: 'alert', 'aria-live': 'assertive',
-        }, [el('div', { class: 'soa-toast-body' }, [el('p', { class: 'soa-toast-title',
-            text: 'Camera could not load — check the connection and try again.' })])]);
+        }, [el('div', { class: 'soa-toast-icon', 'aria-hidden': 'true', text: '!' }),
+            el('div', { class: 'soa-toast-body' }, [el('p', { class: 'soa-toast-title',
+                text: 'Camera could not load. Check the connection and try again.' })])]);
         document.body.appendChild(toast);
         requestAnimationFrame(() => toast.setAttribute('data-show', '1'));
         setTimeout(() => { toast.removeAttribute('data-show'); setTimeout(() => toast.remove(), 320); }, 6000);

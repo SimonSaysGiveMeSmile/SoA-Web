@@ -121,19 +121,11 @@ button:active { background: var(--accent-bg-hover); }
 /* Camera: hold opens #camera-menu, so suppress the long-press callout/selection. */
 #btn-topcam { min-height: 42px; -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; touch-action: manipulation; }
 #btn-topcam[aria-expanded="true"] { color: var(--bg); background: var(--accent); }
-/* Long-press menu: Take photo / Photo library. Positioned by app.js under the button. */
-.camera-menu {
-    position: fixed; z-index: 520;
-    display: flex; flex-direction: column; gap: 2px;
-    min-width: 170px; padding: 4px;
-    background: rgba(16, 16, 16, 0.97); border: 1px solid var(--line);
-    border-radius: 12px; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
-}
+/* Long-press menu: TAKE PHOTO / PHOTO LIBRARY. Wears the tab context menu's
+   chassis (.tab-menu, so every theme restyles it too); this only raises it
+   above the top bar and hides it while closed. Positioned by app.js. */
+.tab-menu.camera-menu { z-index: 520; }
 .camera-menu[hidden] { display: none; }
-.camera-menu button {
-    border: 0; border-radius: 8px; text-align: left;
-    padding: 11px 12px; font-size: 12px; letter-spacing: 0.06em; min-height: 42px;
-}
 .camera-menu button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 #app.focus-mode .camera-menu { display: none; }
 #btn-fullscreen[aria-pressed="true"] { color: var(--bg); background: var(--accent); }
@@ -3400,10 +3392,11 @@ html.soa-scrollbars body { height: auto; overflow: visible; min-height: calc(100
 html.soa-scrollbars #app { position: fixed; top: 0; left: 0; }
 
 /* ⋯ → Computers (m/computers.js): the paired computer and the cloud VMs it
-   reaches. Same chassis as the Health sheet; every target ≥ 44px. */
+   reaches. Same chassis as the Health sheet (m/health.css); every target ≥ 44px. */
 #computers-overlay {
     position: fixed; inset: 0; z-index: 6000; display: flex; align-items: flex-end; justify-content: center;
     background: rgba(0,0,0,0.55); opacity: 0; visibility: hidden; transition: opacity .22s ease, visibility .22s ease;
+    -webkit-backdrop-filter: blur(2px); backdrop-filter: blur(2px);
 }
 #computers-overlay.visible { opacity: 1; visibility: visible; }
 .cmp-sheet {
@@ -3420,21 +3413,34 @@ html.soa-scrollbars #app { position: fixed; top: 0; left: 0; }
 .cmp-header .settings-close { min-width: 44px; min-height: 44px; font-size: 26px; }
 .cmp-body { display: flex; flex-direction: column; gap: 10px; font-size: 17px; color: var(--fg); }
 .cmp-empty { margin: 6px 0 12px; font-size: 15px; line-height: 1.4; color: var(--fg-dim); }
-.cmp-row { display: flex; align-items: center; gap: 12px; padding: 10px 0; border-top: 1px solid var(--line); }
+/* The Health sheet's .hl-proc layout: dot + name/host on the first line, the
+   actions on their own full-width line so a long name or the armed label fits. */
+.cmp-row { display: grid; grid-template-columns: 7px minmax(0, 1fr); align-items: center; column-gap: 12px; row-gap: 10px; padding: 12px 0; border-top: 1px solid var(--line); }
 .cmp-row:first-child { border-top: 0; }
-.cmp-dot { flex: none; width: 10px; height: 10px; border-radius: 50%; background: var(--fg-faint); }
-.cmp-dot[data-state="ok"] { background: #4cd98a; }
-.cmp-dot[data-state="up"] { background: var(--warn); }
+/* Reachability: the top bar's .status-dot language — accent + glow = answers. */
+.cmp-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--fg-dim); transition: background 0.2s, box-shadow 0.2s; }
+.cmp-dot[data-state="ok"] { background: var(--accent); box-shadow: 0 0 6px var(--accent-glow); }
 .cmp-dot[data-state="down"] { background: var(--err); }
-.cmp-dot[data-state="checking"] { animation: cmp-pulse 1.2s ease-in-out infinite; }
-@keyframes cmp-pulse { 50% { opacity: .35; } }
-.cmp-main { flex: 1; min-width: 0; }
-.cmp-name { display: flex; align-items: baseline; gap: 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.cmp-kind { padding: 1px 7px; border: 1px solid var(--line); border-radius: 999px; font-size: 12px; letter-spacing: .08em; color: var(--fg-dim); }
-.cmp-host { margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; color: var(--fg-dim); }
+.cmp-dot[data-state="checking"] { background: var(--warn); animation: pulse 0.8s ease-in-out infinite; }
+.cmp-main { min-width: 0; }
+.cmp-name { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.cmp-n { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cmp-kind { flex: none; padding: 1px 8px; border: 1px solid var(--fg-dim); border-radius: 999px; font-size: 12px; color: var(--fg-dim); }
+.cmp-host { margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; color: var(--fg-dim); }
+.cmp-actions { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 10px; }
+/* Buttons: the Health sheet's .hl-btn chassis. */
 .cmp-btn {
-    flex: none; min-height: 44px; padding: 0 14px; border: 1px solid var(--line); border-radius: var(--radius, 8px);
-    background: var(--accent-bg); color: var(--fg); font: inherit; font-size: 15px;
+    appearance: none; flex: none; min-height: 44px; padding: 8px 16px; border: 1px solid var(--line); border-radius: 10px;
+    background: var(--accent-bg); color: var(--fg); font: inherit; font-size: 17px; cursor: pointer;
 }
 .cmp-btn:active { background: var(--accent-bg-hover); }
+.cmp-btn:disabled { opacity: .5; }
+.cmp-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .cmp-forget { background: transparent; color: var(--fg-dim); }
+/* Two-tap forget: the first tap arms it (SoA's "tap again" confirm). */
+.cmp-forget.armed { color: var(--err); border-color: color-mix(in srgb, var(--err) 55%, transparent); }
+[data-scheme="light"] .cmp-sheet { box-shadow: 0 -12px 40px rgba(17,24,39,0.18); }
+@media (prefers-reduced-motion: reduce) {
+    #computers-overlay, .cmp-sheet, .cmp-dot { transition: none; }
+    .cmp-dot[data-state="checking"] { animation: none; }
+}

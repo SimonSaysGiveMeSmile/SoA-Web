@@ -299,6 +299,8 @@ function h(tag, props = {}, children = []) {
 }
 
 let _sheet = null;
+// Forget is two-tap (SoA's "tap again" confirm, as in the desktop VM panel).
+const CONFIRM_MS = 4000;
 
 /**
  * ⋯ → Computers. Lists every saved computer with a live dot, Switch and
@@ -308,7 +310,7 @@ export function openComputersSheet({ storage, pageOrigin, currentBackend, onSwit
     if (!_sheet) {
         const overlay = h('div', { id: 'computers-overlay', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'computers-title' });
         const body = h('div', { class: 'cmp-body' });
-        const close = h('button', { type: 'button', class: 'settings-close', 'aria-label': 'Close', text: '×' });
+        const close = h('button', { type: 'button', class: 'settings-close', id: 'computers-close', 'aria-label': 'Close', text: '×' });
         overlay.append(h('div', { class: 'cmp-sheet' }, [
             h('div', { class: 'settings-handle' }, [h('span')]),
             h('div', { class: 'cmp-header' }, [h('div', { class: 'cmp-title', id: 'computers-title', text: 'Computers' }), close]),
@@ -319,7 +321,7 @@ export function openComputersSheet({ storage, pageOrigin, currentBackend, onSwit
         close.addEventListener('click', hide);
         overlay.addEventListener('click', e => { if (e.target === overlay) hide(); });
         overlay.addEventListener('keydown', e => { if (e.key === 'Escape') hide(); });
-        _sheet = { overlay, body, hide, gen: 0 };
+        _sheet = { overlay, body, close, hide, gen: 0 };
     }
     const s = _sheet;
     const gen = ++s.gen;
@@ -327,7 +329,7 @@ export function openComputersSheet({ storage, pageOrigin, currentBackend, onSwit
         const list = readComputers(storage, pageOrigin);
         s.body.replaceChildren();
         if (!list.length) {
-            s.body.append(h('p', { class: 'cmp-empty', text: 'No other computers yet. Cloud VMs your Mac can reach appear here once this phone has been connected to it.' }));
+            s.body.append(h('p', { class: 'cmp-empty', text: 'No other computers yet. Connect to your Mac once and the cloud VMs it reaches show up here.' }));
             return;
         }
         // From a computer's own tunnel origin a switch is a navigation: an
@@ -337,28 +339,49 @@ export function openComputersSheet({ storage, pageOrigin, currentBackend, onSwit
         }
         for (const c of list) {
             const current = c.backend === currentBackend;
-            const dot = h('span', { class: 'cmp-dot', 'data-state': current ? 'ok' : 'checking', title: current ? 'connected' : 'checking…' });
+            const dotLabel = current ? 'connected' : 'checking…';
+            const dot = h('span', { class: 'cmp-dot', 'data-state': current ? 'ok' : 'checking', role: 'img', title: dotLabel, 'aria-label': dotLabel });
             let host = c.backend;
             try { host = new URL(c.backend).host; } catch (_) {}
             const row = h('div', { class: 'cmp-row' + (current ? ' current' : '') }, [
                 dot,
                 h('div', { class: 'cmp-main' }, [
-                    h('div', { class: 'cmp-name' }, [c.name, h('span', { class: 'cmp-kind', text: c.kind === 'vm' ? 'VM' : 'Mac' })]),
+                    h('div', { class: 'cmp-name' }, [h('span', { class: 'cmp-n', text: c.name }), h('span', { class: 'cmp-kind', text: c.kind === 'vm' ? 'VM' : 'Mac' })]),
                     h('div', { class: 'cmp-host', text: current ? 'this connection · ' + host : host }),
                 ]),
-                current ? null : h('button', { type: 'button', class: 'cmp-btn', text: 'Switch', onclick: () => { s.hide(); onSwitch(c); } }),
-                current ? null : h('button', { type: 'button', class: 'cmp-btn cmp-forget', 'aria-label': 'Forget ' + c.name, text: 'Forget',
-                    onclick: () => { writeComputers(storage, forgetComputer(readComputers(storage, pageOrigin), c.id)); render(); } }),
+                // Actions get their own full-width line (the Health sheet's
+                // .hl-proc layout), so the name keeps the width and the armed
+                // label fits on a narrow phone.
+                current ? null : h('div', { class: 'cmp-actions' }, [
+                    h('button', { type: 'button', class: 'cmp-btn', text: 'Switch', onclick: () => { s.hide(); onSwitch(c); } }),
+                    h('button', { type: 'button', class: 'cmp-btn cmp-forget', 'aria-label': 'Forget ' + c.name, text: 'Forget',
+                        title: 'Forget ' + c.name + ' on this phone (tap twice)',
+                        onclick: (e) => {
+                            const b = e.currentTarget;
+                            if (!b.classList.contains('armed')) {
+                                b.classList.add('armed');
+                                b.textContent = 'Tap again to forget';
+                                b._disarm = setTimeout(() => { b.classList.remove('armed'); b.textContent = 'Forget'; }, CONFIRM_MS);
+                                return;
+                            }
+                            clearTimeout(b._disarm);
+                            writeComputers(storage, forgetComputer(readComputers(storage, pageOrigin), c.id));
+                            render();
+                        } }),
+                ]),
             ]);
             s.body.append(row);
             if (!current) pingComputer(c.backend, { pageOrigin }).then(st => {
                 if (gen !== s.gen) return;
                 dot.dataset.state = st;
                 dot.title = st === 'ok' ? 'reachable' : 'not reachable';
+                dot.setAttribute('aria-label', dot.title);
             });
         }
     };
     render();
     s.overlay.classList.add('visible');
+    // Focus into the dialog, as the Health sheet does, so Escape works at once.
+    setTimeout(() => s.close.focus({ preventScroll: true }), 60);
     return s;
 }

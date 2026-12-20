@@ -79,9 +79,10 @@
 /* iOS zooms the page when a field under 16px takes focus. */
 @media (pointer: coarse) { .vm-in { font-size: 16px; } }
 
-/* VM VIEW / PHONE: the VM on its own (dashboard, terminal) and a phone QR. */
+/* VM VIEW / PHONE: the VM on its own (dashboard, terminal) and a phone QR.
+   Each option stacks like .vm-foot: the button, then its hint under it. The QR
+   and link row reuse MOBILE LINK's .mqr-qr/.mqr-img/.mqr-urls (sidebar.css). */
 .vm-view-b { display: flex; flex-direction: column; gap: 5px; padding: 5px; }
-.vm-view-opt { display: flex; align-items: center; gap: 6px; }
-.vm-view-opt .vm-btn { flex: none; min-width: 112px; justify-content: center; }
-.vm-btn[disabled], a.vm-btn[aria-disabled="true"] { opacity: .5; cursor: default; }
-.vm-qr { display: block; width: 100%; max-width: 220px; aspect-ratio: 1; margin: 0 auto; image-rendering: pixelated; }
+.vm-view-opt { display: flex; flex-direction: column; gap: 4px; align-items: flex-start; }
+.vm-btn:disabled:hover { background: rgba(var(--soa-accent-rgb), .1); }
+.vm-btn.ghost:disabled:hover { background: transparent; }

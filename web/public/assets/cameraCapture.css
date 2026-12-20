@@ -1,78 +1,66 @@
-/* Camera → terminal overlay (cameraCapture.js). Theme tokens with fallbacks,
-   like the other lazily loaded panels, so the design packs re-tint it. */
+/* Camera → terminal overlay (cameraCapture.js). The chassis is the shared
+   .soa-modal-backdrop / .soa-modal / .soa-modal-title / .soa-modal-copy /
+   .soa-modal-close (styles.css), so the themes and design packs re-skin it
+   with every other dialog. This file only adds what a live preview needs. */
 
-.cam-overlay {
-    position: fixed;
-    inset: 0;
-    z-index: 19000;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    padding: max(12px, env(safe-area-inset-top, 12px)) 12px max(12px, env(safe-area-inset-bottom, 12px));
-    background: rgba(0, 0, 0, 0.6);
-    box-sizing: border-box;
-}
 .cam-card {
     display: flex;
     flex-direction: column;
-    gap: 10px;
-    width: min(720px, 100%);
-    max-height: 100%;
-    padding: 12px;
+    max-height: calc(100dvh - 32px);
     box-sizing: border-box;
-    background: var(--soa-bg, #0b0f12);
-    color: var(--soa-accent, #aacfd1);
-    border: 1px solid var(--soa-accent-dim, rgba(170, 207, 209, 0.35));
-    box-shadow: 0 16px 40px rgba(0, 0, 0, 0.5);
 }
-.cam-head { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
-.cam-title {
-    margin: 0;
-    font-family: var(--font-display, inherit);
-    font-size: 12px;
-    font-weight: 600;
-    letter-spacing: 0.2em;
-    text-transform: uppercase;
-}
+/* "→ #3 api": its own .soa-modal-note line under the title, not inside it. */
 .cam-target {
-    min-width: 0;
+    margin: 0;
     overflow: hidden;
     white-space: nowrap;
     text-overflow: ellipsis;
-    font-size: 12px;
-    opacity: 0.75;
 }
+.cam-target:empty { display: none; }
+
+/* The picture: a plain well like .soa-modal-cmd, on the theme's deepest
+   background. */
 .cam-stage {
     position: relative;
     flex: 1 1 auto;
     min-height: 200px;
+    margin: 8px 0 12px;
     display: flex;
     align-items: center;
     justify-content: center;
-    background: #000;
+    background: var(--soa-bg-deep);
+    border: 1px solid rgba(var(--soa-accent-rgb), 0.18);
     overflow: hidden;
 }
 .cam-video, .cam-still {
     display: block;
     max-width: 100%;
-    max-height: min(68vh, 68dvh);
+    max-height: min(60vh, 60dvh);
     object-fit: contain;
 }
 .cam-video[hidden], .cam-still[hidden], .cam-msg[hidden] { display: none; }
 .cam-video.is-mirror { transform: scaleX(-1); }
+.cam-overlay.is-busy .cam-stage { opacity: 0.7; }
+
+/* Status / error line over the bottom of the picture. */
 .cam-msg {
     position: absolute;
-    left: 12px; right: 12px; bottom: 12px;
+    left: 10px; right: 10px; bottom: 10px;
     margin: 0;
     padding: 8px 10px;
-    font-size: 13px;
+    font-size: 11px;
     line-height: 1.4;
-    color: #f5f5f7;
-    background: rgba(0, 0, 0, 0.7);
     text-align: center;
+    color: var(--soa-accent);
+    background: rgba(var(--soa-bg-panel-rgb), 0.9);
+    border: 1px solid var(--soa-line);
 }
 .cam-msg:empty { display: none; }
-.cam-msg.is-error { color: #fff; background: rgba(160, 30, 30, 0.85); }
+.cam-msg.is-error {
+    color: var(--soa-red);
+    border-color: color-mix(in srgb, var(--soa-red) 45%, transparent);
+}
+
 .cam-bar {
     display: flex;
     flex-wrap: wrap;
@@ -80,41 +68,40 @@
     gap: 8px;
 }
 .cam-gap { flex: 1 1 auto; }
-.cam-btn {
-    min-height: 34px;
-    padding: 6px 12px;
-    background: transparent;
-    color: var(--soa-accent, #aacfd1);
-    border: 1px solid var(--soa-accent-dim, rgba(170, 207, 209, 0.35));
-    font-family: var(--font-display, inherit);
-    font-size: 11px;
-    letter-spacing: 0.15em;
-    text-transform: uppercase;
-    cursor: pointer;
-}
+/* .soa-modal-copy / -close supply border, font and hover; give them height
+   here (the modal's own copy button is sized by its row) and keep the close
+   button in the row instead of on a line of its own. */
+.cam-bar .cam-btn { min-height: 30px; padding: 6px 14px; }
+.cam-bar .soa-modal-close { display: inline-block; margin: 0; }
 .cam-btn[hidden] { display: none; }
-.cam-btn:hover { border-color: var(--soa-accent, #aacfd1); }
 .cam-btn:disabled { opacity: 0.5; cursor: default; }
-.cam-btn.is-primary { background: var(--soa-accent, #aacfd1); color: var(--soa-bg, #0b0f12); border-color: var(--soa-accent, #aacfd1); }
-.cam-btn:focus-visible { outline: 2px solid var(--soa-accent, #aacfd1); outline-offset: 2px; }
-.cam-overlay.is-busy .cam-stage { opacity: 0.7; }
+/* The step that moves forward (CAPTURE, SEND): the .vm-btn emphasis. */
+.cam-btn.is-primary {
+    color: var(--soa-accent-bright);
+    border-color: var(--soa-accent);
+    background: rgba(var(--soa-accent-rgb), 0.1);
+}
+.cam-btn.is-primary:not(:disabled):hover { background: rgba(var(--soa-accent-rgb), 0.14); }
+/* Disabled controls do not react to hover (after the primary rules so it wins). */
+.cam-btn:disabled:hover { background: transparent; }
+.cam-btn.is-primary:disabled:hover { background: rgba(var(--soa-accent-rgb), 0.1); }
+.cam-btn:focus-visible { outline: 2px solid var(--soa-accent); outline-offset: 1px; }
 
-/* Phones: the buttons become a full-width, thumb-sized row under the picture. */
-@media (max-width: 560px) {
-    .cam-overlay { padding-left: 0; padding-right: 0; }
-    .cam-card { border-left: none; border-right: none; }
+/* Narrow: stacked full-width rows of equal size, like .soa-modal-cmdwrap —
+   the step forward (CAPTURE / SEND / TRY AGAIN) first, CANCEL last. */
+@media (max-width: 480px) {
     .cam-gap { display: none; }
-    .cam-btn { flex: 1 1 auto; min-height: 44px; }
+    .cam-bar { flex-direction: column; align-items: stretch; }
+    .cam-bar .cam-btn { width: 100%; }
+    .cam-bar .is-primary { order: -2; }
+    .cam-bar .cam-retake { order: -1; }
+    .cam-bar .cam-cancel { order: 1; }
+}
+@media (pointer: coarse) {
+    .cam-bar .cam-btn { min-height: 44px; }
 }
 
-/* Status banner after Send (.soa-toast supplies the card and the slide). */
-.soa-toast--camera {
-    top: auto;
-    bottom: max(16px, env(safe-area-inset-bottom, 16px));
-    transform: translate(-50%, 120%);
-    align-items: center;
-}
-.soa-toast--camera[data-show="1"] { transform: translate(-50%, 0); }
-.soa-toast--camera .soa-toast-icon { background: var(--soa-green, #5dbd5a); }
-.soa-toast--camera.is-error .soa-toast-icon { background: var(--soa-red, #ff3b30); }
+/* "Photo sent": the .soa-toast--restore placement (bottom). Camera errors
+   never use it (inline in the overlay, or the top .soa-toast in app.js). */
+.soa-toast--camera .soa-toast-icon { background: var(--soa-green); color: var(--soa-bg); }
 .soa-toast--camera .soa-toast-title { margin: 0; }

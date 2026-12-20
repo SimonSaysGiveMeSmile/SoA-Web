@@ -4434,7 +4434,7 @@ class App {
     async _sendPhoto(file) {
         if (this._currentView === 'chat-view') {
             // add() drops a file silently with no tab or mid-send: say why instead.
-            const chatBlocker = () => this._activeTabId == null ? 'No terminal is open — open a tab first.'
+            const chatBlocker = () => this._activeTabId == null ? photoBlocker({ connected: true, tabId: null })
                 : this._chatAttachments.busy ? 'Wait for the current send to finish, then add the photo.' : '';
             let blocked = chatBlocker();
             if (blocked) { this._voiceStatus(blocked); return; }
@@ -4450,7 +4450,7 @@ class App {
         }
         const id = this._activeTabId;
         const connected = () => this.socket?.state === SocketState.CONNECTED;
-        const blocked = photoBlocker({ connected: connected(), tabId: id });
+        const blocked = photoBlocker({ connected: connected(), tabId: id, short: true });
         if (blocked) { this._toast(blocked, 4500); return; }
         const name = shortTitle(this._tabName(id));
         // Held up until the request settles; the upload itself gives up after
@@ -4459,18 +4459,27 @@ class App {
         try {
             const img = await shrinkPhoto(file);
             const path = await this._uploadImage(img, { timeoutMs: 90000 });
-            if (!connected()) throw new Error('Connection lost before the photo could be pasted.');
+            if (!connected()) throw Object.assign(new Error('connection lost before the paste'), { short: 'connection lost' });
             // Bracketed paste (ESC[200~ … ESC[201~) so Claude Code treats the
             // path like a drag-drop and attaches the image, not as typed text.
             this.socket.sendInput('term-keys', { id, text: '\x1b[200~' + this._quotePath(path) + '\x1b[201~' });
             if ('vibrate' in navigator) try { navigator.vibrate(12); } catch (_) {}
             this._toast('Photo sent to ' + name, 3000);
         } catch (err) {
-            const why = err?.name === 'AbortError' ? 'the upload timed out; is the desktop reachable?'
-                : err && err.message && !(err instanceof TypeError) && err.message !== 'bad response'
-                ? err.message : 'is the desktop reachable?';
-            this._toast('Photo not sent — ' + why, 5000);
-            this._showNotice({ level: 'warn', text: 'Photo upload failed — ' + why });
+            // Toast: the outcome plus a few words (it is one ~32-character
+            // line). The terminal notice carries the full reason and next step,
+            // in the same 'Photo not sent: <why>' form.
+            const told = err && err.message && err.name !== 'AbortError' && !(err instanceof TypeError) && err.message !== 'bad response';
+            // Name the failure once: drop _uploadImage's own 'Image upload
+            // failed' wrapper and start the reason lower-case ('failed: <msg>').
+            const why = told ? err.message.replace(/\.$/, '').replace(/^Image upload failed \((\d+)\)$/, 'the desktop answered $1')
+                    .replace(/^[A-Z](?=[a-z])/, c => c.toLowerCase())
+                : err?.name === 'AbortError' ? 'upload timed out' : 'desktop not reachable';
+            const short = told ? (err.short || 'see terminal')
+                : err?.name === 'AbortError' ? 'timed out' : 'unreachable';
+            this._toast('Photo not sent: ' + short, 5000);
+            this._showNotice({ level: 'warn', text: 'Photo not sent: ' + why
+                + (told ? '' : '. Check the desktop is on and connected, then try again.') });
         }
     }
 
@@ -4487,7 +4496,9 @@ class App {
         } finally {
             clearTimeout(timer);
         }
-        if (!res.ok) throw new Error(data?.passwordRequired ? 'Unlock this desktop again to upload images.' : data?.error || 'Image upload failed (' + res.status + ').');
+        // `short` is the few words the camera's one-line toast shows.
+        if (!res.ok) throw Object.assign(new Error(data?.passwordRequired ? 'Unlock this desktop again to upload images.' : data?.error || 'Image upload failed (' + res.status + ').'),
+            { short: data?.passwordRequired ? 'unlock first' : 'desktop refused' });
         if (!data || !data.ok || !data.path) throw new Error('bad response');
         return data.path;
     }
