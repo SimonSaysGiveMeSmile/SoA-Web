@@ -78,4 +78,21 @@ function latestSessionByCwd(hours = 72) {
     return map;
 }
 
-module.exports = { latestSessionByCwd, resolveCwd };
+/**
+ * The directory a Claude conversation belongs to, or null. `claude --resume
+ * <id>` only finds a transcript from inside its own project, so a tab whose
+ * shell sits elsewhere (the Personal-Site tab on ~/.soa-web running a
+ * ~/Desktop conversation) must resume from that directory or it fails cold.
+ */
+function cwdForSession(sessionId) {
+    if (typeof sessionId !== 'string' || !SAFE_ID.test(sessionId)) return null;
+    let entries;
+    try { entries = fs.readdirSync(PROJECTS_DIR); } catch (_) { return null; }
+    for (const entry of entries) {
+        const f = path.join(PROJECTS_DIR, entry, sessionId + '.jsonl');
+        if (fs.existsSync(f)) return resolveCwd(f);
+    }
+    return null;
+}
+
+module.exports = { latestSessionByCwd, resolveCwd, cwdForSession };

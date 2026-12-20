@@ -841,6 +841,9 @@ function onWsConnect(ws, session, req) {
                 tabPersist.save(session.tabMgr);
             },
             onExit: (tabId, code) => {
+                // Before the tab is forgotten and the shrunken list saved: lets
+                // tabPersist tell one shell exiting from the fleet dying at once.
+                try { tabPersist.noteShellExit(); } catch (_) {}
                 try { agentBrowser.teardown(tabId); } catch (_) {}
                 // Emit a clean 'exited' manager event + forget stale tab state
                 // (status, stuck latch). forget() was never called before — a
@@ -1454,6 +1457,9 @@ function shutdown(code = 0) {
     // seed each tab with what was on screen.
     const flushS = persistableSession();
     if (flushS) tabPersist.saveAll(flushS.tabMgr);
+    // From here on the PTYs die one by one, and each exit would persist a
+    // smaller fleet. That final flush above is the fleet; freeze it.
+    tabPersist.beginShutdown();
     // Detach (don't kill) the tunnel so it survives the restart and the next
     // boot re-adopts the same public URL — the mobile bridge stays reachable.
     try { pair.detach(); } catch (_) {}

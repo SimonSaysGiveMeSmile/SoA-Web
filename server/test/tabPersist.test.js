@@ -59,6 +59,7 @@ function reset() {
         }
     } catch (_) { /* dir absent */ }
     tabPersist._resetLiveTabsSeen();
+    tabPersist._resetMassExit();
 }
 
 test('clobber guard: transient empty does NOT overwrite a good tabs.json', () => {
@@ -225,4 +226,59 @@ test('planRestore: fully-live fleet → opens nothing (no duplicate agents)', ()
     const plan = tabPersist.planRestore([{ cwd: '/x' }, { cwd: '/y' }], new Map([['/x', 1], ['/y', 3]]));
     assert.equal(plan.open.length, 0);
     assert.equal(plan.skipped, 2);
+});
+
+// ── 2026-11-16: a restart loop shed the fleet 30 → 24 ───────────────────────
+// launchd's SIGTERM kills the tab shells with the daemon; each PTY exit used to
+// persist the survivors. Neither shrink was early or below half, so the boot
+// guard never fired.
+
+const SIX = ['/a', '/b', '/c', '/d', '/e', '/f'].map(cwd => ({ cwd }));
+
+test('mass shell exit: shells dying together do NOT shrink tabs.json', () => {
+    reset();
+    tabPersist.saveImmediate(mkMgr(SIX));
+    const t = Date.now();
+    tabPersist.noteShellExit(t); tabPersist.noteShellExit(t + 10); tabPersist.noteShellExit(t + 20);
+    tabPersist.saveImmediate(mkMgr(SIX.slice(0, 3)));
+    assert.equal(tabPersist.load().tabs.length, 6);
+});
+
+test('mass shell exit: explicit user closes during the hold still persist', () => {
+    reset();
+    tabPersist.saveImmediate(mkMgr(SIX));
+    for (let i = 0; i < 3; i++) { tabPersist.noteUserClose(); tabPersist.noteShellExit(); }
+    tabPersist.saveImmediate(mkMgr(SIX.slice(0, 3)));
+    assert.equal(tabPersist.load().tabs.length, 3);
+});
+
+test('single shell exit (user typed exit) still persists the smaller list', () => {
+    reset();
+    tabPersist.saveImmediate(mkMgr(SIX));
+    tabPersist.noteShellExit();
+    tabPersist.saveImmediate(mkMgr(SIX.slice(0, 5)));
+    assert.equal(tabPersist.load().tabs.length, 5);
+});
+
+test('shutdown: once beginShutdown() runs, no write can drop tabs', () => {
+    reset();
+    tabPersist.saveImmediate(mkMgr(SIX));
+    tabPersist.beginShutdown();
+    tabPersist.saveImmediate(mkMgr(SIX.slice(0, 5)));
+    assert.equal(tabPersist.load().tabs.length, 6);
+    // growth is still fine
+    tabPersist.saveImmediate(mkMgr([...SIX, { cwd: '/g' }]));
+    assert.equal(tabPersist.load().tabs.length, 7);
+});
+
+test('reconcile from lastgood keeps each tab\'s own sessionId', () => {
+    reset();
+    const mgr = mkMgr([{ cwd: '/x' }, { cwd: '/x' }]);
+    mgr.tabs.get(1).sessionId = 'aaaa-1'; mgr.tabs.get(1).agent = 'claude';
+    mgr.tabs.get(2).sessionId = 'bbbb-2'; mgr.tabs.get(2).agent = 'codex';
+    tabPersist.saveImmediate(mgr);
+    fs.writeFileSync(tabPersist.STATE_FILE, JSON.stringify({ tabs: [] }));
+    tabPersist.reconcileTabsFromScrollback();
+    const tabs = tabPersist.load().tabs;
+    assert.deepEqual(tabs.map(t => [t.sessionId, t.agent]), [['aaaa-1', 'claude'], ['bbbb-2', 'codex']]);
 });

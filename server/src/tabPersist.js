@@ -62,7 +62,49 @@ const DEBOUNCE_MS = 500;
 const SHRINK_GUARD_MS = () => parseInt(process.env.SOA_WEB_TAB_SHRINK_GUARD_MS || String(10 * 60 * 1000), 10);
 const _bootAt = Date.now();
 let _userCloses = 0;
-function noteUserClose() { _userCloses++; }
+function noteUserClose() { _userCloses++; _pendingCloses++; }
+// Closes whose shell has not exited yet: the next exits are those closes, not
+// the fleet dying, and must not count toward a mass exit.
+let _pendingCloses = 0;
+
+// MASS-EXIT / SHUTDOWN GUARD (2026-11-16 incident: a restart loop shed the
+// fleet 30 → 29 → 25 → 24 across ~60 restarts). launchd's SIGTERM hits the
+// whole process group, so the tab shells die alongside the daemon; each PTY
+// exit removes its tab and fires the debounced save, which then persisted the
+// survivors. The early-boot shrink guard never fired: the shrink was neither
+// early nor below half. The rule now: a tab lost to a shell dying is only
+// persisted when it dies ALONE. Once shutdown begins, or several shells exit
+// within MASS_EXIT_WINDOW_MS, any write that would drop tabs (beyond the
+// user's explicit closes) is refused until things settle.
+const MASS_EXIT_WINDOW_MS = 5000;
+const MASS_EXIT_THRESHOLD = 3;
+const MASS_EXIT_HOLD_MS = 60 * 1000;
+let _shuttingDown = false;
+let _exitTimes = [];
+let _massExitUntil = 0;
+let _closesAtHold = 0;
+function noteShellExit(now = Date.now()) {
+    if (_pendingCloses > 0) { _pendingCloses--; return; }   // the user closed it
+    _exitTimes = _exitTimes.filter(t => now - t < MASS_EXIT_WINDOW_MS);
+    _exitTimes.push(now);
+    if (_exitTimes.length >= MASS_EXIT_THRESHOLD) {
+        if (now >= _massExitUntil) _closesAtHold = _userCloses;
+        _massExitUntil = now + MASS_EXIT_HOLD_MS;
+    }
+}
+function beginShutdown() {
+    if (!_shuttingDown) _closesAtHold = _userCloses;
+    _shuttingDown = true;
+}
+function _massShrinkRefused(kind, priorCount, nextCount, now = Date.now()) {
+    if (nextCount >= priorCount) return false;
+    const holding = _shuttingDown || now < _massExitUntil;
+    if (!holding) return false;
+    // Closes the user made around/during the hold are still honoured.
+    if (priorCount - nextCount <= _userCloses - _closesAtHold) return false;
+    console.log(`tabPersist: refused ${kind} shrink ${priorCount} → ${nextCount} (${_shuttingDown ? 'shutting down' : 'mass shell exit'}) — tabs lost to a dying daemon are not user intent`);
+    return true;
+}
 
 // A shrink is suspicious when it's early, drastic (below half), and larger
 // than what the user's explicit closes account for.
@@ -203,6 +245,10 @@ function _writeMetaSync(tabMgr) {
                 cwd: tab.cwd,
                 userRenamed: tab.userRenamed,
                 agent: tab.agent || null,   // 'claude' | 'codex' — so a restart relaunches the RIGHT agent
+                // The conversation this tab actually owns. Without it a restart
+                // re-guesses from the cwd, and tabs sharing a directory get
+                // handed each other's history.
+                sessionId: tab.sessionId || null,
             });
         }
         const data = { savedAt: new Date().toISOString(), tabs };
@@ -213,7 +259,8 @@ function _writeMetaSync(tabMgr) {
         {
             const prior = load();
             if (prior && Array.isArray(prior.tabs) && prior.tabs.length > 0 && !prior.closedByUser
-                && _shrinkRefused('tabs.json', prior.tabs.length, tabs.length)) {
+                && (_shrinkRefused('tabs.json', prior.tabs.length, tabs.length)
+                    || _massShrinkRefused('tabs.json', prior.tabs.length, tabs.length))) {
                 return;
             }
         }
@@ -291,7 +338,7 @@ function reconcileTabsFromScrollback() {
     if (lgCount >= MIN_HEALTHY_TABS) {
         tabs = lastgood.tabs
             .filter(t => t && typeof t.cwd === 'string' && t.cwd)
-            .map(t => ({ title: t.userRenamed ? t.title : null, cwd: t.cwd, userRenamed: !!t.userRenamed, agent: t.agent || null }));
+            .map(t => ({ title: t.userRenamed ? t.title : null, cwd: t.cwd, userRenamed: !!t.userRenamed, agent: t.agent || null, sessionId: t.sessionId || null }));
         from = 'lastgood';
     } else if (sbCount >= MIN_HEALTHY_TABS) {
         tabs = [];
@@ -422,8 +469,10 @@ module.exports = {
     liveCwdCounts, planRestore,
     load, loadScrollback, loadLastGood, loadSession, saveSession,
     save, saveImmediate, saveAll, reconcileTabsFromScrollback,
-    noteUserClose,
+    noteUserClose, noteShellExit, beginShutdown,
     STATE_FILE, SCROLLBACK_FILE, SESSION_FILE,
     // test hook: reset the per-process "have we seen tabs" latch
     _resetLiveTabsSeen: () => { _liveTabsSeen = false; },
+    // test hook: clear the mass-exit / shutdown hold
+    _resetMassExit: () => { _shuttingDown = false; _exitTimes = []; _massExitUntil = 0; _closesAtHold = 0; _pendingCloses = 0; },
 };
