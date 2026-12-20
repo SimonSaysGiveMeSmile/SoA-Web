@@ -1008,7 +1008,7 @@ function collectFromDOM(prev) {
 
 // PERMISSIONS: the sidebar's permissions panel, mounted on first open of the
 // tab. Same module URL as app.js imports, so it shares the live instance.
-const WIDGETS_URL = '/assets/widgets.js?v=vms-20261208b';
+const WIDGETS_URL = '/assets/widgets.js?v=vms-20261220b';
 function buildPermissionsPane(close, onDispose) {
     const pane = el('div', { class: 'settings-perms' });
     const hint = el('p', { class: 'settings-hint', text: tr('widget.permissions.help') });
