@@ -66,6 +66,10 @@
                 <button class="bb-btn" data-view="code-view" title="Code — browse, edit and save files in this tab's folder">CODE</button>
                 <button class="bb-btn" data-view="widgets-view" title="System — device stats, ports & widgets">SYS</button>
             </nav>
+            <!-- Camera: one tap opens the device camera and the shot goes straight
+                 to the active terminal (or the chat draft in CHAT). Long-press
+                 (or right-click) offers the photo library instead. -->
+            <button class="bb-btn bb-icon" id="btn-topcam" type="button" title="Camera — send a photo to the terminal (hold for photo library)" aria-label="Take a photo and send it to the terminal" aria-haspopup="menu">📷</button>
             <button class="bb-btn bb-icon" id="btn-mic" type="button" title="Open voice chat" aria-label="Open voice chat">🎤</button>
             <button class="bb-btn bb-icon" id="btn-fullscreen" type="button" title="Full screen — hide browser bars" aria-label="Full screen — hide browser bars" aria-pressed="false">⛶</button>
             <!-- Overflow trigger — pinned OUTSIDE the scrolling #controls strip so
@@ -74,7 +78,13 @@
                  (same IDs → same JS handlers). -->
             <button class="bb-btn bb-icon" id="btn-overflow" title="More actions" aria-label="More actions" aria-haspopup="true">⋯</button>
         </header>
-        <input id="camera-input" type="file" accept="image/*" hidden />
+        <!-- capture → the rear camera directly; photo-input → the library/files. -->
+        <input id="camera-input" type="file" accept="image/*" capture="environment" hidden />
+        <input id="photo-input" type="file" accept="image/*" hidden />
+        <div id="camera-menu" class="camera-menu" role="menu" hidden>
+            <button type="button" role="menuitem" data-pick="camera">📷 Take photo</button>
+            <button type="button" role="menuitem" data-pick="library">🖼 Photo library</button>
+        </div>
 
         <nav id="tabs" aria-label="Open tabs"></nav>
         <!-- Shown only when the page is NOT running as a home-screen app: the
@@ -401,8 +411,8 @@
                     <span class="overflow-cap" id="dictate-cap">Dictate</span>
                 </div>
                 <div class="overflow-tile">
-                    <button class="bb-btn bb-icon overflow-btn" id="btn-camera" title="Send a photo to the terminal">📷</button>
-                    <span class="overflow-cap">Photo</span>
+                    <button class="bb-btn bb-icon overflow-btn" id="btn-camera" title="Send a photo from your library to the terminal">🖼</button>
+                    <span class="overflow-cap">Library</span>
                 </div>
                 <div class="overflow-tile">
                     <button class="bb-btn bb-icon overflow-btn" id="chat-history" type="button" title="Saved conversation history" aria-label="History"><svg class="vc-i" viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.2 12a8.8 8.8 0 1 0 2.6-6.2"/><path d="M3 4.2V9h4.8"/><path d="M12 7.6V12l3.1 1.9"/></svg></button>

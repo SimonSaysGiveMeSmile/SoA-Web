@@ -489,6 +489,19 @@ html[data-load="high"] .set-row { transition: none !important; }
     letter-spacing: 0;
     line-height: 1;
 }
+/* Camera (always-visible part of the bar): an icon-only 30px square like the
+   mic beside it. Opens the camera → terminal overlay (cameraCapture.js). */
+.topbar-actions .camera-toggle {
+    flex: 0 0 auto;
+    width: 30px; height: 30px;
+    padding: 0;
+    justify-content: center;
+    box-sizing: border-box;
+    letter-spacing: 0;
+}
+.camera-toggle svg { flex: 0 0 auto; display: block; }
+:root .topbar-actions #toggle-camera[aria-expanded="true"] { background: rgba(var(--soa-accent-rgb), .12); }
+.camera-toggle:focus-visible { outline: 2px solid var(--soa-accent); outline-offset: 3px; }
 /* Timemachine clock — rendered as an SVG via CSS mask so it inherits
    currentColor (the accent line) and stays crisp at any zoom. The SVG is
    a clock face with hour/minute hands; data-icon attribute is left empty
