@@ -3374,3 +3374,43 @@ html.soa-android .chat-status[data-state="working"] .chat-status-text::after {
 html.soa-scrollbars { height: auto; overflow-x: hidden; overflow-y: auto; }
 html.soa-scrollbars body { height: auto; overflow: visible; min-height: calc(100lvh + 96px); }
 html.soa-scrollbars #app { position: fixed; top: 0; left: 0; }
+
+/* ⋯ → Computers (m/computers.js): the paired computer and the cloud VMs it
+   reaches. Same chassis as the Health sheet; every target ≥ 44px. */
+#computers-overlay {
+    position: fixed; inset: 0; z-index: 6000; display: flex; align-items: flex-end; justify-content: center;
+    background: rgba(0,0,0,0.55); opacity: 0; visibility: hidden; transition: opacity .22s ease, visibility .22s ease;
+}
+#computers-overlay.visible { opacity: 1; visibility: visible; }
+.cmp-sheet {
+    width: 100%; max-width: 560px; max-height: 88vh; max-height: 88dvh; overflow-y: auto; -webkit-overflow-scrolling: touch;
+    overscroll-behavior: contain;
+    background: var(--surface, var(--bg-alt)); border: 1px solid var(--line); border-bottom: 0;
+    border-radius: 18px 18px 0 0; padding: 0 18px calc(22px + env(safe-area-inset-bottom));
+    transform: translateY(100%); transition: transform .26s cubic-bezier(.2,.9,.3,1);
+    box-shadow: 0 -12px 40px rgba(0,0,0,0.5);
+}
+#computers-overlay.visible .cmp-sheet { transform: translateY(0); }
+.cmp-header { display: flex; align-items: center; justify-content: space-between; margin: 0 0 10px; }
+.cmp-title { font-size: 14px; letter-spacing: 0.16em; text-transform: uppercase; color: var(--fg-dim); }
+.cmp-header .settings-close { min-width: 44px; min-height: 44px; font-size: 26px; }
+.cmp-body { display: flex; flex-direction: column; gap: 10px; font-size: 17px; color: var(--fg); }
+.cmp-empty { margin: 6px 0 12px; font-size: 15px; line-height: 1.4; color: var(--fg-dim); }
+.cmp-row { display: flex; align-items: center; gap: 12px; padding: 10px 0; border-top: 1px solid var(--line); }
+.cmp-row:first-child { border-top: 0; }
+.cmp-dot { flex: none; width: 10px; height: 10px; border-radius: 50%; background: var(--fg-faint); }
+.cmp-dot[data-state="ok"] { background: #4cd98a; }
+.cmp-dot[data-state="up"] { background: var(--warn); }
+.cmp-dot[data-state="down"] { background: var(--err); }
+.cmp-dot[data-state="checking"] { animation: cmp-pulse 1.2s ease-in-out infinite; }
+@keyframes cmp-pulse { 50% { opacity: .35; } }
+.cmp-main { flex: 1; min-width: 0; }
+.cmp-name { display: flex; align-items: baseline; gap: 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cmp-kind { padding: 1px 7px; border: 1px solid var(--line); border-radius: 999px; font-size: 12px; letter-spacing: .08em; color: var(--fg-dim); }
+.cmp-host { margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; color: var(--fg-dim); }
+.cmp-btn {
+    flex: none; min-height: 44px; padding: 0 14px; border: 1px solid var(--line); border-radius: var(--radius, 8px);
+    background: var(--accent-bg); color: var(--fg); font: inherit; font-size: 15px;
+}
+.cmp-btn:active { background: var(--accent-bg-hover); }
+.cmp-forget { background: transparent; color: var(--fg-dim); }

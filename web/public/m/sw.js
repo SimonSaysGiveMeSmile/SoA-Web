@@ -7,7 +7,7 @@
  */
 
 // Scope-relative shell cache supports both standalone / and hosted /m/ apps.
-const VERSION = 'soa-mobile-artifacts-20261125-' + new URL(self.registration.scope).pathname;
+const VERSION = 'soa-mobile-computers-20261220-' + new URL(self.registration.scope).pathname;
 const SHELL = [
     '/',
     '/index.html',
@@ -36,6 +36,7 @@ const SHELL = [
     '/permissions.css',
     '/session-history.js',
     '/saved-links.js',
+    '/computers.js',
     '/tabOrganizer.js',
     '/vendor/xterm-headless.mjs',
     '/agentDetect.js',
@@ -117,14 +118,21 @@ self.addEventListener('fetch', (e) => {
 
     if (req.mode === 'navigate' || req.headers.get('accept')?.includes('text/html')) {
         e.respondWith((async () => {
+            const shell = () => caches.match(new URL('index.html', scope).href);
             try {
                 const fresh = await fetch(req);
                 const cache = await caches.open(VERSION);
                 if (fresh.ok) cache.put(new URL('index.html', scope).href, fresh.clone());
+                // A dead tunnel often still answers — with the edge's own
+                // error page (cloudflare 502–530, a dead ngrok domain's 404,
+                // localhost.run / pinggy's own codes). SoA answers every /m/
+                // navigation with 200, so any other status is not SoA, and
+                // the cached shell is more use: its Computers entry can
+                // still reach a cloud VM. (An opaque redirect is passed on.)
+                if (!fresh.ok && fresh.type !== 'opaqueredirect') return (await shell()) || fresh;
                 return fresh;
             } catch (_) {
-                const cached = await caches.match(new URL('index.html', scope).href);
-                return cached || new Response('offline', { status: 503 });
+                return (await shell()) || new Response('offline', { status: 503 });
             }
         })());
         return;

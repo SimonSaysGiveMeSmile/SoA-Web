@@ -34,6 +34,7 @@ import { SessionHistory, openHistory } from './session-history.js';
 import { SavedLinks, describeLink } from './saved-links.js';
 import { loadRecord, saveRecord, reconcile, isArchived, archivedIds, setArchived, archivedAt, markUsed, lastUsed, sortIds, matches, ago as agoText, SORT_MODES, SORT_LABELS, SORT_HINTS } from './tabOrganizer.js';
 import { CloudClient, readCloudConfig, saveCloudConfig, readCloudSession, saveCloudSession, CLOUD_KEY } from './cloud-account.js';
+import { openComputersSheet, readComputers, writeComputers, recordCurrent, forgetLinked, learnVms, rememberBack, fallbackCandidates, pingComputer, switchPlan, LEARN_EVERY_MS } from './computers.js';
 
 // Open the Mac control page. Inside a Home Screen app on iOS, window.open
 // hands the page to an in-app browser sheet that keeps its own bars and has
@@ -494,6 +495,10 @@ function readToken() {
         if (!t) t = hashParams.get('t');
         altOrigin = hashParams.get('alt');
         if (!backend) backend = hashParams.get('backend');
+        // Arrived from another computer's ⋯ → Computers (computers.js): keep
+        // a token-less way back to it; its own origin still holds its token.
+        const from = hashParams.get('from');
+        if (from) { try { rememberBack(localStorage, from, location.origin); } catch (_) {} }
     }
     if (!t) {
         const pathMatch = location.pathname.match(/^\/s\/([A-Za-z0-9_-]+)/);
@@ -1519,6 +1524,9 @@ class App {
             if (unlockOwner() === originOf(link.backend)) saveUnlock('');
             if (this.socket && this.socket.token === link.token) this._forgottenToken = link.token;
             if (link.id === this._linkId) this._linkId = null;
+            // computers.js keeps its own copy of the token for Switch.
+            try { writeComputers(localStorage,
+                forgetLinked(readComputers(localStorage, location.origin), { token: link.token, backend: link.backend })); } catch (_) {}
         }
     }
 
@@ -1600,6 +1608,7 @@ class App {
 
         this._wireSocket();
         this._wireDoors(token);
+        this._wireComputers();
         this._wireUi();
         this._buildDiagPanel();
         this._wireWebPreview();
@@ -2492,6 +2501,83 @@ class App {
                 break;
             case 'ok': set(''); break;
         }
+    }
+
+    // Computers (computers.js): the paired computer and the cloud VMs it can
+    // reach, so a phone whose Mac is off can still open a VM's own SoA. VMs
+    // are learned from this computer's soa-vms while connected; once this
+    // link has been down ~15s (and no backup door took over) the reconnect
+    // card offers the best VM that answers.
+    _wireComputers() {
+        const btn = document.getElementById('btn-computers');
+        if (btn) btn.addEventListener('click', () => this._openComputers());
+        document.getElementById('reconnect-computers')?.addEventListener('click', () => this._openComputers());
+        const store = (() => { try { return localStorage; } catch (_) { return null; } })();
+        if (!store) return;
+        this._cmpStore = store;
+        const learn = () => learnVms({ urlFor: p => this._proxyUrl('/preview/6087' + p), storage: store, pageOrigin: location.origin })
+            .catch(() => {});
+        let learnTimer = null;
+        let downTimer = null;
+        let offered = false;   // the VM is probed once per outage, not every retry
+        this.socket.addEventListener('state', (ev) => {
+            const st = ev.detail.state;
+            if (st === SocketState.CONNECTED) {
+                clearTimeout(downTimer); downTimer = null; offered = false;
+                const vmBtn = document.getElementById('reconnect-vm');
+                if (vmBtn) vmBtn.hidden = true;
+                const token = this.socket.token;
+                // A connection the user forgot stays up but is not saved again.
+                if (token && this._forgottenToken !== token) writeComputers(store, recordCurrent(readComputers(store, location.origin),
+                    { backend: this._historySource, token, pageOrigin: location.origin }));
+                if (!learnTimer) { learn(); learnTimer = setInterval(learn, LEARN_EVERY_MS); }
+            } else if ((st === SocketState.DISCONNECTED || st === SocketState.CONNECTING) && !downTimer && !offered) {
+                downTimer = setTimeout(() => { downTimer = null; offered = true; this._offerVm(); }, 15000);
+            }
+        });
+    }
+
+    _openComputers() {
+        if (!this._cmpStore) return;
+        openComputersSheet({ storage: this._cmpStore, pageOrigin: location.origin,
+            currentBackend: this._historySource, onSwitch: (c) => this._switchComputer(c) });
+    }
+
+    async _offerVm() {
+        const btn = document.getElementById('reconnect-vm');
+        if (!btn || !this._cmpStore || (this.socket && this.socket.state === SocketState.CONNECTED)) return;
+        const comps = document.getElementById('reconnect-computers');
+        const list = readComputers(this._cmpStore, location.origin);
+        if (comps) comps.hidden = list.length < 2;
+        // Only a computer that answered as SoA is offered (a dead tunnel's
+        // edge still answers, with an error page).
+        let up = null;
+        for (const c of fallbackCandidates(list, this._historySource).slice(0, 3)) {
+            const st = await pingComputer(c.backend, { pageOrigin: location.origin });
+            if (this.socket && this.socket.state === SocketState.CONNECTED) return;
+            if (st === 'ok') { up = c; break; }
+        }
+        if (!up) return;
+        btn.textContent = 'OPEN ' + up.name.toUpperCase();
+        btn.onclick = () => this._switchComputer(up, { verified: true });
+        btn.hidden = false;
+    }
+
+    async _switchComputer(c, { verified = false } = {}) {
+        const plan = switchPlan(c, { pageOrigin: location.origin, currentBackend: this._historySource });
+        if (!plan) return;
+        // A token rides in the URL fragment only to a computer that just
+        // answered as SoA, never to whatever now holds a rotated tunnel host.
+        if (plan.mode === 'navigate' && c.token && !verified
+            && await pingComputer(c.backend, { pageOrigin: location.origin }) !== 'ok') {
+            this._toast(`${c.name} is not reachable`);
+            return;
+        }
+        try { this._saveHistory(); } catch (_) {}
+        if (plan.mode === 'navigate') { location.assign(plan.url); return; }
+        try { localStorage.setItem(STORAGE_KEY, JSON.stringify(plan.record)); } catch (_) { return; }
+        if (this.socket) { try { this.socket.close(); } catch (_) {} this.socket = null; }
+        location.reload();
     }
 
     _wireUi() {
