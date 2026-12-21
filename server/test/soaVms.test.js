@@ -43,14 +43,16 @@ async function startService(env) {
 function request(port, method, p, { body, headers = {}, host } = {}) {
     return new Promise((resolve, reject) => {
         const data = body === undefined ? null : Buffer.from(typeof body === 'string' ? body : JSON.stringify(body));
-        const req = http.request({
-            host: '127.0.0.1', port, method, path: p,
-            headers: {
+        const hdrs = {
                 host: host || `127.0.0.1:${port}`,
                 'x-soa-vms': '1',
+                ...(method === 'POST' ? { origin: 'http://127.0.0.1:4010' } : {}),
                 ...(data ? { 'content-type': 'application/json', 'content-length': data.length } : {}),
                 ...headers,
-            },
+        };
+        for (const k of Object.keys(hdrs)) if (hdrs[k] === null) delete hdrs[k];   // null = omit
+        const req = http.request({
+            host: '127.0.0.1', port, method, path: p, headers: hdrs,
         }, res => {
             const chunks = [];
             res.on('data', c => chunks.push(c));
@@ -177,6 +179,7 @@ test.before(async () => {
         SOA_WEB_STATE_DIR: state,
         SOA_VMS_SSH_CONFIG: sshConfig,
         SOA_VMS_ALLOW_HOSTS: '127.0.0.1',
+        SOA_VMS_TAILNET_SUFFIX: 'tail0000.ts.net',
         SOA_VMS_TIMEOUT_MS: '1500',
         SOA_VMS_CACHE_MS: '1',
         SOA_VMS_ORIGINS: '',
@@ -517,7 +520,8 @@ test('pair: serves the VM\'s tailnet link, token, dashboard + phone links and a 
     assert.equal(dash.origin, TS);
     assert.equal(dash.searchParams.get('backend'), TS);
     assert.equal(dash.searchParams.get('t'), FAKE_TOKEN);
-    assert.equal(r.json.phoneUrl, `${TS}/m/#t=${FAKE_TOKEN}`);
+    assert.equal(r.json.phoneUrl, `${TS}/m/#t=${FAKE_TOKEN}&vm=1&tn=tail0000.ts.net`);
+    assert.equal(r.json.tailnet, 'tail0000.ts.net');
     assert.equal(r.json.qr, undefined);                          // only on {qr: true}
     const q = await pair(url, { body: { qr: true } });
     assert.match(q.json.qr, /^<svg[\s>]/);
@@ -529,6 +533,8 @@ test('pair: serves the VM\'s tailnet link, token, dashboard + phone links and a 
     const ip = await pair(url);
     assert.equal(ip.status, 200);
     assert.equal(ip.json.url, 'https://100.64.0.1');
+    assert.equal(ip.json.phoneUrl, `https://100.64.0.1/m/#t=${FAKE_TOKEN}&vm=1`);
+    assert.equal(ip.json.tailnet, null);
 
     // Serve off: no link, no token, and the panel can explain why.
     agent.reply = { ok: true, url: null, token: FAKE_TOKEN, password: false, state: 'no-tailnet-serve', funnel: false };
@@ -566,6 +572,10 @@ test('pair: a public, non-https or look-alike link, or a malformed token, is ref
         { url: 'https://100.128.0.1', token: FAKE_TOKEN },        // just past 100.64.0.0/10
         { url: 'https://[2001:db8::1]', token: FAKE_TOKEN },
         { url: 'https://www.s0a.app', token: FAKE_TOKEN },
+        // another tailnet, or a non-default port: not this VM's serve link
+        { url: 'https://soa-vm.tail9999.ts.net', token: FAKE_TOKEN },
+        { url: 'https://evil.tail0000.ts.net.tail9999.ts.net', token: FAKE_TOKEN },
+        { url: 'https://soa-vm.tail0000.ts.net:8443', token: FAKE_TOKEN },
         // shape
         { url: 'http://soa-vm.tail0000.ts.net', token: FAKE_TOKEN },
         { url: 'javascript:alert(1)', token: FAKE_TOKEN },
@@ -626,7 +636,7 @@ test('pair: only this Mac\'s own screen gets the link (LOCAL_ONLY); GET is gone'
         { origin: 'http://127.0.0.1:4010', 'x-forwarded-host': 'bright-otter.trycloudflare.com' },
         { origin: 'http://127.0.0.1:4010', 'cf-ray': 'abc' },
         { origin: tunnel },
-        {},                                                         // no Origin at all
+        { origin: null },                                           // no Origin at all
         { origin: 'http://127.0.0.1:4010', referer: tunnel + '/' },
     ];
     for (const headers of refused) {
@@ -666,4 +676,68 @@ test('status passes through only the SoA fields the panel uses; only a tailnet l
     assert.equal(r.json.status.soa.tailnetUrl, null);
     assert.equal(r.json.status.soa.funnel, true);
     assert.equal(r.json.status.soa.publicUrl, undefined);
+});
+
+test('every POST (add, update, remove, action) is LOCAL_ONLY; reads stay open', async (t) => {
+    const agent = await startPairAgent();
+    t.after(() => agent.srv.close());
+    const vm = (await add({ name: 'Gate VM', host: '127.0.0.1', port: agent.port })).json.vm;
+    t.after(() => request(svc.port, 'POST', `/api/vms/${vm.id}/remove`));
+    const before = agent.seen.length;
+    const remote = [
+        { 'x-forwarded-for': '203.0.113.9' },
+        { 'cf-connecting-ip': '203.0.113.9' },
+        { origin: 'https://bright-otter.trycloudflare.com' },
+        { origin: null },
+        // A dashboard served from www.s0a.app is not provably this Mac: refused
+        // unless that origin is opted in with SOA_VMS_LOCAL_ORIGINS.
+        { origin: 'https://www.s0a.app' },
+    ];
+    const posts = [
+        ['/api/vms', { name: 'Sneaky', host: '100.64.0.77' }],
+        [`/api/vms/${vm.id}/update`, { name: 'Renamed' }],
+        [`/api/vms/${vm.id}/action`, { action: 'restart', unit: 'app.s0a.web.local.service' }],
+        [`/api/vms/${vm.id}/action`, { action: 'logs', unit: 'app.s0a.web.local.service' }],
+        [`/api/vms/${vm.id}/remove`, {}],
+    ];
+    for (const headers of remote) {
+        for (const [p, body] of posts) {
+            const r = await request(svc.port, 'POST', p, { body, headers });
+            assert.equal(r.status, 403, p + ' ' + JSON.stringify(headers));
+            assert.equal(r.json.code, 'LOCAL_ONLY', p);
+        }
+    }
+    assert.equal(agent.seen.length, before, 'a refused POST never reaches the VM');
+    const list = await request(svc.port, 'GET', '/api/vms', { headers: { 'x-forwarded-for': '203.0.113.9' } });
+    assert.equal(list.status, 200);
+    assert.ok(list.json.vms.some(v => v.id === vm.id && v.name === 'Gate VM'), 'nothing was changed');
+});
+
+test('cleanTailnetUrl pins the tailnet; sameVm refuses a link to another machine', async () => {
+    const mod = require(SCRIPT);
+    assert.equal(mod.cleanTailnetUrl('https://soa-vm.tail0000.ts.net/m/', 'tail0000.ts.net'), 'https://soa-vm.tail0000.ts.net');
+    assert.equal(mod.cleanTailnetUrl('https://SOA-VM.TAIL0000.TS.NET', 'tail0000.ts.net'), 'https://soa-vm.tail0000.ts.net');
+    assert.equal(mod.cleanTailnetUrl('https://soa-vm.tail9999.ts.net', 'tail0000.ts.net'), null);
+    assert.equal(mod.cleanTailnetUrl('https://soa-vm.tail0000.ts.net', null), null, 'no known tailnet: fail closed');
+    assert.equal(mod.cleanTailnetUrl('https://soa-vm.tail0000.ts.net:8443', 'tail0000.ts.net'), null);
+    assert.equal(mod.cleanTailnetUrl('https://100.64.0.1', null), 'https://100.64.0.1');
+    assert.equal(mod.cleanSuffix('.Tailc845ea.ts.net.'), 'tailc845ea.ts.net');
+    assert.equal(mod.cleanSuffix('evil.example'), null);
+    assert.equal(await mod.tailscaleSuffix(['/nonexistent/tailscale']), null);
+
+    const dnsp = require('node:dns').promises;
+    const real = dnsp.lookup;
+    try {
+        const vm = { host: '100.64.0.5' };
+        await mod.sameVm(vm, 'https://100.64.0.5');
+        await assert.rejects(mod.sameVm(vm, 'https://100.64.0.6'), e => e.code === 'BAD_PAIR');
+        dnsp.lookup = async (h, o) => (o && o.all ? [{ address: '100.64.0.9', family: 4 }] : { address: '100.64.0.9', family: 4 });
+        await assert.rejects(mod.sameVm(vm, 'https://other.tail0000.ts.net'), e => e.code === 'BAD_PAIR');
+        dnsp.lookup = async (h, o) => (o && o.all ? [{ address: '100.64.0.5', family: 4 }] : { address: '100.64.0.5', family: 4 });
+        await mod.sameVm(vm, 'https://soa-vm.tail0000.ts.net');
+        // A name this Mac cannot resolve is let through (MagicDNS-only names);
+        // the tailnet pin above is what keeps a foreign name out.
+        dnsp.lookup = async () => { throw Object.assign(new Error('ENOTFOUND'), { code: 'ENOTFOUND' }); };
+        await mod.sameVm(vm, 'https://soa-vm.tail0000.ts.net');
+    } finally { dnsp.lookup = real; }
 });

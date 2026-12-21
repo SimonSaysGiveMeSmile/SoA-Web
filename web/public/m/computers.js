@@ -5,9 +5,14 @@
 // Stored ONLY in this origin's localStorage ('soa.computers.v1'). A VM is
 // TAILNET ONLY: it is never reachable from the internet. It is added by
 // scanning the QR in VM VIEW on the Mac's own screen, which opens
-// https://<vm>.<tailnet>.ts.net/m/ (tailscale serve on the VM); recordCurrent
-// keeps that page as a VM. A VM entry whose backend is not a tailnet origin
-// (*.ts.net, 100.64.0.0/10, fd7a:115c:a1e0::/48) is never stored, opened or
+// https://<vm>.<tailnet>.ts.net/m/#t=…&vm=1&tn=<tailnet> (tailscale serve on
+// the VM); recordCurrent keeps that page as a VM ONLY because the QR said so
+// (vm=1) and only on the tailnet it named (tn): the kind is never guessed from
+// the host's shape (a Mac behind its own tailscale serve stays a Mac), and a
+// *.ts.net name alone does not prove tailnet-only (a Funnel'd host has the
+// same name; vmdash refuses Funnel on the VM). A VM entry whose backend is not
+// a tailnet origin (*.ts.net, 100.64.0.0/10, fd7a:115c:a1e0::/48), or whose
+// MagicDNS name is off its recorded tailnet, is never stored, opened or
 // offered, and one saved by an older build (a public tunnel) is purged on
 // load (purgeComputers). The phone reaches a VM only while it is on the
 // tailnet. A token is only ever used against the backend it belongs to:
@@ -60,7 +65,7 @@ export function isTailnetOrigin(raw) {
     if (typeof raw !== 'string' || !raw || raw.length > 300) return null;
     let u;
     try { u = new URL(raw); } catch (_) { return null; }
-    if (u.protocol !== 'https:' || u.username || u.password || !u.hostname) return null;
+    if (u.protocol !== 'https:' || u.username || u.password || !u.hostname || u.port) return null;
     const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
     const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
     if (v4) {
@@ -81,6 +86,21 @@ function cleanName(name, backend) {
     try { return new URL(backend).hostname.split('.')[0] || 'Computer'; } catch (_) { return 'Computer'; }
 }
 
+const SUFFIX_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.ts\.net$/;
+/** A MagicDNS tailnet suffix ("tailc845ea.ts.net"), else null. */
+export function cleanTailnet(v) {
+    const s = typeof v === 'string' ? v.trim().toLowerCase().replace(/^\.+|\.+$/g, '') : '';
+    return SUFFIX_RE.test(s) ? s : null;
+}
+
+/** A VM backend is kept only on the tailnet its QR named (IPs need none). */
+function vmOnTailnet(backend, tailnet) {
+    if (!isTailnetOrigin(backend)) return false;
+    const h = new URL(backend).hostname.toLowerCase();
+    if (!h.endsWith('.ts.net')) return true;
+    return !!tailnet && h.endsWith('.' + tailnet);
+}
+
 const time = (n) => (Number.isFinite(n) && n > 0 ? Math.floor(n) : 0);
 
 /** Validate one stored/learned entry; null when anything is off. */
@@ -89,17 +109,21 @@ export function sanitizeEntry(e, pageOrigin = '') {
     const kind = e.kind === 'vm' ? 'vm' : e.kind === 'mac' ? 'mac' : null;
     const backend = validOrigin(e.backend, pageOrigin);
     if (!kind || !backend) return null;
-    // A VM lives on the tailnet only: never keep a public link to one.
-    if (kind === 'vm' && !isTailnetOrigin(backend)) return null;
+    // A VM lives on the tailnet only: never keep a public link to one, nor a
+    // name on another tailnet than the one its QR named.
+    const tailnet = kind === 'vm' ? cleanTailnet(e.tailnet) : null;
+    if (kind === 'vm' && !vmOnTailnet(backend, tailnet)) return null;
     // A token-less entry is a way BACK to a computer whose own origin holds
     // the token (see backEntry); any token that is present must look right.
     if (e.token != null && !validToken(e.token)) return null;
     const id = typeof e.id === 'string' && ID_RE.test(e.id) ? e.id : `${kind}:${backend}`;
-    return {
+    const out = {
         id, name: cleanName(e.name, backend), kind, backend,
         token: e.token == null ? null : e.token,
         learnedAt: time(e.learnedAt), lastOkAt: time(e.lastOkAt),
     };
+    if (kind === 'vm') out.tailnet = tailnet;
+    return out;
 }
 
 export function readComputers(storage, pageOrigin = '') {
@@ -160,17 +184,33 @@ export function upsertComputer(list, entry, { now = Date.now(), pageOrigin = '',
 
 /**
  * The computer this page is connected to, just now. A computer already known
- * keeps its id, kind and name. A new tailnet backend (the page a VM VIEW QR
- * opened: https://<vm>.<tailnet>.ts.net) is recorded as a VM named after its
- * first label; anything else as a Mac named after its host.
+ * keeps its id, kind and name. A new backend is a VM only when `vm` (the
+ * hint a VM VIEW QR left: {origin, tailnet}, see readVmHint) names this very
+ * backend; it is then named after its first label. Anything else is a Mac
+ * named after its host, whatever the shape of its name.
  */
-export function recordCurrent(list, { backend, token, now = Date.now(), pageOrigin = '' }) {
+export function recordCurrent(list, { backend, token, vm = null, now = Date.now(), pageOrigin = '' }) {
     const b = validOrigin(backend, pageOrigin);
     if (!b || !validToken(token)) return list.slice();
     const prev = list.find(o => o.backend === b);
-    const kind = isTailnetOrigin(b) ? 'vm' : 'mac';
-    return upsertComputer(list, prev ? { ...prev, token, lastOkAt: now } : { kind, backend: b, token, learnedAt: now, lastOkAt: now },
-        { now, pageOrigin });
+    if (prev) return upsertComputer(list, { ...prev, token, lastOkAt: now }, { now, pageOrigin });
+    const isVm = !!(vm && validOrigin(vm.origin, pageOrigin) === b && isTailnetOrigin(b));
+    const entry = isVm ? { kind: 'vm', tailnet: vm.tailnet, backend: b, token, learnedAt: now, lastOkAt: now }
+        : { kind: 'mac', backend: b, token, learnedAt: now, lastOkAt: now };
+    return upsertComputer(list, entry, { now, pageOrigin });
+}
+
+export const VM_HINT_KEY = 'soa.computers.vmhint';
+/** readToken: the QR's #vm=1&tn=<tailnet> for this page, kept until recorded. */
+export function rememberVmHint(storage, hashParams, origin) {
+    if (!hashParams || hashParams.get('vm') !== '1') return;
+    try { storage.setItem(VM_HINT_KEY, JSON.stringify({ origin, tailnet: cleanTailnet(hashParams.get('tn')) })); } catch (_) {}
+}
+export function readVmHint(storage) {
+    try {
+        const h = JSON.parse(storage.getItem(VM_HINT_KEY) || 'null');
+        return h && typeof h.origin === 'string' ? { origin: h.origin, tailnet: cleanTailnet(h.tailnet) } : null;
+    } catch (_) { return null; }
 }
 
 export function forgetComputer(list, id) {
@@ -227,7 +267,6 @@ export function fallbackCandidates(list, current = '') {
 export function switchPlan(target, { pageOrigin = '', currentBackend = '', now = Date.now() } = {}) {
     const t = sanitizeEntry(target, pageOrigin);
     if (!t) return null;
-    if (t.kind === 'vm' && !isTailnetOrigin(t.backend)) return null;   // belt and braces: sanitizeEntry already refuses
     const page = String(pageOrigin || '');
     if (t.token && (IN_PLACE_ORIGINS.includes(page) || t.backend === page)) {
         return { mode: 'in-place', record: {

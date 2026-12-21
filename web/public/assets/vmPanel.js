@@ -31,7 +31,7 @@
 export const VMS_PORT = 6087;
 export const VMS_PREFIX = '/preview/' + VMS_PORT;
 
-const VER = 'vms-20261220c';
+const VER = 'vms-20261220d';
 const TIMEOUT_MS = 14000;
 const JOB_POLL_MS = 2000;
 const JOB_MAX_MS = 90000;
@@ -39,7 +39,7 @@ const JOB_MAX_MS = 90000;
 const SSH_RE = /^(?:[a-z_][a-z0-9_.-]{0,31}@)?[a-z0-9](?:[a-z0-9._-]{0,252})$/i;
 const CONFIRM_MS = 4000;
 const PAIR_TTL_MS = 120000;
-const LOCAL_ONLY_HINT = 'VM VIEW works only on this Mac\'s own screen. Open SoA on the Mac to show the QR.';
+const LOCAL_ONLY_HINT = 'VM VIEW works only on this Mac\'s own screen, at http://127.0.0.1:4010. On this Mac already (e.g. www.s0a.app)? Open http://127.0.0.1:4010, or add this page\'s origin to SOA_VMS_LOCAL_ORIGINS.';
 const FIX_STEPS = 'On the VM run vm/vmdash/tailnet-only.sh (it turns on tailscale serve, never Funnel), then put the phone on Tailscale.';
 
 // The rule soa-vms enforces (cleanTailnetUrl), checked again before a link
@@ -50,7 +50,7 @@ const TS_NAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.[a-z0-9](?:[a-z0-9-]{
 export function isTailnetOrigin(u) {
     if (typeof u !== 'string' || !u || u.length > 2048) return null;
     let x; try { x = new URL(u); } catch (_) { return null; }
-    if (x.protocol !== 'https:' || x.username || x.password || !x.hostname) return null;
+    if (x.protocol !== 'https:' || x.username || x.password || !x.hostname || x.port) return null;
     const h = x.hostname.toLowerCase().replace(/^\[|\]$/g, '');
     const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
     if (v4) {
@@ -59,6 +59,14 @@ export function isTailnetOrigin(u) {
     }
     if (h.includes(':')) return /^fd7a:115c:a1e0:/.test(h) ? x.origin : null;
     return TS_NAME_RE.test(h) ? x.origin : null;
+}
+
+// A MagicDNS link must sit on the tailnet soa-vms pinned (the name shape
+// alone does not prove tailnet-only: a Funnel'd host has the same name).
+function onTailnet(u, tailnet) {
+    let h; try { h = new URL(u).hostname.toLowerCase(); } catch (_) { return false; }
+    if (!h.endsWith('.ts.net')) return true;                     // a Tailscale IP
+    return typeof tailnet === 'string' && !!tailnet && h.endsWith('.' + tailnet.toLowerCase());
 }
 
 const $el = (tag, props = {}, children = []) => {
@@ -346,6 +354,7 @@ export function mountVmPanel(container, ctx) {
             const v = { mode, seq: ++viewSeq, loading: true, error: null, errorKind: null, info: null, expires: Date.now() + PAIR_TTL_MS };
             v.timer = setTimeout(() => { if (views.get(vm.id) === v) { closeView(vm.id); render(); } }, PAIR_TTL_MS);
             views.set(vm.id, v);
+            local = null;                                  // ask again on every open: a page can become local
             loadPair(vm, v);
         }
         render();
@@ -367,7 +376,7 @@ export function mountVmPanel(container, ctx) {
                 const info = await call(urlFor, `/api/vms/${encodeURIComponent(vm.id)}/pair`, { method: 'POST', body: { qr: true } });
                 if (views.get(vm.id) !== v) return;          // closed or reopened meanwhile
                 // Never trust a link off the tailnet, whatever soa-vms let through.
-                if (info.url != null && !isTailnetOrigin(info.url)) v.errorKind = 'public';
+                if (info.url != null && (!isTailnetOrigin(info.url) || !onTailnet(info.url, info.tailnet))) v.errorKind = 'public';
                 else v.info = info;
             }
         } catch (e) {

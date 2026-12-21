@@ -107,6 +107,8 @@ SOA_WEB_ALLOWED_ORIGINS=https://www.s0a.app,http://127.0.0.1:4010,http://localho
 # forward (ssh -L 4010:127.0.0.1:4010 <box>). Set to 1 to let the healer open a
 # cloudflare/ngrok tunnel, and set a pairing password first if you do.
 SOA_CHANNELS_PUBLIC=0
+SOA_DOORS_ENABLE=0
+SOA_WEB_TUNNEL_AUTOFETCH=0
 EOF
     umask 022
     echo "wrote $ENV_FILE"
@@ -130,11 +132,26 @@ for s in "$SOA_HOME"/scripts/soa-*; do
     ln -sf "$s" "$HOME/.local/bin/$(basename "$s")"
 done
 
+# PRIVATE box (a tailnet-only VM: SOA_CHANNELS_PUBLIC=0 in the env file or
+# the environment): never install the channel healer (it mints public
+# tunnels), mask it so nothing re-enables it, and bake the private switches
+# into every unit as the baseline, so a missing env file cannot open a public
+# tunnel at boot. (EnvironmentFile= still overrides Environment=.)
+PRIVATE=0
+if [ "${SOA_CHANNELS_PUBLIC:-}" = 0 ] || { [ -f "$ENV_FILE" ] && grep -qE "^[[:space:]]*SOA_CHANNELS_PUBLIC=[\"']?0[\"']?[[:space:]]*$" "$ENV_FILE"; }; then
+    PRIVATE=1
+fi
+PRIVATE_ENV="SOA_CHANNELS_PUBLIC=0;SOA_WEB_AUTOPAIR=0;SOA_WEB_HOST=127.0.0.1;SOA_DOORS_ENABLE=0;SOA_WEB_TUNNEL_AUTOFETCH=0"
+
 units=()
 unit_path="$HOME/.local/bin:$SOA_HOME/scripts:$(dirname "$NODE"):/usr/local/bin:/usr/bin:/bin"
 
 for job in "${JOBS[@]}"; do
     IFS='|' read -r label kind cmd extra <<<"$job"
+    if [ "$PRIVATE" = 1 ]; then
+        [ "$label" = com.soa-web.channels ] && continue
+        extra="${PRIVATE_ENV}${extra:+;$extra}"
+    fi
     prog="${cmd%% *}"; args="${cmd#* }"
     case "$prog" in node) prog="$NODE" ;; bash) prog=/bin/bash ;; esac
     envs="Environment=PATH=$unit_path"
@@ -210,8 +227,16 @@ EOF
     fi
 done
 
+if [ "$PRIVATE" = 1 ]; then
+    systemctl --user disable --now com.soa-web.channels.timer com.soa-web.channels.service 2>/dev/null || true
+    rm -f "$UNIT_DIR/com.soa-web.channels.service" "$UNIT_DIR/com.soa-web.channels.timer"
+fi
 systemctl --user daemon-reload
 systemctl --user enable --now "${units[@]}"
+if [ "$PRIVATE" = 1 ]; then
+    systemctl --user mask com.soa-web.channels.timer com.soa-web.channels.service >/dev/null 2>&1 || true
+    echo "private (tailnet-only) box: channels not installed and masked; private switches baked into every unit."
+fi
 
 
 echo "installed ${#units[@]} units. Check: systemctl --user list-timers 'com.soa-web*'; curl -s http://127.0.0.1:4010/api/ping"

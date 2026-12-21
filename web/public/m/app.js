@@ -35,7 +35,7 @@ import { SessionHistory, openHistory } from './session-history.js';
 import { SavedLinks, describeLink } from './saved-links.js';
 import { loadRecord, saveRecord, reconcile, isArchived, archivedIds, setArchived, archivedAt, markUsed, lastUsed, sortIds, matches, ago as agoText, SORT_MODES, SORT_LABELS, SORT_HINTS } from './tabOrganizer.js';
 import { CloudClient, readCloudConfig, saveCloudConfig, readCloudSession, saveCloudSession, CLOUD_KEY } from './cloud-account.js';
-import { openComputersSheet, readComputers, writeComputers, purgeComputers, recordCurrent, forgetLinked, rememberBack, fallbackCandidates, pingComputer, switchPlan } from './computers.js';
+import { openComputersSheet, readComputers, writeComputers, purgeComputers, recordCurrent, forgetLinked, rememberBack, fallbackCandidates, pingComputer, switchPlan, rememberVmHint, readVmHint } from './computers.js';
 
 // Open the Mac control page. Inside a Home Screen app on iOS, window.open
 // hands the page to an in-app browser sheet that keeps its own bars and has
@@ -500,6 +500,9 @@ function readToken() {
         // a token-less way back to it; its own origin still holds its token.
         const from = hashParams.get('from');
         if (from) { try { rememberBack(localStorage, from, location.origin); } catch (_) {} }
+        // Opened by a Mac's VM VIEW QR (#…&vm=1&tn=<tailnet>): this page is a
+        // VM on that tailnet. The kind is never guessed from the host name.
+        try { rememberVmHint(localStorage, hashParams, location.origin); } catch (_) {}
     }
     if (!t) {
         const pathMatch = location.pathname.match(/^\/s\/([A-Za-z0-9_-]+)/);
@@ -2510,8 +2513,8 @@ class App {
     // Computers (computers.js): the paired computer and the cloud VMs this
     // phone has been paired with, so a phone whose Mac is off can still open a
     // VM's own SoA. A VM is tailnet only: it is added by scanning the QR in VM
-    // VIEW on the Mac's own screen (recordCurrent keeps a *.ts.net page as a
-    // VM), never learned over the Mac's public tunnel, and any VM saved with a
+    // VIEW on the Mac's own screen (recordCurrent keeps the page that QR
+    // opened as a VM, on the tailnet the QR named), never learned over the Mac's public tunnel, and any VM saved with a
     // non-tailnet link is purged here. Once this link has been down ~15s (and
     // no backup door took over) the reconnect card offers the best VM that
     // answers, which it does only while the phone is on the tailnet.
@@ -2534,7 +2537,7 @@ class App {
                 const token = this.socket.token;
                 // A connection the user forgot stays up but is not saved again.
                 if (token && this._forgottenToken !== token) writeComputers(store, recordCurrent(readComputers(store, location.origin),
-                    { backend: this._historySource, token, pageOrigin: location.origin }));
+                    { backend: this._historySource, token, vm: readVmHint(store), pageOrigin: location.origin }));
             } else if ((st === SocketState.DISCONNECTED || st === SocketState.CONNECTING) && !downTimer && !offered) {
                 downTimer = setTimeout(() => { downTimer = null; offered = true; this._offerVm(); }, 15000);
             }

@@ -24,6 +24,11 @@
  *     this service only forwards {action, unit} after checking both shapes.
  *   - "connect" is not done here: the panel opens a SoA tab and types
  *     `ssh <alias>`, and the alias is validated to a plain ssh destination.
+ *   - every POST is LOCAL DESKTOP ONLY (403 LOCAL_ONLY): no tunnel
+ *     forwarding header, and a loopback Origin/Referer. NOTE: these are
+ *     headers; a non-browser client holding the Mac token, on a door that adds
+ *     no forwarding header, could forge them. The daemon must vouch for
+ *     locality before /preview proxies (pending: needs a daemon restart).
  *
  *     GET  /api/health                    {version, port}
  *     GET  /api/vms                       every VM + a summary (cached ~4 s)
@@ -62,6 +67,7 @@ const path = require('node:path');
 const net = require('node:net');
 const dns = require('node:dns').promises;
 const crypto = require('node:crypto');
+const { execFile } = require('node:child_process');
 
 const VERSION = '1';
 const PORT = parseInt(process.env.SOA_VMS_PORT || '6087', 10);
@@ -110,23 +116,57 @@ const ID_RE = /^[a-z0-9-]{1,40}$/;
 const TOKEN_RE = /^[A-Za-z0-9_-]{16,128}$/;
 
 // `<machine>.<tailnet>.ts.net`: exactly the shape MagicDNS hands out (tailscale
-// serve's certificate is for that name). SOA_VMS_TAILNET_SUFFIX (e.g.
-// "tailc845ea.ts.net") pins the tailnet when set.
+// serve's certificate is for that name). The shape alone proves nothing: a
+// Funnel'd host has the very same name on the public internet, and any other
+// tailnet's names match too. So the TAILNET IS PINNED: a name must end in this
+// Mac's own MagicDNS suffix (SOA_VMS_TAILNET_SUFFIX, else `tailscale status
+// --json` MagicDNSSuffix). With neither, no name is accepted (fail closed).
+// Funnel itself is refused by vmdash on the VM; the pin keeps a foreign or
+// look-alike tailnet off the QR.
 const TS_NAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.ts\.net$/;
-const TAILNET_SUFFIX = String(process.env.SOA_VMS_TAILNET_SUFFIX || '').trim().toLowerCase().replace(/^\.+|\.+$/g, '');
+const SUFFIX_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.ts\.net$/;
+const cleanSuffix = v => { const s = String(v || '').trim().toLowerCase().replace(/^\.+|\.+$/g, ''); return SUFFIX_RE.test(s) ? s : null; };
+const TAILNET_ENV = cleanSuffix(process.env.SOA_VMS_TAILNET_SUFFIX);
+const TS_BINS = ['tailscale', '/opt/homebrew/bin/tailscale', '/usr/local/bin/tailscale', '/Applications/Tailscale.app/Contents/MacOS/Tailscale'];
+let tailnetCache = TAILNET_ENV;   // null until known
+let tailnetTriedAt = 0;
+function tailscaleSuffix(bins = TS_BINS) {
+    return new Promise((resolve) => {
+        const next = (i) => {
+            if (i >= bins.length) return resolve(null);
+            execFile(bins[i], ['status', '--json'], { timeout: 4000, maxBuffer: 4 * 1024 * 1024 }, (err, out) => {
+                if (err) return next(i + 1);
+                let j; try { j = JSON.parse(out); } catch (_) { return next(i + 1); }
+                resolve(cleanSuffix(j.MagicDNSSuffix || (j.CurrentTailnet && j.CurrentTailnet.MagicDNSSuffix)));
+            });
+        };
+        next(0);
+    });
+}
+// → this Mac's tailnet suffix (e.g. "tailc845ea.ts.net"), or null. Asked at
+// most every 30 s while unknown.
+async function tailnetSuffix() {
+    if (tailnetCache) return tailnetCache;
+    if (Date.now() - tailnetTriedAt < 30000) return null;
+    tailnetTriedAt = Date.now();
+    tailnetCache = await tailscaleSuffix();
+    if (tailnetCache) log('tailnet pinned to', tailnetCache);
+    return tailnetCache;
+}
 
-// → the https origin of a VM's TAILNET link, or null. Only https, no userinfo,
-// path dropped, and the host must be a MagicDNS name or a Tailscale IP: a
-// quick tunnel / ngrok / any public host is never accepted (the VM must not be
+// → the https origin of a VM's TAILNET link, or null. Only https on the
+// default port, no userinfo, path dropped, and the host must be a MagicDNS
+// name on THIS tailnet (`suffix`) or a Tailscale IP: a quick tunnel / ngrok /
+// any public host, or another tailnet, is never accepted (the VM must not be
 // reachable from the internet, so nothing here may point a phone at it).
-function cleanTailnetUrl(u) {
+function cleanTailnetUrl(u, suffix = tailnetCache) {
     if (typeof u !== 'string' || !u || u.length > 2048) return null;
     let x; try { x = new URL(u); } catch (_) { return null; }
-    if (x.protocol !== 'https:' || x.username || x.password || !x.hostname) return null;
+    if (x.protocol !== 'https:' || x.username || x.password || !x.hostname || x.port) return null;
     const host = x.hostname.toLowerCase().replace(/^\[|\]$/g, '');
     if (net.isIP(host)) return isTailscaleIp(host) ? x.origin : null;
     if (!TS_NAME_RE.test(host)) return null;
-    if (TAILNET_SUFFIX && !host.endsWith('.' + TAILNET_SUFFIX)) return null;
+    if (!suffix || !host.endsWith('.' + suffix)) return null;
     return x.origin;
 }
 
@@ -513,11 +553,8 @@ const handlers = [
             },
         };
     }],
-    ['POST', /^\/api\/vms\/([^/]+)\/pair$/, async (m, body, url, req) => {
-        if (!localDesktop(req, true)) {
-            log('pair', m[1], 'refused: not the local desktop');
-            throw new ApiError('LOCAL_ONLY', 'VM VIEW works only on this Mac\'s own screen', 403);
-        }
+    // LOCAL DESKTOP ONLY, like every POST (see the dispatcher).
+    ['POST', /^\/api\/vms\/([^/]+)\/pair$/, async (m, body) => {
         const vm = findVm(m[1]);
         let p;
         try { p = await agentRequest(vm, 'GET', '/api/pair', null, FETCH_TIMEOUT_MS); } catch (e) {
@@ -537,8 +574,13 @@ const handlers = [
             const why = typeof p.error === 'string' ? p.error.slice(0, 200) : null;
             return Object.assign(base, { url: null, reason: why });
         }
-        const pub = cleanTailnetUrl(p.url);
-        if (!pub) throw new ApiError('BAD_PAIR', 'the VM reported a link that is not on your tailnet (expected https://<name>.<tailnet>.ts.net)', 502);
+        const suffix = await tailnetSuffix();
+        const pub = cleanTailnetUrl(p.url, suffix);
+        if (!pub) {
+            throw new ApiError('BAD_PAIR', suffix
+                ? `the VM reported a link that is not on your tailnet (expected https://<name>.${suffix})`
+                : 'cannot tell this Mac\'s tailnet (is Tailscale running? or set SOA_VMS_TAILNET_SUFFIX)', 502);
+        }
         await sameVm(vm, pub);
         // vmdash reports token: null when its daemon has no primary session.
         if (p.token == null) return Object.assign(base, { url: pub, reason: 'the VM\'s SoA daemon has no session to share yet (open its dashboard once)' });
@@ -550,8 +592,12 @@ const handlers = [
         const dash = new URL('/', pub);
         dash.searchParams.set('backend', pub);
         dash.searchParams.set('t', p.token);
-        const phone = `${pub}/m/#t=${encodeURIComponent(p.token)}`;
-        const out = Object.assign(base, { url: pub, token: p.token, dashUrl: dash.toString(), phoneUrl: phone });
+        // vm=1 + tn=<tailnet> tell the phone this page is a VM a Mac's QR
+        // opened, and on which tailnet (computers.js keeps a VM only then):
+        // the kind is never guessed from the host's shape.
+        const tn = net.isIP(new URL(pub).hostname.replace(/^\[|\]$/g, '')) ? null : suffix;
+        const phone = `${pub}/m/#t=${encodeURIComponent(p.token)}&vm=1` + (tn ? `&tn=${encodeURIComponent(tn)}` : '');
+        const out = Object.assign(base, { url: pub, tailnet: tn, token: p.token, dashUrl: dash.toString(), phoneUrl: phone });
         if (body && body.qr === true) out.qr = await qrSvg(phone);
         log('pair', vm.id, 'link served', state || '');
         return out;
@@ -681,6 +727,13 @@ const server = http.createServer({ requestTimeout: 30000, headersTimeout: 15000 
     if (!url.pathname.startsWith('/api/')) return send(res, 404, { ok: false, error: 'not found', code: 'NOT_FOUND' });
     if (req.headers['x-soa-vms'] !== '1') return send(res, 403, { ok: false, error: 'missing x-soa-vms header', code: 'NO_HEADER' });
     if (!originAllowed(req.headers.origin)) return send(res, 403, { ok: false, error: 'origin not allowed (add it to SOA_VMS_ORIGINS)', code: 'BAD_ORIGIN' });
+    // Every POST (pair, action, add/update/remove) is LOCAL DESKTOP ONLY: a
+    // paired device on the Mac's public tunnel may watch the list but never
+    // gets a VM's token, restarts its units or reads its journal.
+    if (req.method === 'POST' && !localDesktop(req, true)) {
+        log('refused', url.pathname.replace(/[^\w/.-]/g, '').slice(0, 80), 'not the local desktop');
+        return send(res, 403, { ok: false, error: 'this works only on this Mac\'s own screen (open http://127.0.0.1:4010 here)', code: 'LOCAL_ONLY' });
+    }
     let m = null;
     const hit = handlers.find(([method, re]) => method === req.method && (m = re.exec(url.pathname)));
     if (!hit) {
@@ -697,10 +750,15 @@ const server = http.createServer({ requestTimeout: 30000, headersTimeout: 15000 
     }
 });
 
-server.on('error', e => { log('listen failed:', e.message); process.exit(1); });
-server.listen(PORT, HOST, () => {
-    const n = registry().vms.length;
-    log(`soa-vms on http://${HOST}:${server.address().port} vms=${n} registry=${REG_FILE}`);
-});
-
-for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { server.close(); process.exit(0); });
+if (require.main === module) {
+    server.on('error', e => { log('listen failed:', e.message); process.exit(1); });
+    server.listen(PORT, HOST, () => {
+        const n = registry().vms.length;
+        log(`soa-vms on http://${HOST}:${server.address().port} vms=${n} registry=${REG_FILE}`);
+        tailnetSuffix().then(s => { if (!s) log('tailnet unknown: no ts.net link will be accepted until Tailscale answers (or set SOA_VMS_TAILNET_SUFFIX)'); });
+    });
+    for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { server.close(); process.exit(0); });
+} else {
+    // For server/test/soaVms.test.js (pure parts only; nothing listens).
+    module.exports = { cleanTailnetUrl, sameVm, tailscaleSuffix, cleanSuffix, localDesktop, ApiError };
+}

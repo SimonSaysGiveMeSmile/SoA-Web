@@ -20,6 +20,7 @@ const CASES = {
     'https://calm-heron.trycloudflare.com': false, 'https://x.ngrok-free.app': false, 'https://www.s0a.app': false,
     'https://soa-vm.ts.net.evil.example': false, 'https://a.b.ts.net.evil.example': false, 'https://evil.ts.net': false,
     'http://soa-vm.tailc845ea.ts.net': false, 'https://u:p@soa-vm.tailc845ea.ts.net': false,
+    'https://soa-vm.tailc845ea.ts.net:8443': false, 'https://100.64.0.1:8443': false,
     'https://8.8.8.8': false, 'https://100.128.0.1': false, 'https://[2001:db8::1]': false, 'not a url': false,
 };
 

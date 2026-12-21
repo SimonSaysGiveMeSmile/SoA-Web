@@ -3802,7 +3802,7 @@ class VmWidget extends Widget {
         this.root.classList.add('vm-widget');
         this._panel = null;
         if (isSandbox()) { this.root.hidden = true; return; }
-        import('/assets/vmPanel.js?v=vms-20261220c').then(({ mountVmPanel, VMS_PREFIX }) => {
+        import('/assets/vmPanel.js?v=vms-20261220d').then(({ mountVmPanel, VMS_PREFIX }) => {
             if (this._destroyed) return;
             this._panel = mountVmPanel(this.body, {
                 urlFor: p => api(VMS_PREFIX + p),
