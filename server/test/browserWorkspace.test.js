@@ -100,3 +100,30 @@ test('a blocked popup reports an actionable error', () => {
     ctx.BrowserWorkspace.prototype.openWindow.call(workspace, { id: 'web-test-1234', target: 'https://chatgpt.com/' });
     assert.match(message, /Allow pop-ups/);
 });
+
+test('an empty web tab is temporary and cannot overwrite existing saved pages', () => {
+    const a = api(JSON.stringify({ pages: [{ target: '5173' }], expanded: true }));
+    const web = new a.BrowserWorkspace({});
+    web.pages.push({ id: 'web-new-00001', target: '' });
+    web.active = web.pages[1].id;
+    web.save();
+    const record = JSON.parse(a.record().value);
+    assert.deepEqual(record.pages, [{ id: web.pages[0].id, target: '5173' }]);
+    assert.equal(record.activeIndex, 0);
+    assert.equal(web.selectedId, null);
+    web.visible = true;
+    assert.equal(web.selectedId, web.active);
+});
+
+test('closing an inactive web page leaves the CLI or current web page selected', () => {
+    const a = api(JSON.stringify({ pages: [{ target: '5173' }, { target: '5174' }, { target: '5175' }] }));
+    let updates = 0;
+    const web = new a.BrowserWorkspace({ _syncTabsUI() { updates++; } });
+    web.close(web.pages[2].id);
+    assert.equal(web.selectedId, null);
+    web.visible = true;
+    const first = web.active;
+    web.close(web.pages[1].id);
+    assert.equal(web.selectedId, first);
+    assert.equal(updates, 2);
+});

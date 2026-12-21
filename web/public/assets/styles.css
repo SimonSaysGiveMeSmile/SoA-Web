@@ -489,17 +489,6 @@ html[data-load="high"] .set-row { transition: none !important; }
     letter-spacing: 0;
     line-height: 1;
 }
-/* Camera (always-visible part of the bar): an icon-only 30px square like the
-   mic beside it. Opens the camera → terminal overlay (cameraCapture.js). */
-.topbar-actions .camera-toggle {
-    flex: 0 0 auto;
-    width: 30px; height: 30px;
-    padding: 0;
-    justify-content: center;
-    box-sizing: border-box;
-    letter-spacing: 0;
-}
-.camera-toggle svg { flex: 0 0 auto; display: block; }
 :root .topbar-actions #toggle-camera[aria-expanded="true"] { background: rgba(var(--soa-accent-rgb), .12); }
 .camera-toggle:focus-visible { outline: 2px solid var(--soa-accent); outline-offset: 3px; }
 /* Timemachine clock — rendered as an SVG via CSS mask so it inherits
@@ -647,7 +636,12 @@ html[data-load="high"] .set-row { transition: none !important; }
     top: calc(100% + 8px);
     right: 0;
     z-index: 50;
-    min-width: 212px;
+    min-width: min(286px, calc(100vw - 16px));
+    max-height: calc(100vh - 64px);
+    max-height: calc(100dvh - 64px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    box-sizing: border-box;
     display: flex;
     flex-direction: column;
     gap: 2px;
@@ -656,7 +650,16 @@ html[data-load="high"] .set-row { transition: none !important; }
     border: 1px solid var(--soa-accent-dim);
     box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
 }
-#more-menu[hidden] { display: none; }
+#more-menu[hidden], #more-menu .more-item[hidden] { display: none; }
+#more-menu .mi-inline svg {
+    position: absolute; left: 12px; top: 50%; transform: translateY(-50%); width: 18px; height: 18px;
+}
+#more-menu #toggle-theme[data-next="dark"] .mi-sun,
+#more-menu #toggle-theme:not([data-next="dark"]) .mi-moon { display: none; }
+#more-menu .more-item:focus-visible { outline: 2px solid var(--soa-accent); outline-offset: -2px; }
+#more-menu .more-item.mi-inline { flex: none; height: 36px; }
+#more-menu .mi-inline + .mi-download { margin-top: 5px; }
+@media (max-width: 420px) { #more-menu { right: 0 !important; } }
 #more-menu .more-item {
     display: flex;
     align-items: center;
@@ -677,7 +680,7 @@ html[data-load="high"] .set-row { transition: none !important; }
 }
 #more-menu .more-item:hover { background: rgba(var(--soa-accent-rgb), 0.10); border-color: var(--soa-accent-dim); }
 #more-menu .more-item.active { background: rgba(var(--soa-accent-rgb), 0.14); border-color: var(--soa-accent); }
-#more-menu .more-item::before {
+#more-menu .more-item:not(.mi-inline)::before {
     content: "";
     position: absolute; left: 12px; top: 50%; transform: translateY(-50%);
     width: 18px; height: 18px;
@@ -814,7 +817,6 @@ html[data-load="high"] .set-row { transition: none !important; }
    settings); name, region flag and gear stay in the profile pane. */
 .topbar .user-chip { padding: 3px !important; gap: 0 !important; }
 .topbar .user-chip :is(.user-chip-name, .user-chip-flag, .user-chip-gear) { display: none !important; }
-/* The voice mic sits in the bar itself (icon only); see voice-control.css. */
 
 /* Profile settings pane */
 .profile-stats {

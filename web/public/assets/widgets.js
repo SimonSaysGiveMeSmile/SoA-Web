@@ -12,7 +12,7 @@ import { QuotaAccountsView } from '/m/quotaAccountsView.js?v=usage-hover-2026110
  */
 
 import { t as tr } from '/assets/i18n.js?v=35';
-import { getSettings, saveSettings, onSettings } from '/assets/settings.js?v=web-20261102';
+import { getSettings, saveSettings, onSettings } from '/assets/settings.js?v=inline-web-20261220';
 import { AnimatedWorldView } from '/assets/animated-world-view.js?v=world-view-animated-20260928';
 import { perfStart, perfStop, perfSnapshot, perfVerdict } from '/assets/perf.js?v=2';
 import { Dictation, isEditable } from '/m/dictation.js?v=web-20261102';
@@ -1816,8 +1816,8 @@ class NetStatWidget extends Widget {
                 onclick: async () => {
                     if (mine) return;
                     try {
-                        const wp = await import('/assets/previewPanel.js?v=web-20261102');
-                        wp.openPreviewModal(null, String(p.port));
+                        const wp = await import('/assets/previewPanel.js?v=inline-web-20261220');
+                        wp.openPreviewModal(window.__SOA_WEB__._shell, String(p.port));
                     } catch (_) {}
                 },
             }));
@@ -3563,6 +3563,15 @@ export function mountVoiceToolbar(ctx = {}) {
     if (!button) return null;
     if (_voiceToolbar) return _voiceToolbar;
 
+    const more = document.getElementById('toggle-more');
+    const syncMic = () => {
+        if (!more) return;
+        const state = button.dataset.state === 'on' ? 'Voice on'
+            : button.querySelector('.dictate-light:not([hidden])') ? 'Dictation on' : '';
+        more.toggleAttribute('data-mic', !!state);
+        more.title = state ? `More actions · ${state}` : 'More actions';
+        more.setAttribute('aria-label', more.title);
+    };
     let widget = null;
     const panel = $el('section', {
         id: 'voice-panel', class: 'voice-panel', role: 'dialog',
@@ -3579,7 +3588,7 @@ export function mountVoiceToolbar(ctx = {}) {
     // SpeechRecognition when the Mac's Whisper answers, so it stays usable in
     // browsers where the command widget cannot run.
     let returnFocus = null;
-    const dictate = isSandbox() ? null : _mountDictation(button, () => widget, () => {
+    const dictate = isSandbox() ? null : _mountDictation(button, () => widget, syncMic, () => {
         // Turning dictation on hands focus back to the field it was opened
         // from, so the next words land there without another click.
         const back = returnFocus;
@@ -3600,12 +3609,11 @@ export function mountVoiceToolbar(ctx = {}) {
         panel.hidden = true;
         button.setAttribute('aria-expanded', 'false');
         activity();
-        if (restoreFocus) button.focus();
+        if (restoreFocus) (more || button).focus();
     };
-    // Clicking the mic moves focus onto it, so read the field it was opened
-    // from a moment earlier, on pointerdown.
+    // Remember the field before the menu takes focus, so dictation can return to it.
     let preFocus = null;
-    const notePreFocus = () => { preFocus = document.activeElement; };
+    const notePreFocus = event => { preFocus = event.relatedTarget || document.activeElement; };
     const open = () => {
         const active = preFocus || document.activeElement;
         preFocus = null;
@@ -3615,6 +3623,7 @@ export function mountVoiceToolbar(ctx = {}) {
                 onVoiceStart: () => dictate?.dictation.stop(),
                 onVoiceStatus: (st, status) => {
                     button.dataset.state = st.enabled ? 'on' : 'off';
+                    syncMic();
                     const label = 'Voice controls — ' + (st.enabled ? status : 'microphone off');
                     button.title = label;
                     button.setAttribute('aria-label', label);
@@ -3644,7 +3653,9 @@ export function mountVoiceToolbar(ctx = {}) {
     const focusout = e => {
         if (e.relatedTarget && !panel.contains(e.relatedTarget) && !button.contains(e.relatedTarget)) close();
     };
-    button.addEventListener('pointerdown', notePreFocus);
+    const trigger = more || button;
+    trigger.addEventListener('pointerdown', notePreFocus);
+    trigger.addEventListener('focus', notePreFocus);
     button.addEventListener('click', toggle);
     closeBtn.addEventListener('click', () => close(true));
     panel.addEventListener('focusout', focusout);
@@ -3657,7 +3668,8 @@ export function mountVoiceToolbar(ctx = {}) {
         widget?.destroy();
         panel.remove();
         button.removeEventListener('click', toggle);
-        button.removeEventListener('pointerdown', notePreFocus);
+        trigger.removeEventListener('pointerdown', notePreFocus);
+        trigger.removeEventListener('focus', notePreFocus);
         document.removeEventListener('pointerdown', outside, true);
         document.removeEventListener('keydown', keydown, true);
         document.removeEventListener('visibilitychange', activity);
@@ -3670,7 +3682,7 @@ export function mountVoiceToolbar(ctx = {}) {
 // The engine (m/dictation.js) owns the mic and the typing; this only paints it
 // and says how to reach Whisper and the terminal.
 const DICTATE_STATE_TEXT = { idle: 'Off', listening: 'Listening', transcribing: 'Transcribing…', error: 'Problem' };
-function _mountDictation(button, getWidget, afterStart) {
+function _mountDictation(button, getWidget, syncMic, afterStart) {
     const light = $el('span', { class: 'dictate-light', 'data-state': 'idle', 'aria-hidden': 'true' });
     light.hidden = true;
     button.appendChild(light);
@@ -3708,6 +3720,7 @@ function _mountDictation(button, getWidget, afterStart) {
         onState: st => {
             for (const l of [light, rowLight]) l.dataset.state = st.on ? st.state : 'idle';
             light.hidden = !st.on;
+            syncMic();
             const text = st.on ? st.label + ' · ' + (st.detail || DICTATE_STATE_TEXT[st.state]) : 'Off';
             status.textContent = text;
             light.title = 'Dictation: ' + text;

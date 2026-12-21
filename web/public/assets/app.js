@@ -18,12 +18,13 @@
 
 import { Bridge, INPUT_KIND } from '/assets/bridge.js?v=19';
 import { AudioFX } from '/assets/audiofx.js?v=18';
-import { mountSidebar, setSidebarHidden } from '/assets/widgets.js?v=vms-20261220b';
+import { mountSidebar, setSidebarHidden } from '/assets/widgets.js?v=inline-web-20261220';
 import { t as tr, getLang, setLang, applyStatic, LANGS } from '/assets/i18n.js?v=35';
-import { getSettings, onSettings, openSettingsModal, saveSettings, iso2ToFlagEmoji } from '/assets/settings.js?v=web-20261102';
+import { getSettings, onSettings, openSettingsModal, saveSettings, iso2ToFlagEmoji } from '/assets/settings.js?v=inline-web-20261220';
 import { PERF, ptime, pstream, prender } from '/assets/perf.js?v=2';
 import { pickFolder } from '/assets/folderPicker.js?v=1';
-import { installBrowserWorkspace } from '/assets/browserWorkspace.js?v=browser-workspace-20261220';
+import { openNewTabChooser, paintThemeAction, wireMoreMenu } from '/assets/desktopControls.js?v=inline-web-20261220';
+import { workspace } from '/assets/browserWorkspace.js?v=inline-web-20261220';
 import { mountContextPanel } from '/assets/contextPanel.js?v=artifacts-20261115';
 import { resolveTheme, xtermTheme, applyThemeAttr, onSystemThemeChange } from '/assets/theme.js?v=web-20261102';
 import { sessionMetadata, modelBadge } from '/m/sessionMetadata.js';
@@ -1608,6 +1609,7 @@ class Shell {
         this._adoptNewTabIds = null;
         this.tabsEl = $('#tabs');
         this.termsEl = $('#terms');
+        workspace(this);   // Restore tab labels for this backend without loading any pages.
         this.sidebarEl = $('#sidebar');
         this._lastStdoutCue = new Map(); // tabId → performance.now() of last stdout cue
         this._prevConnState = null;
@@ -1745,9 +1747,8 @@ class Shell {
 
         $('#new-tab').addEventListener('click', () => {
             this.audio.play('panels');
-            this._openNewTabChooser();
+            openNewTabChooser(el, kind => this._newTabPick(kind));
         });
-        installBrowserWorkspace(this);
 
         const bcastBtn = $('#broadcast');
         if (bcastBtn) bcastBtn.addEventListener('click', () => { this.audio.play('panels'); this._openBroadcast(); });
@@ -1981,47 +1982,7 @@ class Shell {
             actionsToggle.addEventListener('click', () => this._toggleActions());
         }
 
-        // "More" overflow submenu — holds the secondary actions (download,
-        // mute, speak, monitor, time machine) so the bar stays uncluttered.
-        // The items keep their own ids/handlers (wired above); this only opens
-        // and closes the popover and dismisses it on outside-click / Escape.
-        const moreBtn = $('#toggle-more');
-        const moreMenu = $('#more-menu');
-        if (moreBtn && moreMenu) {
-            const onDocClick = (e) => {
-                if (moreMenu.contains(e.target) || moreBtn.contains(e.target)) return;
-                closeMore();
-            };
-            const onKey = (e) => { if (e.key === 'Escape') { closeMore(); moreBtn.focus(); } };
-            const closeMore = () => {
-                moreMenu.hidden = true;
-                moreBtn.setAttribute('aria-expanded', 'false');
-                document.removeEventListener('click', onDocClick, true);
-                document.removeEventListener('keydown', onKey, true);
-            };
-            const openMore = () => {
-                // Drop the menu under ⋯ itself: it sits in the cluster, not at its edge.
-                const host = moreBtn.offsetParent;
-                if (host) moreMenu.style.right = Math.max(0, Math.round(
-                    host.getBoundingClientRect().right - moreBtn.getBoundingClientRect().right)) + 'px';
-                moreMenu.hidden = false;
-                moreBtn.setAttribute('aria-expanded', 'true');
-                document.addEventListener('click', onDocClick, true);
-                document.addEventListener('keydown', onKey, true);
-            };
-            moreBtn.addEventListener('click', (e) => {
-                e.stopPropagation();
-                if (moreMenu.hidden) { this.audio.play('panels'); openMore(); }
-                else closeMore();
-            });
-            // Picking an action runs its own handler, then the menu dismisses.
-            // The Panel layout row is only a frame: its three maps are the targets.
-            moreMenu.addEventListener('click', (e) => {
-                const item = e.target.closest('.more-item');
-                if (!item || (item.classList.contains('mi-layout') && !e.target.closest('.mi-layout-opt'))) return;
-                setTimeout(closeMore, 0);
-            });
-        }
+        wireMoreMenu(this.audio);
 
         // Panel layout (⋯ MORE → Panel layout, Ctrl/Cmd+Shift+\ cycles):
         // standard (sidebar left, panel right), swapped (panel left, sidebar
@@ -2110,9 +2071,9 @@ class Shell {
             openMacControl(url);
         });
 
-        // Theme toggle (toolbar): flip between dark and light. The full set
+        // Theme toggle (More): flip between dark and light. The full set
         // (Auto/Dark/Light/Dim) lives in Settings; this is the quick switch.
-        // Camera (toolbar): photo → the active terminal (see _openCamera).
+        // Camera (More): photo → the active terminal (see _openCamera).
         const camBtn = $('#toggle-camera');
         if (camBtn) camBtn.addEventListener('click', () => this._openCamera());
 
@@ -2180,7 +2141,7 @@ class Shell {
         // flipping to Always) is the moment autofocus starts to apply: hand the
         // active terminal the caret, unless something else already holds it.
         onAutoFocusChange(allowed => {
-            if (!allowed || this.viewMode !== 'tabs') return;
+            if (!allowed || this.viewMode !== 'tabs' || this._browserWorkspace.visible) return;
             const a = document.activeElement;
             if (a && a !== document.body) return;
             const rt = this.tabs.get(this.activeId);
@@ -2393,7 +2354,7 @@ class Shell {
             const target = keepLocal ? this.activeId
                 : (activeId && tabs.some(t => t.id === activeId) && !this._isTabArchived(activeId)) ? activeId
                 : (this._displayOrder()[0] ?? tabs[0].id);
-            this._activate(target);
+            this._activate(target, { background: true });
             // Tell the PTY what width we actually ended up at. _activate's
             // fitNow goes through the debounced _onResize (60ms) — good for
             // drag bursts but too slow here: the first prompt the server
@@ -2473,7 +2434,7 @@ class Shell {
             // Fresh page / reload: restore the last-viewed tab.
             this._adoptNewTabIds = null;
             const initial = serverActiveValid && !this._isTabArchived(activeId) ? activeId : (this._displayOrder()[0] ?? (tabs[0] ? tabs[0].id : null));
-            if (initial && initial !== this.activeId) this._activate(initial);
+            if (initial && initial !== this.activeId) this._activate(initial, { background: true });
         } else if (this._adoptNewTabIds && serverActiveValid && !this._adoptNewTabIds.has(activeId)) {
             // This device created/restored a tab and this is its new id — focus it.
             this._adoptNewTabIds = null;
@@ -2482,14 +2443,8 @@ class Shell {
             // The tab we were viewing disappeared from the snapshot (closed,
             // possibly by another device): fall back locally to the first tab.
             const fallback = this._displayOrder()[0] ?? (tabs[0] ? tabs[0].id : null);
-            if (fallback) this._activate(fallback); else this.activeId = null;
+            if (fallback) this._activate(fallback, { background: true }); else this.activeId = null;
         }
-        // Otherwise keep the user's current local active tab untouched.
-        const tabsEl = $('#status-tabs');
-        const tabsKey = tabs.length === 1 ? 'status.tabs_one' : 'status.tabs_other';
-        tabsEl.textContent = tr(tabsKey, { n: tabs.length });
-        tabsEl.setAttribute('data-i18n', tabsKey);
-        tabsEl.setAttribute('data-i18n-vars', JSON.stringify({ n: tabs.length }));
         this._updateDeviceCount(connectedDevices);
         // Run the full agent-status scan once, on the first snapshot, so
         // colors are right on initial load. Later snapshots fire on every
@@ -2662,7 +2617,7 @@ class Shell {
         this._orgLastOut.delete(id);
         if (this.activeId === id) {
             const next = this._displayOrder()[0] ?? this.order[0];
-            if (next) this._activate(next); else this.activeId = null;
+            if (next) this._activate(next, { background: true }); else this.activeId = null;
         }
     }
 
@@ -2671,6 +2626,7 @@ class Shell {
     // left in a terminal that is now hidden is let go, or the next keys would
     // land in a tab nobody can see.
     _focusTerm(rt) {
+        if (this._browserWorkspace?.visible) return;
         if (!rt || maybeFocus(rt)) return;
         const a = document.activeElement;
         if (a && a.closest && a.closest('.xterm') && !rt.container.contains(a)) {
@@ -2678,7 +2634,11 @@ class Shell {
         }
     }
 
-    _activate(id) {
+    // Web tabs share navigation, never the numeric session ids used by the daemon.
+    _activate(id, { background = false } = {}) {
+        const web = this._browserWorkspace;
+        if (typeof id === 'string' && id.startsWith('web-')) { web?.select(id); return; }
+        if (!background) web?.hide(false);
         const switching = this.activeId !== id && this.activeId != null;
         const prevId = this.activeId;
         const sameTab = this.activeId === id;
@@ -2694,7 +2654,7 @@ class Shell {
             this._renderChat();
             this._renderChatStatus();
             this._updateChatBtn();
-            maybeFocus(this._chatInput);
+            if (!web?.visible) maybeFocus(this._chatInput);
             if (switching) this.audio.play('panels');
             return;
         }
@@ -2752,7 +2712,9 @@ class Shell {
         // _setStatus, so including it here would rebuild all N tab buttons on
         // every working↔done flip. Only structural changes (set/title/active)
         // bust the row cache.
-        const signature = tabs.map(t => `${t.id}:${t.title || ''}:${this._agentKind.get(t.id) || ''}:${this._agentModel.get(t.id) || ''}:${this._agentEffort.get(t.id) || ''}`).join('|') + '#' + (this.activeId || 0) + '#' + this._org.sort;
+        const web = this._browserWorkspace;
+        const selected = web.selectedId ?? this.activeId;
+        const signature = tabs.map(t => `${t.id}:${t.title || ''}:${this._agentKind.get(t.id) || ''}:${this._agentModel.get(t.id) || ''}:${this._agentEffort.get(t.id) || ''}`).join('|') + '#' + (selected || 0) + '#' + this._org.sort + '#' + all.length + '#' + web.revision;
         if (signature === this._tabsUISig) return;
         // Rebuilding the row is the biggest single task this page runs: every
         // tab button torn down and rebuilt, twenty-two of them. That is fine
@@ -2767,6 +2729,12 @@ class Shell {
         }
         this._tabsUIDeferred = false;
         this._tabsUISig = signature;
+        const count = all.length + web.pages.length;
+        const tabsEl = $('#status-tabs');
+        const tabsKey = count === 1 ? 'status.tabs_one' : 'status.tabs_other';
+        tabsEl.textContent = tr(tabsKey, { n: count });
+        tabsEl.setAttribute('data-i18n', tabsKey);
+        tabsEl.setAttribute('data-i18n-vars', JSON.stringify({ n: count }));
         if (this._tabMgr) this._renderTabManager();
         // replaceChildren destroys the old tab buttons, which resets the
         // tab row's scrollLeft to 0. Snapshot + restore so that a status
@@ -2807,7 +2775,7 @@ class Shell {
                 this._requestCloseTab(t.id);
             }});
             const root = el('button', {
-                class: 'tab' + (t.id === this.activeId ? ' active' : ''),
+                class: 'tab' + (t.id === selected ? ' active' : ''),
                 title: this._tabTooltip(t.id, t.title),
                 'data-agent': this._displayAgent(t.id),
                 'data-tab-id': String(t.id),
@@ -2821,16 +2789,16 @@ class Shell {
             this._attachTabDrag(root, t.id);
             this._attachTabLongPress(root, t.id);
             return root;
-        }));
+        }), ...web.tabNodes());
         this.tabsEl.scrollLeft = savedScrollLeft;
         // Only pull the active tab into view when the active *id* actually
         // changed — scrolling on every status/title re-render is what was
         // snapping the row left. We compare against the last id we scrolled
         // for, not this.activeId, because activeId can stay the same across
         // many _syncTabsUI calls.
-        if (this.activeId != null && this._lastScrolledActiveId !== this.activeId) {
-            this._lastScrolledActiveId = this.activeId;
-            const activeNode = this.tabsEl.querySelector(`[data-tab-id="${CSS.escape(String(this.activeId))}"]`);
+        if (selected != null && this._lastScrolledActiveId !== selected) {
+            this._lastScrolledActiveId = selected;
+            const activeNode = this.tabsEl.querySelector('.tab.active');
             if (activeNode && typeof activeNode.scrollIntoView === 'function') {
                 try { activeNode.scrollIntoView({ inline: 'nearest', block: 'nearest', behavior: 'auto' }); } catch (_) {}
             }
@@ -2937,7 +2905,7 @@ class Shell {
             const shown = this._displayOrder();
             const i = shown.indexOf(id);
             const next = shown[i + 1] ?? shown[i - 1];
-            if (next != null) this._activate(next);
+            if (next != null) this._activate(next, { background: true });
         }
         setArchived(this._org, this._orgKey(), { id, cwd: this._tabCwd.get(id) || '', title: rt.title || '' }, on);
         saveTabOrg(this._orgStorage(), this._org);
@@ -3021,7 +2989,13 @@ class Shell {
             const rt = this.tabs.get(id);
             return { id, title: (rt && rt.title) || tr('tab.default', { id }), cwd: this._tabCwd.get(id) || '' };
         };
+        const web = this._browserWorkspace;
+        const selected = web.selectedId ?? this.activeId;
         const shown = this._displayOrder().map(info).filter(t => tabMatches(q, t));
+        for (const page of web.pages) {
+            const item = { id: page.id, title: page.title, extra: 'Web', web: true };
+            if (tabMatches(q, item)) shown.push(item);
+        }
         const arch = this._archivedTabIds()
             .sort((a, b) => archivedAt(this._org, key, b) - archivedAt(this._org, key, a))
             .map(info);
@@ -3031,21 +3005,21 @@ class Shell {
         const archOpen = q.trim() ? true : (m.archOpen ?? (arch.length <= 5 || shown.length === 0));
         m.rows = [];
         const row = (t, archived) => {
-            const used = lastUsed(this._org, key, t.id);
+            const used = t.web ? 0 : lastUsed(this._org, key, t.id);
             const open = el('button', {
                 type: 'button', class: 'tabmgr-open',
                 title: (archived ? 'Restore and switch to this tab' : 'Switch to this tab') + (t.cwd ? '\n' + t.cwd : ''),
                 onclick: () => this._tabMgrPick(t.id, archived),
             }, [
                 el('span', { class: 'tabmgr-title' }, this._tabMgrMark(t.title, q)),
-                el('span', { class: 'tabmgr-time', title: used ? 'Last used' : null, text: agoText(used) }),
+                el('span', { class: 'tabmgr-time', title: used ? 'Last used' : null, text: t.web ? 'Web' : agoText(used) }),
                 t.cwd ? el('span', { class: 'tabmgr-cwd' }, this._tabMgrMark(this._shortCwd(t.cwd), q)) : null,
             ]);
             const act = (label, title, fn) => el('button', { type: 'button', class: 'tabmgr-act', title, text: label, onclick: fn });
             const node = el('div', {
-                class: 'tabmgr-row' + (archived ? ' archived' : '') + (t.id === this.activeId ? ' current' : ''),
-                'data-agent': this._displayAgent(t.id),
-            }, archived ? [
+                class: 'tabmgr-row' + (archived ? ' archived' : '') + (t.id === selected ? ' current' : ''),
+                'data-agent': t.web ? null : this._displayAgent(t.id),
+            }, t.web ? [open] : archived ? [
                 open,
                 act('Open', 'Restore this tab and switch to it', () => this._tabMgrPick(t.id, true)),
                 act('Restore', 'Put this tab back on the strip', () => { this._setTabArchived(t.id, false); m.input.focus(); }),
@@ -4372,7 +4346,7 @@ class Shell {
     // Given a pointer X, return { beforeId } where beforeId is the id of the
     // tab the dragged tab should be inserted before, or -1 to append.
     _dropTarget(clientX) {
-        const nodes = Array.from(this.tabsEl.querySelectorAll('.tab'));
+        const nodes = Array.from(this.tabsEl.querySelectorAll('.tab[data-tab-id]'));
         for (const n of nodes) {
             const r = n.getBoundingClientRect();
             if (clientX < r.left + r.width / 2) {
@@ -4499,7 +4473,7 @@ class Shell {
         // tab is the one on screen — anything else (backgrounded window, another
         // tab open, tiles grid) means the user could miss it, so notify.
         const focused = (typeof document.hasFocus === 'function') ? document.hasFocus() : !document.hidden;
-        const lookingRightAtIt = focused && this.activeId === id && this.viewMode !== 'tiles';
+        const lookingRightAtIt = focused && !this._browserWorkspace?.visible && this.activeId === id && this.viewMode !== 'tiles';
         if (!lookingRightAtIt) this._osNotify(msg, id);
         if (status === 'attention' || status === 'error') this._showStatusToast(msg, id);
     }
@@ -5082,7 +5056,8 @@ class Shell {
             onClose: () => {
                 if (btn) btn.setAttribute('aria-expanded', 'false');
                 const rt = this.tabs.get(this.activeId);
-                if (rt && this.viewMode === 'tabs') rt.focus();
+                if (this._browserWorkspace.visible) $('#toggle-more')?.focus();
+                else if (rt && this.viewMode === 'tabs') this._focusTerm(rt);
             },
         });
     }
@@ -5179,7 +5154,7 @@ class Shell {
         // conversation. Works while the terminal has focus, which is where you
         // are when you want it, and does not collide with xterm's own
         // Shift+PageUp scrolling.
-        if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+        if (!this._browserWorkspace.visible && (e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
             const rt = this.tabs.get(this.activeId);
             if (rt) {
                 e.preventDefault();
@@ -5188,7 +5163,7 @@ class Shell {
             }
         }
         // Escape in tiles overlay → back to grid
-        if (e.key === 'Escape' && this.viewMode === 'tiles' && this._tileOverlayId != null) {
+        if (!this._browserWorkspace.visible && e.key === 'Escape' && this.viewMode === 'tiles' && this._tileOverlayId != null) {
             e.preventDefault();
             this._closeTileTerminal();
             return;
@@ -5197,11 +5172,12 @@ class Shell {
         const inInput = focused && (focused.tagName === 'INPUT' || focused.tagName === 'TEXTAREA' || focused.tagName === 'SELECT' || focused.isContentEditable);
         const inTerm  = focused && focused.closest('.xterm');
         // Arrows and digits walk the strip as shown: archived tabs skipped, sort applied.
-        const shown = (!inInput && !inTerm) ? this._displayOrder() : [];
+        const web = this._browserWorkspace;
+        const shown = (!inInput && !inTerm) ? [...this._displayOrder(), ...web.pages.map(p => p.id)] : [];
         if (shown.length > 1) {
             if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
                 e.preventDefault();
-                const idx = shown.indexOf(this.activeId);
+                const idx = shown.indexOf(web.selectedId ?? this.activeId);
                 const next = e.key === 'ArrowLeft'
                     ? shown[(idx - 1 + shown.length) % shown.length]
                     : shown[(idx + 1) % shown.length];
@@ -5231,7 +5207,8 @@ class Shell {
         }
         if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'w') {
             e.preventDefault();
-            if (this.activeId != null) this._requestCloseTab(this.activeId);
+            if (web.visible) web.close(web.selectedId);
+            else if (this.activeId != null) this._requestCloseTab(this.activeId);
         }
         if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'z') {
             e.preventDefault();
@@ -5270,13 +5247,7 @@ class Shell {
         for (const rt of this.tabs.values()) {
             try { if (rt.term) rt.term.options.theme = xt; } catch (_) {}
         }
-        const tb = $('#toggle-theme');
-        if (tb) {
-            const dark = resolved === 'dark';
-            tb.dataset.icon = dark ? '☀' : '☾';   // show what a click switches TO
-            tb.setAttribute('aria-pressed', dark ? 'false' : 'true');
-            tb.title = dark ? 'Switch to light theme' : 'Switch to dark theme';
-        }
+        paintThemeAction(resolved);
         return resolved;
     }
 
@@ -5448,7 +5419,7 @@ class Shell {
         });
         const badge = sw.querySelector('#view-chat .chat-badge');
         if (badge) {
-            const n = (active === 'chat') ? 0 : (this._chatUnread || 0);
+            const n = (active === 'chat' && !this._browserWorkspace?.visible) ? 0 : (this._chatUnread || 0);
             badge.textContent = n > 99 ? '99+' : String(n);
             badge.hidden = !n;
         }
@@ -5474,6 +5445,7 @@ class Shell {
     _updateViewBtn()    { this._syncViewSwitch(); }
 
     _applyViewMode() {
+        this._browserWorkspace?.hide();
         const shell = $('#shell');
         // Leaving the monitor → stop its stream + poll before switching away.
         if (this.viewMode !== 'monitor') this._teardownMonitor();
@@ -5676,7 +5648,7 @@ class Shell {
             title: `Open localhost:${p.port} (${p.process}) in the preview`,
             text: `:${p.port} — ${p.process}`,
             onclick: async () => {
-                try { const wp = await import('/assets/previewPanel.js?v=browser-workspace-20261220'); wp.openPreviewModal(this, String(p.port)); }
+                try { const wp = await import('/assets/previewPanel.js?v=inline-web-20261220'); wp.openPreviewModal(this, String(p.port)); }
                 catch (err) { console.warn('[monitor] preview open failed', err); }
             },
         })));
@@ -5887,7 +5859,7 @@ class Shell {
         const tab = (d.tab != null) ? d.tab : this.activeId;
         if (tab == null) return;
         this._pushChat(tab, { from: 'agent', full: String(text), t: Date.now() });
-        if (this.viewMode === 'chat' && tab === this.activeId) {
+        if (!this._browserWorkspace?.visible && this.viewMode === 'chat' && tab === this.activeId) {
             this._renderChat();
         } else {
             this._chatUnread++;
@@ -7543,7 +7515,7 @@ class Shell {
                 title: `Open localhost:${p.port} (${p.process}) in the preview`,
                 text: `:${p.port} — ${p.process}`,
                 onclick: async () => {
-                    try { const wp = await import('/assets/previewPanel.js?v=browser-workspace-20261220'); wp.openPreviewModal(this, String(p.port)); }
+                    try { const wp = await import('/assets/previewPanel.js?v=inline-web-20261220'); wp.openPreviewModal(this, String(p.port)); }
                     catch (err) { console.warn('[manager] preview open failed', err); }
                 } }))
             : [el('div', { class: 'mgrv-empty', text: 'No open localhost ports.' })];
@@ -7714,32 +7686,6 @@ class Shell {
         // Rebuild the tiles, then restore the fleet summary above them.
         this._tilesGridEl.replaceChildren(fragment);
         this._renderFleetBar();
-    }
-
-    // New-tab chooser: every "+" asks what to open — a Terminal (shell tab), a
-    // Localhost port, or a persistent web companion beside the terminal.
-    _openNewTabChooser() {
-        const backdrop = el('div', { class: 'soa-modal-backdrop' });
-        const card = el('div', { class: 'soa-modal soa-newtab' });
-        const close = () => { backdrop.remove(); document.removeEventListener('keydown', onKey); };
-        const onKey = (e) => { if (e.key === 'Escape') { e.preventDefault(); close(); } };
-        const opt = (kind, icon, title, sub) => el('button', {
-            class: 'newtab-opt', type: 'button',
-            onclick: () => { close(); this._newTabPick(kind); },
-        }, [
-            el('span', { class: 'nt-ico', text: icon }),
-            el('span', { class: 'nt-txt' }, [el('b', { text: title }), el('i', { text: sub })]),
-        ]);
-        card.append(
-            el('div', { class: 'newtab-title', text: 'OPEN NEW…' }),
-            opt('terminal', '❯_', 'Terminal', 'A shell in a new tab'),
-            opt('localhost', '◉', 'Localhost', 'Preview a local port (e.g. 5555)'),
-            opt('webpage', '⊕', 'Web workspace', 'Saved pages and agent chats beside your terminal'),
-        );
-        backdrop.appendChild(card);
-        backdrop.addEventListener('click', (e) => { if (e.target === backdrop) close(); });
-        document.addEventListener('keydown', onKey);
-        document.body.appendChild(backdrop);
     }
 
     // Broadcast a command/keystroke to EVERY terminal at once. Built for fleet
@@ -7986,10 +7932,7 @@ class Shell {
             target = String(raw).trim().replace(/[^\d]/g, '');
             if (!/^\d{1,5}$/.test(target)) return;
         }
-        try {
-            const wp = await import('/assets/previewPanel.js?v=browser-workspace-20261220');
-            wp.openPreviewModal(this, target);
-        } catch (err) { console.warn('[preview] open failed', err); }
+        this._browserWorkspace.show(target);
     }
 
     // Read the last `n` non-blank lines from a tab's terminal buffer, so the
@@ -8712,7 +8655,7 @@ async function _doBoot() {
     // naming only the top-level file. Without the guard that error killed
     // boot dead with no retry and no way to pair a backend.
     try {
-        await import('/assets/app-wc.js?v=vms-20261220b');
+        await import('/assets/app-wc.js?v=inline-web-20261220');
     } catch (err) {
         console.error('[soa-web] sandbox module graph failed to load', err);
         // Name the actual failing resource(s) — the error string won't.
@@ -9023,7 +8966,7 @@ function renderMobileWelcome() {
         const v = document.querySelector('.mwel'); if (v) v.remove();
         if (boot) boot.classList.remove('hidden');
         const bs = $('#boot-status'); if (bs) bs.textContent = tr('boot.opening');
-        import('/assets/app-wc.js?v=vms-20261220b').catch((err) => renderSandboxFailure(err));
+        import('/assets/app-wc.js?v=inline-web-20261220').catch((err) => renderSandboxFailure(err));
     });
 
     // Language switcher — flips the page and re-renders the welcome in place.

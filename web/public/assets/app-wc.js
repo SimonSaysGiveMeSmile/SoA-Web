@@ -16,8 +16,11 @@
 
 import { AudioFX } from '/assets/audiofx.js?v=18';
 import { t as tr, getLang, setLang, applyStatic, LANGS } from '/assets/i18n.js?v=35';
-import { mountSandboxSidebar } from '/assets/widgets.js?v=vms-20261220b';
-import { getSettings, onSettings, openSettingsModal } from '/assets/settings.js?v=web-20261102';
+import { mountSandboxSidebar } from '/assets/widgets.js?v=inline-web-20261220';
+import { openNewTabChooser, paintThemeAction, wireMoreMenu } from '/assets/desktopControls.js?v=inline-web-20261220';
+import { workspace } from '/assets/browserWorkspace.js?v=inline-web-20261220';
+import { applyThemeAttr, resolveTheme, xtermTheme } from '/assets/theme.js?v=web-20261102';
+import { getSettings, onSettings, openSettingsModal, saveSettings } from '/assets/settings.js?v=inline-web-20261220';
 import { maybeFocus } from '/m/focusPolicy.js?v=web-20261102';
 // The WebContainer API is vendored into /assets/vendor (was esm.sh, but a
 // cross-origin static import makes the whole module graph — and therefore
@@ -42,17 +45,6 @@ const el = (tag, props = {}, children = []) => {
     return n;
 };
 
-const TRON_THEME = {
-    foreground: '#aacfd1', background: '#05080d',
-    cursor: '#aacfd1', cursorAccent: '#aacfd1',
-    selectionBackground: 'rgba(170,207,209,0.3)',
-    black: '#000000', red: '#ff5555', green: '#50fa7b', yellow: '#f1fa8c',
-    blue: '#6272a4', magenta: '#ff79c6', cyan: '#8be9fd', white: '#f8f8f2',
-    brightBlack: '#262828', brightRed: '#ff6e6e', brightGreen: '#69ff94',
-    brightYellow: '#ffffa5', brightBlue: '#7b93bd', brightMagenta: '#ff92df',
-    brightCyan: '#a4ffff', brightWhite: '#ffffff',
-};
-
 class WCTab {
     constructor(id, title, { container, proc }) {
         this.id = id;
@@ -63,7 +55,7 @@ class WCTab {
         const s = getSettings();
         this.term = new Terminal({
             fontFamily: 'Fira Mono, ui-monospace, Menlo, Consolas, monospace',
-            fontSize: s.termFontSize, theme: TRON_THEME, cursorBlink: s.cursorBlink,
+            fontSize: s.termFontSize, theme: xtermTheme(resolveTheme(s.theme)), cursorBlink: s.cursorBlink,
             scrollback: 5000, convertEol: false,
         });
         this.fit = new FitAddon.FitAddon();
@@ -122,12 +114,30 @@ class WCShell {
         this.nextId = 1;
         this.tabsEl = $('#tabs');
         this.termsEl = $('#terms');
+        this.viewMode = 'tabs';
+        workspace(this);
         this._wireTopbar();
         this._wireWindow();
     }
 
     _wireTopbar() {
-        $('#new-tab').addEventListener('click', () => { this.audio.play('granted'); this.newTab(); });
+        $('#new-tab').addEventListener('click', () => {
+            this.audio.play('panels');
+            openNewTabChooser(el, kind => {
+                if (kind === 'terminal') this.newTab();
+                else this._browserWorkspace.show();
+            }, { local: false });
+        });
+        // No paired daemon in this sandbox. Only offer actions available here.
+        for (const row of document.querySelectorAll('#more-menu .more-item')) {
+            if (!['release-link', 'toggle-audio', 'toggle-voice', 'toggle-theme', 'reload-app'].includes(row.id)) row.hidden = true;
+        }
+        wireMoreMenu(this.audio);
+        $('#reload-app').addEventListener('click', () => location.reload());
+        paintThemeAction(applyThemeAttr(getSettings().theme));
+        $('#toggle-theme').addEventListener('click', () => {
+            saveSettings({ theme: resolveTheme(getSettings().theme) === 'dark' ? 'light' : 'dark' });
+        });
         const audioBtn = $('#toggle-audio');
         const initialAudio = getSettings().audio;
         audioBtn.dataset.state = initialAudio ? 'on' : 'off';
@@ -286,7 +296,8 @@ class WCShell {
             if (mod && e.shiftKey && e.key === 'T') { e.preventDefault(); this.newTab(); }
             if (mod && e.shiftKey && e.key === 'W') {
                 e.preventDefault();
-                if (this.activeId != null) this.closeTab(this.activeId);
+                if (this._browserWorkspace.visible) this._browserWorkspace.close(this._browserWorkspace.selectedId);
+                else if (this.activeId != null) this.closeTab(this.activeId);
             }
             if (mod && e.shiftKey && (e.key === 'S' || e.key === 's')) {
                 e.preventDefault();
@@ -306,7 +317,12 @@ class WCShell {
     }
 
     _applySettings(s) {
-        for (const tab of this.tabs.values()) tab.applySettings(s);
+        const resolved = applyThemeAttr(s.theme);
+        paintThemeAction(resolved);
+        for (const tab of this.tabs.values()) {
+            tab.applySettings(s);
+            tab.term.options.theme = xtermTheme(resolved);
+        }
         this._fitActive();
         if (this.audio) {
             if (typeof this.audio.setEnabled === 'function') this.audio.setEnabled(!!s.audio);
@@ -320,15 +336,14 @@ class WCShell {
         }
     }
 
-    async newTab() {
+    async newTab(background = false) {
         const id = this.nextId++;
         const cols = 120, rows = 32;
         const proc = await this.wc.spawn('jsh', [], { terminal: { cols, rows } });
         const tab = new WCTab(id, `jsh ${id}`, { container: this.termsEl, proc });
         this.tabs.set(id, tab);
         this.order.push(id);
-        this._renderTabs();
-        this._activate(id);
+        this._activate(id, background);
     }
 
     closeTab(id) {
@@ -339,28 +354,32 @@ class WCShell {
         this.order = this.order.filter(x => x !== id);
         if (this.activeId === id) {
             const next = this.order[this.order.length - 1];
-            if (next) this._activate(next); else this.activeId = null;
+            if (next) this._activate(next, true); else this.activeId = null;
         }
-        this._renderTabs();
-        if (!this.tabs.size) this.newTab();
+        this._syncTabsUI();
+        if (!this.tabs.size) this.newTab(true);
     }
 
-    _activate(id) {
-        if (this.activeId === id) return;
+    _activate(id, background = false) {
+        if (this.activeId === id && !this._browserWorkspace.visible) return;
+        if (!background) this._browserWorkspace.hide(false);
         this.activeId = id;
         for (const [tid, tab] of this.tabs) {
             tab.container.classList.toggle('active', tid === id);
         }
         const tab = this.tabs.get(id);
         if (tab) { maybeFocus(tab); requestAnimationFrame(() => tab.fitNow()); }
-        this._renderTabs();
+        this._syncTabsUI();
     }
 
-    _renderTabs() {
+    _focusTerm(tab) { maybeFocus(tab); }
+
+    _syncTabsUI() {
+        const web = this._browserWorkspace;
         this.tabsEl.replaceChildren(...this.order.map(id => {
             const tab = this.tabs.get(id);
             return el('div', {
-                class: 'tab' + (id === this.activeId ? ' active' : ''),
+                class: 'tab' + (!web.visible && id === this.activeId ? ' active' : ''),
                 onclick: (e) => {
                     if (e.target.classList.contains('x')) return;
                     this._activate(id);
@@ -373,8 +392,9 @@ class WCShell {
                     onclick: (e) => { e.stopPropagation(); this.closeTab(id); },
                 }),
             ]);
-        }));
-        const n = this.tabs.size;
+        }), ...web.tabNodes());
+        this.tabsEl.querySelector('.tab.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        const n = this.tabs.size + web.pages.length;
         const tabsEl = $('#status-tabs');
         const tabsKey = n === 1 ? 'status.tabs_one' : 'status.tabs_other';
         tabsEl.textContent = tr(tabsKey, { n });
@@ -437,6 +457,7 @@ async function main() {
 
         const s0 = getSettings();
         const audio = new AudioFX({ enabled: s0.audio, volume: s0.audioVolume, feedbackEnabled: !s0.disableFeedbackAudio });
+        CFG._sandbox = true;
         const shell = new WCShell(wc, { audio });
         await shell.newTab();
 

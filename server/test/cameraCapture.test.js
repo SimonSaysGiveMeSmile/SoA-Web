@@ -72,14 +72,17 @@ test('cameraConstraints prefers the requested facing camera, then any camera', a
     assert.deepEqual(cameraConstraints('user')[0].video.facingMode, { ideal: 'user' });
 });
 
-test('the top bar carries the camera button and app.js reuses the paste-image path', () => {
+test('More owns camera, voice and theme while + remains available with the tray collapsed', () => {
     const html = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
     const app = fs.readFileSync(path.join(root, 'assets/app.js'), 'utf8');
-    // In the always-visible part of the bar (not the collapsing tray).
-    const actions = html.slice(html.indexOf('id="topbar-actions"'));
-    const tray = actions.slice(0, actions.indexOf('id="more-menu"'));
-    assert.ok(actions.includes('id="toggle-camera"'));
-    assert.ok(!tray.includes('id="toggle-camera"'));
+    const actions = html.slice(html.indexOf('id="topbar-actions"'), html.indexOf('id="user-chip"'));
+    const menu = actions.slice(actions.indexOf('id="more-menu"'), actions.indexOf('id="toggle-more"'));
+    for (const id of ['toggle-camera', 'toggle-voice', 'toggle-theme']) {
+        assert.match(menu, new RegExp(`id="${id}"[^>]+role="menuitem"`));
+        assert.equal(actions.split(`id="${id}"`).length, 2);
+    }
+    assert.ok(actions.slice(0, actions.indexOf('id="actions-tray"')).includes('id="new-tab"'));
+    assert.ok(!actions.includes('id="toggle-web"'));
     // Lazily loaded on first click, with a cache-busted URL.
     assert.match(app, /import\('\/assets\/cameraCapture\.js\?v=[\w-]+'\)/);
     // Send goes through the same upload + bracketed paste as a pasted image.

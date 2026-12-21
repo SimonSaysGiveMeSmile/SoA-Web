@@ -2,25 +2,19 @@
    Colours come from the theme tokens so the MINIMAL/accent themes re-tint it
    for free; every var() carries a fallback for the sandbox preview. */
 
-/* Mic button: an icon-only 30px square in the always-visible part of the
-   top bar, sized like the theme / more buttons beside it. Green while the
-   mic is listening, with the capsule filled so the state survives without
-   colour. The id + :root keep both states over the design packs' button
-   rules, whose :is() list carries an id (.brand #toggle-sidebar). */
-.topbar-actions .voice-toggle {
-    position: relative;
-    flex: 0 0 auto;
-    width: 30px;
-    height: 30px;
-    padding: 0;
-    justify-content: center;
-    box-sizing: border-box;
-    letter-spacing: 0;
+/* The More button keeps microphone activity visible even with the menu closed.
+   The opposite corner is reserved for the What's new marker. */
+#toggle-more { position: relative; }
+#toggle-more[data-mic] .mic-indicator {
+    position: absolute; top: 3px; left: 3px;
+    width: 7px; height: 7px; border-radius: 50%;
+    background: var(--soa-green, #5dbd5a);
+    box-shadow: 0 0 0 1.5px var(--soa-bg);
+    pointer-events: none;
 }
-.voice-toggle svg { flex: 0 0 auto; display: block; }
 .voice-toggle-label { display: none; }
 .voice-toggle-capsule { transition: fill .12s ease; }
-:root .topbar-actions #toggle-voice[data-state="on"] {
+:root #more-menu #toggle-voice[data-state="on"] {
     color: var(--soa-green, #5dbd5a);
     border-color: currentColor;
 }

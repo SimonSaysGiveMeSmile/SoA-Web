@@ -1,7 +1,6 @@
-/** Persistent web companions for the desktop terminal. No daemon state. */
+/** Device-local web tabs. Only the strip is shared with terminal sessions. */
 import { maybeFocus } from '/m/focusPolicy.js?v=web-20261102';
 
-const VERSION = 'browser-workspace-20261220';
 const LIMIT = 16;
 export const AGENT_SITES = [
     { title: 'ChatGPT', url: 'https://chatgpt.com/', hosts: ['chatgpt.com', 'chat.openai.com'] },
@@ -77,148 +76,185 @@ export class BrowserWorkspace {
     constructor(app) {
         this.app = app;
         this.cfg = window.__SOA_WEB__ || {};
-        this.key = storageKey(this.cfg);
+        this.key = this.cfg._sandbox ? 'soa_web_pages:v1:sandbox' : storageKey(this.cfg);
         this.pages = [];
         this.views = new Map();
         this.windows = new Map();
         this.active = null;
         this.visible = false;
+        this.revision = 0;
         try {
             const saved = JSON.parse(localStorage.getItem(this.key));
             for (const row of (Array.isArray(saved?.pages) ? saved.pages : []).slice(0, LIMIT)) {
                 try {
                     const target = savedTarget(row.target);
+                    const info = resolveTarget(target);
+                    if (this.cfg._sandbox && info.local) continue;
                     const id = /^web-[a-z\d-]{8,80}$/i.test(row.id) ? row.id : this.newId();
-                    if (!this.pages.some(page => page.target === target || page.id === id)) this.pages.push({ id, target });
+                    if (!this.pages.some(page => page.target === target || page.id === id)) this.pages.push({ id, target, title: info.title });
                 } catch (_) { /* Skip malformed or obsolete bookmarks. */ }
             }
             this.active = this.pages[saved?.activeIndex || 0]?.id || null;
-            this.expanded = !!saved?.expanded;
         } catch (_) {}
     }
     newId() { return 'web-' + (globalThis.crypto?.randomUUID?.() || Math.random().toString(36).slice(2)); }
+    get selectedId() { return this.visible ? this.active : null; }
+    get current() { return this.pages.find(page => page.id === this.active); }
     save() {
         try {
+            const pages = this.pages.filter(page => page.target);
             localStorage.setItem(this.key, JSON.stringify({
-                pages: this.pages.map(page => ({ id: page.id, target: savedTarget(page.target) })),
-                activeIndex: Math.max(0, this.pages.findIndex(page => page.id === this.active)), expanded: !!this.expanded,
+                pages: pages.map(page => ({ id: page.id, target: savedTarget(page.target) })),
+                activeIndex: Math.max(0, pages.indexOf(this.current)),
             }));
         } catch (_) { /* Storage limits must not interrupt a live page. */ }
     }
     button(text, title, click) { return el('button', { class: 'bw-btn', type: 'button', text, title, 'aria-label': title, onclick: click }); }
+    tabNodes() {
+        return this.pages.map(({ id, title }) => {
+            const selected = this.selectedId === id;
+            const open = el('button', { type: 'button', class: 'bw-select', 'aria-label': title,
+                'aria-pressed': String(selected), onclick: () => this.select(id) }, [
+                el('span', { class: 'bw-globe', 'aria-hidden': 'true' }),
+                el('span', { class: 'tab-main' }, [el('span', { class: 'tab-label', text: title })]),
+            ]);
+            const close = el('button', { type: 'button', class: 'x', text: '×',
+                'aria-label': `Close ${title} web tab`, onclick: () => this.close(id) });
+            return el('div', { class: 'tab bw-tab' + (selected ? ' active' : ''), 'data-web-id': id,
+                title: `Web · ${title}`, onclick: e => { if (e.target === e.currentTarget) this.select(id); },
+                onauxclick: e => { if (e.button === 1) this.close(id); } }, [open, close]);
+        });
+    }
     mount() {
         if (this.panel) return;
-        if (!document.getElementById('browser-workspace-css')) document.head.append(el('link', {
-            id: 'browser-workspace-css', rel: 'stylesheet', href: `/assets/browserWorkspace.css?v=${VERSION}`,
-        }));
-        const terms = this.app.termsEl || document.getElementById('terms');
-        this.host = el('div', { class: 'bw-work-area' });
-        terms.before(this.host);
-        this.host.append(terms);
-        this.panel = el('section', { id: 'browser-workspace', class: 'bw-panel', 'aria-label': 'Web workspace', hidden: '' });
-        this.tabs = el('div', { class: 'bw-tabs', role: 'tablist', 'aria-label': 'Saved web pages' });
-        this.sizeButton = this.button('⤢', 'Expand web workspace', () => this.expand());
-        const header = el('div', { class: 'bw-head' }, [el('span', { class: 'bw-caption', text: 'WEB' }), this.tabs,
-            this.button('+', 'New web page', () => { this.address.value = ''; maybeFocus(this.address); }),
-            this.sizeButton, this.button('×', 'Hide web workspace', () => this.hide())]);
-        this.address = el('input', { class: 'bw-address', type: 'text', placeholder: 'URL or localhost:port',
-            'aria-label': 'Web address', autocomplete: 'off', spellcheck: 'false' });
+        this.panel = el('section', { id: 'browser-workspace', class: 'bw-panel', 'aria-label': 'Web page', hidden: '' });
+        this.address = el('input', { class: 'bw-address', type: 'text',
+            placeholder: this.cfg._sandbox ? 'Web address' : 'Web address or localhost:port',
+            'aria-label': 'Web address', autocomplete: 'off', spellcheck: 'false',
+            oninput: () => { this.current.draft = this.address.value; } });
+        this.reloadButton = this.button('↻', 'Reload active web page', () => this.reload());
+        this.windowButton = this.button('↗', 'Open or focus browser window', () => this.openWindow());
         const form = el('form', { class: 'bw-navigation', onsubmit: event => {
-            event.preventDefault(); this.add(this.address.value);
-        } }, [this.address, el('button', { class: 'bw-btn', type: 'submit', text: 'Go' }),
-            this.button('↻', 'Reload active web page', () => this.reload()),
-            this.button('↗', 'Open or focus browser window', () => this.openWindow())]);
+            event.preventDefault(); this.navigate(this.address.value);
+        } }, [this.reloadButton, this.address, el('button', { class: 'bw-btn', type: 'submit', text: 'Go' }), this.windowButton]);
         this.status = el('div', { class: 'bw-status', role: 'status', 'aria-live': 'polite', hidden: '' });
         this.body = el('div', { class: 'bw-body' });
-        this.empty = el('div', { class: 'bw-empty' }, [el('strong', { text: 'Your web workspace' }),
-            el('span', { text: 'Keep pages beside your terminal.' }),
-            el('div', { class: 'bw-agents' }, AGENT_SITES.map(site => this.button(site.title, `Add ${site.title}`, () => {
-                if (this.add(site.url)) this.openWindow();
+        this.empty = el('div', { class: 'bw-empty' }, [el('strong', { text: 'Open a web page' }),
+            el('div', { class: 'bw-agents' }, AGENT_SITES.map(site => this.button(site.title + ' ↗', `Open ${site.title}`, () => {
+                if (this.navigate(site.url)) this.openWindow();
             }))) ]);
         this.body.append(this.empty);
-        this.panel.append(header, form, this.status, this.body);
-        this.host.append(this.panel);
+        this.panel.append(form, this.status, this.body);
+        // Same grid cell, separate DOM trees. Never reparent a running terminal or iframe.
+        this.app.termsEl.after(this.panel);
         this.panel.addEventListener('keydown', event => {
+            if ((event.ctrlKey || event.metaKey) && event.shiftKey) return;
             event.stopPropagation();
-            if (event.key === 'Escape' && !event.defaultPrevented) { event.preventDefault(); this.hide(); }
+            if (event.key === 'Escape' && event.target === this.address) {
+                delete this.current.draft;
+                this.address.value = this.current.target;
+                this.message();
+                this.address.blur();
+            }
         });
     }
     message(text = '') { this.status.textContent = text; this.status.hidden = !text; }
-    show(target) {
-        this.mount(); this.visible = true; this.panel.hidden = false;
-        this.host.classList.add('bw-open');
-        this.host.classList.toggle('bw-expanded', !!this.expanded);
-        this.syncButton();
-        if (target) this.add(target); else this.render();
+    show(raw = '') {
+        let info;
+        try { if (raw) info = resolveTarget(raw); }
+        catch (error) { this.show(); this.message(error.message); return; }
+        const target = info?.target || '';
+        let page = this.pages.find(p => p.target === target);
+        if (!page && this.pages.length >= LIMIT) {
+            this.select(this.active || this.pages[0].id);
+            this.message(`Close a web tab before adding another (${LIMIT} open).`);
+            return;
+        }
+        if (!page) {
+            page = { id: this.newId(), target, title: info?.title || 'New web tab' };
+            this.pages.push(page);
+            this.revision++;
+        }
+        this.select(page.id);
     }
-    hide() {
-        this.visible = false;
-        if (this.panel) this.panel.hidden = true;
-        this.host?.classList.remove('bw-open', 'bw-expanded');
-        this.syncButton();
-        const terminal = this.app.tabs?.get(this.app.activeId);
-        if (terminal) this.app._focusTerm?.(terminal);
-    }
-    syncButton() { document.getElementById('toggle-web')?.setAttribute('aria-expanded', String(this.visible)); }
-    expand() {
-        this.expanded = !this.expanded;
-        this.host.classList.toggle('bw-expanded', this.expanded);
-        this.sizeButton.textContent = this.expanded ? '◧' : '⤢';
-        const title = this.expanded ? 'Show terminal beside web page' : 'Expand web workspace';
-        this.sizeButton.title = title;
-        this.sizeButton.setAttribute('aria-label', title);
+    select(id) {
+        const page = this.pages.find(p => p.id === id);
+        if (!page) return;
+        this.mount();
+        this.active = id;
+        this.visible = true;
+        this.app.termsEl.inert = true;
+        this.panel.hidden = false;
+        this.message();
         this.save();
+        this.render();
+        this.app._syncTabsUI();
+        if (!page.target) maybeFocus(this.address);
     }
-    add(raw) {
+    hide(sync = true) {
+        if (!this.visible) return;
+        this.visible = false;
+        this.panel.hidden = true;
+        this.app.termsEl.inert = false;
+        if (sync) this.app._syncTabsUI();
+    }
+    navigate(raw) {
         let info;
         try { info = resolveTarget(raw); } catch (error) { this.message(error.message); return false; }
-        const existing = this.pages.find(page => page.target === info.target);
-        if (!existing && this.pages.length >= LIMIT) { this.message(`Close a web tab before adding another (${LIMIT} open).`); return false; }
-        const page = existing || { id: this.newId(), target: info.target };
-        if (!existing) this.pages.push(page);
-        this.active = page.id;
-        this.message(); this.save(); this.render();
+        if (info.local && this.cfg._sandbox) { this.message('Connect to a computer to preview a local port.'); return false; }
+        const page = this.current;
+        delete page.draft;
+        const existing = this.pages.find(p => p.target === info.target);
+        if (existing && existing !== page) {
+            this.select(existing.id);
+            if (!page.target) this.close(page.id);
+            return true;
+        }
+        if (page.target !== info.target) {
+            this.dispose(page.id);
+            delete page.windowName;
+            page.target = info.target;
+            page.title = info.title;
+            this.revision++;
+        }
+        this.select(page.id);
         return true;
+    }
+    dispose(id) {
+        const view = this.views.get(id);
+        if (view) { view.abort.abort(); view.node.remove(); this.views.delete(id); }
+        this.windows.delete(id);
     }
     close(id) {
         const index = this.pages.findIndex(page => page.id === id);
         if (index < 0) return;
         this.pages.splice(index, 1);
-        const view = this.views.get(id);
-        if (view) { view.abort.abort(); view.node.remove(); this.views.delete(id); }
-        if (this.active === id) this.active = this.pages[Math.min(index, this.pages.length - 1)]?.id || null;
-        this.save(); this.render();
+        this.dispose(id);
+        this.revision++;
+        if (this.active === id) {
+            this.active = this.pages[Math.min(index, this.pages.length - 1)]?.id || null;
+            if (this.visible && this.active) { this.select(this.active); return; }
+            if (this.visible) {
+                this.hide(false);
+                if (this.app.viewMode === 'chat') this.app._enterChat();
+                else if (this.app.viewMode === 'tabs') this.app._focusTerm(this.app.tabs.get(this.app.activeId));
+            }
+        }
+        this.save();
+        this.app._syncTabsUI();
     }
     render() {
-        this.mount();
-        this.tabs.replaceChildren(...this.pages.map(page => {
-            const info = resolveTarget(page.target);
-            return el('div', { class: 'bw-tab-group' }, [el('button', {
-                class: 'bw-tab', type: 'button', role: 'tab', text: info.title,
-                'aria-selected': String(page.id === this.active), 'aria-controls': page.id,
-                tabindex: page.id === this.active ? '0' : '-1', title: page.target,
-                onclick: () => { this.active = page.id; this.message(); this.save(); this.render(); },
-                onkeydown: event => {
-                    const index = this.pages.indexOf(page);
-                    const next = event.key === 'ArrowRight' ? (index + 1) % this.pages.length
-                        : event.key === 'ArrowLeft' ? (index + this.pages.length - 1) % this.pages.length : -1;
-                    if (next < 0) return;
-                    event.preventDefault(); this.active = this.pages[next].id; this.save(); this.render();
-                    this.tabs.querySelector('[aria-selected="true"]')?.focus();
-                },
-            }), this.button('×', `Close ${info.title} web tab`, () => this.close(page.id))]);
-        }));
-        const page = this.pages.find(page => page.id === this.active);
-        this.empty.hidden = !!page;
+        const page = this.current;
+        this.address.value = page.draft ?? page.target;
+        this.empty.hidden = !!page.target;
+        this.windowButton.disabled = !page.target;
         for (const [id, view] of this.views) view.node.hidden = id !== this.active;
-        if (!page) { this.address.value = ''; return; }
-        this.address.value = page.target;
-        if (!this.views.has(page.id)) this.createView(page);
-        this.views.get(page.id).node.hidden = false;
+        if (page.target && !this.views.has(page.id)) this.createView(page);
+        this.reloadButton.disabled = !page.target || !!this.views.get(page.id)?.info.external;
     }
     createView(page) {
         const info = resolveTarget(page.target);
-        const node = el('div', { class: 'bw-page', id: page.id, role: 'tabpanel', 'aria-label': info.title });
+        const node = el('div', { class: 'bw-page', id: page.id, role: 'region', 'aria-label': info.title });
         const view = { node, info, abort: new AbortController() };
         this.views.set(page.id, view); this.body.append(node);
         if (info.external) {
@@ -257,23 +293,22 @@ export class BrowserWorkspace {
         };
         load();
     }
-    reload(page = this.pages.find(row => row.id === this.active)) {
-        if (!page) return;
+    reload(page = this.current) {
+        if (!page?.target) return;
         const view = this.views.get(page.id);
         if (view?.info.external) { this.openWindow(page); return; }
         view?.abort.abort(); view?.node.remove(); this.views.delete(page.id); this.render();
     }
-    openWindow(page = this.pages.find(row => row.id === this.active)) {
-        if (!page) return;
+    openWindow(page = this.current) {
+        if (!page?.target) return;
         const info = resolveTarget(page.target);
         const src = info.local ? previewUrl(info.path, this.cfg) : info.target;
         try {
             let handle = this.windows.get(page.id);
             if (handle && !handle.closed) { handle.focus(); return; }
-            handle = window.open('', `soa-${page.id}`);
+            handle = window.open('', page.windowName ||= `soa-${this.newId()}`);
             if (!handle) { this.message('Allow pop-ups for SoA, then try again.'); return; }
-            // A named window can survive a dashboard reload. Cross-origin access
-            // throws for that existing window; focus it without resetting a chat.
+            // A previously opened cross-origin window may only allow focus.
             let blank = false;
             try { blank = handle.location.href === 'about:blank'; } catch (_) {}
             handle.opener = null;
@@ -285,10 +320,4 @@ export class BrowserWorkspace {
 export function workspace(app) {
     if (!app._browserWorkspace) app._browserWorkspace = new BrowserWorkspace(app);
     return app._browserWorkspace;
-}
-export function installBrowserWorkspace(app) {
-    document.getElementById('toggle-web')?.addEventListener('click', () => {
-        const panel = workspace(app);
-        if (panel.visible) panel.hide(); else panel.show();
-    });
 }
