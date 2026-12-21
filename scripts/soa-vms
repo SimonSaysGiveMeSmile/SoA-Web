@@ -34,12 +34,24 @@
  *     POST /api/vms/<id>/action           {action: logs|restart, unit}; answers
  *                                         within ~8 s, else {pending, job}
  *     GET  /api/jobs/<job>                that action's outcome, once done
- *     GET  /api/vms/<id>/pair[?qr=1]      the VM's own public link + pairing
- *                                         token (from its vmdash GET /api/pair),
- *                                         the "only this VM" dashboard and phone
- *                                         links built from them, and (qr=1) an
- *                                         SVG QR of the phone link. Asked for on
- *                                         demand only; the token is never logged.
+ *     POST /api/vms/<id>/pair             {qr?: bool} the VM's TAILNET link
+ *                                         (tailscale serve, https://<vm>.<tailnet>.ts.net)
+ *                                         + pairing token (from its vmdash GET
+ *                                         /api/pair), the "only this VM"
+ *                                         dashboard and phone links built from
+ *                                         them, and (qr) an SVG QR of the phone
+ *                                         link. LOCAL DESKTOP ONLY: refused
+ *                                         (403 LOCAL_ONLY) when the request
+ *                                         carries a tunnel's forwarding headers
+ *                                         or its Origin/Referer is not loopback.
+ *                                         Asked for on demand only; the token is
+ *                                         never logged.
+ *
+ * Tailnet-only rule: a VM is never reachable from the internet. A link the VM
+ * reports is accepted only when its host is `<name>.<tailnet>.ts.net` or a
+ * Tailscale IP (100.64.0.0/10, fd7a:115c:a1e0::/48) and points at the same VM;
+ * a quick tunnel, ngrok, a door or any public host is refused (BAD_PAIR), so a
+ * public URL can never reach the QR, the dashboard link or the phone.
  */
 'use strict';
 
@@ -97,12 +109,24 @@ const ID_RE = /^[a-z0-9-]{1,40}$/;
 // it ends up in a URL the browser opens and in a QR code.
 const TOKEN_RE = /^[A-Za-z0-9_-]{16,128}$/;
 
-// → the https origin of a VM's public link, or null. Only https (a pairing
-// token never rides plain http over the internet), no userinfo, path dropped.
-function cleanPublicUrl(u) {
+// `<machine>.<tailnet>.ts.net`: exactly the shape MagicDNS hands out (tailscale
+// serve's certificate is for that name). SOA_VMS_TAILNET_SUFFIX (e.g.
+// "tailc845ea.ts.net") pins the tailnet when set.
+const TS_NAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.ts\.net$/;
+const TAILNET_SUFFIX = String(process.env.SOA_VMS_TAILNET_SUFFIX || '').trim().toLowerCase().replace(/^\.+|\.+$/g, '');
+
+// → the https origin of a VM's TAILNET link, or null. Only https, no userinfo,
+// path dropped, and the host must be a MagicDNS name or a Tailscale IP: a
+// quick tunnel / ngrok / any public host is never accepted (the VM must not be
+// reachable from the internet, so nothing here may point a phone at it).
+function cleanTailnetUrl(u) {
     if (typeof u !== 'string' || !u || u.length > 2048) return null;
     let x; try { x = new URL(u); } catch (_) { return null; }
     if (x.protocol !== 'https:' || x.username || x.password || !x.hostname) return null;
+    const host = x.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (net.isIP(host)) return isTailscaleIp(host) ? x.origin : null;
+    if (!TS_NAME_RE.test(host)) return null;
+    if (TAILNET_SUFFIX && !host.endsWith('.' + TAILNET_SUFFIX)) return null;
     return x.origin;
 }
 
@@ -346,12 +370,14 @@ function summarize(vm, st) {
     };
 }
 
-// Only the SoA fields the panel uses. publicUrl / passwordSet come from newer
-// agents (absent on older ones); a non-https link is dropped, never shown.
+// Only the SoA fields the panel uses. tailnetUrl / funnel / passwordSet come
+// from newer agents (absent on older ones); a link that is not on the tailnet
+// is dropped, never shown. A legacy `publicUrl` is ignored outright.
 function soaView(s) {
     if (!s || typeof s !== 'object') return null;
     const out = { ping: s.ping === true ? true : s.ping === false ? false : null, tabs: Number.isInteger(s.tabs) ? s.tabs : null };
-    if (s.publicUrl !== undefined) out.publicUrl = cleanPublicUrl(s.publicUrl);
+    if (s.tailnetUrl !== undefined) out.tailnetUrl = cleanTailnetUrl(s.tailnetUrl);
+    if (typeof s.funnel === 'boolean') out.funnel = s.funnel;
     if (typeof s.passwordSet === 'boolean') out.passwordSet = s.passwordSet;
     return out;
 }
@@ -420,9 +446,57 @@ async function qrSvg(text) {
     } catch (_) { return null; }
 }
 
+// ── local desktop gate ──────────────────────────────────────────────────
+// The VM's pairing link + token (and its QR) are shown ONLY on this Mac's own
+// screen. Over the public tunnel the request reaches the daemon through
+// cloudflared/ngrok/a door, which add forwarding headers, and the browser
+// sends the tunnel's Origin (which a page cannot forge); the daemon's /preview
+// proxy passes both through unchanged. So: no forwarding header at all, and an
+// Origin (always sent on a POST) / Referer that is loopback.
+// SOA_VMS_LOCAL_ORIGINS (comma list of exact origins) adds e.g. a dashboard
+// served from https://www.s0a.app on this Mac; off by default.
+const FORWARD_HEADERS = ['x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto', 'x-real-ip', 'forwarded',
+    'cf-connecting-ip', 'cf-ray', 'cf-ipcountry', 'cf-visitor', 'true-client-ip', 'x-client-ip'];
+const LOCAL_ORIGINS = new Set(String(process.env.SOA_VMS_LOCAL_ORIGINS || '').split(',').map(s => s.trim()).filter(Boolean));
+function loopbackUrl(v) {
+    let u; try { u = new URL(v); } catch (_) { return false; }
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+    if (LOCAL_ORIGINS.has(u.origin)) return true;
+    const h = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    return h === 'localhost' || h === '::1' || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h);
+}
+function forwarded(req) { return FORWARD_HEADERS.some(h => req.headers[h] !== undefined); }
+// strict: the Origin must be present (a POST always carries one).
+function localDesktop(req, strict) {
+    if (forwarded(req)) return false;
+    const o = req.headers.origin, r = req.headers.referer;
+    if (o !== undefined ? !loopbackUrl(o) : strict) return false;
+    if (r !== undefined && r !== '' && !loopbackUrl(r)) return false;
+    return true;
+}
+
+// The tailnet link must lead to the VM it came from: an IP literal must be the
+// VM's own address; a MagicDNS name, when it resolves here, must resolve to it.
+// (A name this Mac cannot resolve is still tailnet-only: ts.net machine names
+// resolve only through MagicDNS, and Funnel is refused by vmdash.)
+async function sameVm(vm, origin) {
+    if (ALLOW_HOSTS.has(vm.host)) return;                 // tests / explicit opt-in
+    const target = await resolveTarget(vm.host);
+    const host = new URL(origin).hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    let addrs;
+    if (net.isIP(host)) addrs = [host];
+    else {
+        try { addrs = (await dns.lookup(host, { all: true })).map(a => a.address); } catch (_) { return; }
+    }
+    const norm = a => a.toLowerCase();
+    if (!addrs.map(norm).includes(norm(target))) throw new ApiError('BAD_PAIR', `the VM's link (${host}) does not point at this VM`, 502);
+}
+
 // ── handlers ────────────────────────────────────────────────────────────
 const handlers = [
-    ['GET', /^\/api\/health$/, () => ({ ok: true, version: VERSION, port: server.address().port })],
+    // `local` is advisory (a same-origin GET has no Origin): it lets the panel
+    // skip asking for a QR off this Mac. The hard gate is on POST /pair.
+    ['GET', /^\/api\/health$/, (m, body, url, req) => ({ ok: true, version: VERSION, port: server.address().port, local: localDesktop(req, false) })],
     ['GET', /^\/api\/vms$/, () => listVms()],
     ['GET', /^\/api\/vms\/([^/]+)$/, async (m) => {
         const vm = findVm(m[1]);
@@ -439,7 +513,11 @@ const handlers = [
             },
         };
     }],
-    ['GET', /^\/api\/vms\/([^/]+)\/pair$/, async (m, body, url) => {
+    ['POST', /^\/api\/vms\/([^/]+)\/pair$/, async (m, body, url, req) => {
+        if (!localDesktop(req, true)) {
+            log('pair', m[1], 'refused: not the local desktop');
+            throw new ApiError('LOCAL_ONLY', 'VM VIEW works only on this Mac\'s own screen', 403);
+        }
         const vm = findVm(m[1]);
         let p;
         try { p = await agentRequest(vm, 'GET', '/api/pair', null, FETCH_TIMEOUT_MS); } catch (e) {
@@ -454,13 +532,14 @@ const handlers = [
             : typeof p.passwordSet === 'boolean' ? p.passwordSet
             : typeof p.password === 'boolean' ? p.password
             : p.password && typeof p.password === 'object' ? !!p.password.enabled : null;
-        const base = { ok: true, vm: publicVm(vm), state, passwordSet };
+        const base = { ok: true, vm: publicVm(vm), state, passwordSet, funnel: p.funnel === true };
         if (p.ok === false || p.url == null || p.url === '') {
             const why = typeof p.error === 'string' ? p.error.slice(0, 200) : null;
             return Object.assign(base, { url: null, reason: why });
         }
-        const pub = cleanPublicUrl(p.url);
-        if (!pub) throw new ApiError('BAD_PAIR', 'the VM reported a public link that is not https', 502);
+        const pub = cleanTailnetUrl(p.url);
+        if (!pub) throw new ApiError('BAD_PAIR', 'the VM reported a link that is not on your tailnet (expected https://<name>.<tailnet>.ts.net)', 502);
+        await sameVm(vm, pub);
         // vmdash reports token: null when its daemon has no primary session.
         if (p.token == null) return Object.assign(base, { url: pub, reason: 'the VM\'s SoA daemon has no session to share yet (open its dashboard once)' });
         if (typeof p.token !== 'string' || !TOKEN_RE.test(p.token)) throw new ApiError('BAD_PAIR', 'the VM reported a malformed pairing token', 502);
@@ -473,7 +552,7 @@ const handlers = [
         dash.searchParams.set('t', p.token);
         const phone = `${pub}/m/#t=${encodeURIComponent(p.token)}`;
         const out = Object.assign(base, { url: pub, token: p.token, dashUrl: dash.toString(), phoneUrl: phone });
-        if (url.searchParams.get('qr') === '1') out.qr = await qrSvg(phone);
+        if (body && body.qr === true) out.qr = await qrSvg(phone);
         log('pair', vm.id, 'link served', state || '');
         return out;
     }],
@@ -610,7 +689,7 @@ const server = http.createServer({ requestTimeout: 30000, headersTimeout: 15000 
     }
     try {
         const body = req.method === 'POST' ? await readBody(req) : null;
-        send(res, 200, await hit[2](m, body, url));
+        send(res, 200, await hit[2](m, body, url, req));
     } catch (e) {
         if (e instanceof ApiError) return send(res, e.status, { ok: false, error: e.message, code: e.code });
         log('error', req.method, url.pathname, e && e.message);

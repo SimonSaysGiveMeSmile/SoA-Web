@@ -79,10 +79,13 @@
 /* iOS zooms the page when a field under 16px takes focus. */
 @media (pointer: coarse) { .vm-in { font-size: 16px; } }
 
-/* VM VIEW / PHONE: the VM on its own (dashboard, terminal) and a phone QR.
+/* VM VIEW: the VM on its own (dashboard, terminal) and a QR for a phone on
+   your tailnet (tailnet only: never a public link).
    Each option stacks like .vm-foot: the button, then its hint under it. The QR
    and link row reuse MOBILE LINK's .mqr-qr/.mqr-img/.mqr-urls (sidebar.css). */
 .vm-view-b { display: flex; flex-direction: column; gap: 5px; padding: 5px; }
 .vm-view-opt { display: flex; flex-direction: column; gap: 4px; align-items: flex-start; }
+/* MOBILE LINK's tag column is 28px (PUB/LAN); TAILNET needs its own width. */
+.vm-view .mqr-url { grid-template-columns: auto minmax(0, 1fr) auto; }
 .vm-btn:disabled:hover { background: rgba(var(--soa-accent-rgb), .1); }
 .vm-btn.ghost:disabled:hover { background: transparent; }

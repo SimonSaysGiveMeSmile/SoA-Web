@@ -1,13 +1,18 @@
 // Computers this phone can reach: the Mac it is paired with and the cloud VMs
-// that Mac knows about, so a phone whose Mac is off (asleep, lid shut, tunnel
-// gone) can still open the VM's own SoA.
+// it has been paired with, so a phone whose Mac is off (asleep, lid shut,
+// tunnel gone) can still open the VM's own SoA.
 //
-// Stored ONLY in this origin's localStorage ('soa.computers.v1'). VMs are
-// learned while connected: the paired computer's soa-vms service (behind its
-// /preview/6087/ proxy, same pairing gate as the terminal) hands back each
-// reachable VM's own public link + pairing token. A token is only ever used
-// against the backend it belongs to — switching to a VM never carries the
-// Mac's token anywhere, and the token appears in no list UI.
+// Stored ONLY in this origin's localStorage ('soa.computers.v1'). A VM is
+// TAILNET ONLY: it is never reachable from the internet. It is added by
+// scanning the QR in VM VIEW on the Mac's own screen, which opens
+// https://<vm>.<tailnet>.ts.net/m/ (tailscale serve on the VM); recordCurrent
+// keeps that page as a VM. A VM entry whose backend is not a tailnet origin
+// (*.ts.net, 100.64.0.0/10, fd7a:115c:a1e0::/48) is never stored, opened or
+// offered, and one saved by an older build (a public tunnel) is purged on
+// load (purgeComputers). The phone reaches a VM only while it is on the
+// tailnet. A token is only ever used against the backend it belongs to:
+// switching to a VM never carries the Mac's token anywhere, and the token
+// appears in no list UI.
 //
 // The pure helpers (validation, upsert, fallback choice, switch plan) are
 // exported for server/test/computers.test.js; the DOM and fetch parts take
@@ -16,10 +21,8 @@
 export const KEY = 'soa.computers.v1';
 export const MAX = 8;
 export const PING_TIMEOUT_MS = 4000;
-export const LEARN_EVERY_MS = 10 * 60 * 1000;
 const TOKEN_RE = /^[A-Za-z0-9_-]{16,128}$/;
 const ID_RE = /^(mac|vm):[A-Za-z0-9._:-]{1,200}$/;
-const VM_ID_RE = /^[a-z0-9-]{1,40}$/;
 // Page origins every SoA daemon accepts cross-origin (its CORS allowlist), so
 // a page served from one of them can talk to ANY computer in place. A page
 // served from a computer's own tunnel can only talk to that computer.
@@ -43,6 +46,31 @@ export function validOrigin(raw, pageOrigin = '') {
     return null;
 }
 
+// `<machine>.<tailnet>.ts.net`, the shape MagicDNS hands out (and the name
+// tailscale serve's certificate is for).
+const TS_NAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.ts\.net$/;
+
+/**
+ * The origin when `raw` is a TAILNET https origin, else null: https, no
+ * userinfo, and a MagicDNS name or a Tailscale IP (100.64.0.0/10,
+ * fd7a:115c:a1e0::/48). The same rule as soa-vms' cleanTailnetUrl and the
+ * desktop VM panel's isTailnetOrigin.
+ */
+export function isTailnetOrigin(raw) {
+    if (typeof raw !== 'string' || !raw || raw.length > 300) return null;
+    let u;
+    try { u = new URL(raw); } catch (_) { return null; }
+    if (u.protocol !== 'https:' || u.username || u.password || !u.hostname) return null;
+    const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+    if (v4) {
+        const o = v4.slice(1).map(Number);
+        return o.every(n => n <= 255) && o[0] === 100 && o[1] >= 64 && o[1] <= 127 ? u.origin : null;
+    }
+    if (host.includes(':')) return /^fd7a:115c:a1e0:/.test(host) ? u.origin : null;
+    return TS_NAME_RE.test(host) ? u.origin : null;
+}
+
 export function validToken(t) {
     return typeof t === 'string' && TOKEN_RE.test(t);
 }
@@ -61,6 +89,8 @@ export function sanitizeEntry(e, pageOrigin = '') {
     const kind = e.kind === 'vm' ? 'vm' : e.kind === 'mac' ? 'mac' : null;
     const backend = validOrigin(e.backend, pageOrigin);
     if (!kind || !backend) return null;
+    // A VM lives on the tailnet only: never keep a public link to one.
+    if (kind === 'vm' && !isTailnetOrigin(backend)) return null;
     // A token-less entry is a way BACK to a computer whose own origin holds
     // the token (see backEntry); any token that is present must look right.
     if (e.token != null && !validToken(e.token)) return null;
@@ -89,6 +119,21 @@ export function writeComputers(storage, list) {
     try { storage.setItem(KEY, JSON.stringify({ v: 1, list: list.slice(0, MAX) })); } catch (_) { /* private mode */ }
 }
 
+/**
+ * Rewrite the saved list when it holds anything readComputers drops (above
+ * all a VM saved with a public link by an older build), so the dropped
+ * entries and their tokens leave localStorage. → how many were dropped.
+ */
+export function purgeComputers(storage, pageOrigin = '') {
+    let raw;
+    try { raw = JSON.parse(storage.getItem(KEY) || 'null'); } catch (_) { raw = null; }
+    if (!raw || raw.v !== 1 || !Array.isArray(raw.list)) return 0;
+    const kept = readComputers(storage, pageOrigin);
+    const dropped = raw.list.length - kept.length;
+    if (dropped > 0) writeComputers(storage, kept);
+    return Math.max(0, dropped);
+}
+
 const recency = (c) => Math.max(c.lastOkAt || 0, c.learnedAt || 0);
 
 /**
@@ -115,14 +160,16 @@ export function upsertComputer(list, entry, { now = Date.now(), pageOrigin = '',
 
 /**
  * The computer this page is connected to, just now. A computer already known
- * (a VM learned earlier, say) keeps its id, kind and name; anything else is
- * recorded as a Mac named after its host.
+ * keeps its id, kind and name. A new tailnet backend (the page a VM VIEW QR
+ * opened: https://<vm>.<tailnet>.ts.net) is recorded as a VM named after its
+ * first label; anything else as a Mac named after its host.
  */
 export function recordCurrent(list, { backend, token, now = Date.now(), pageOrigin = '' }) {
     const b = validOrigin(backend, pageOrigin);
     if (!b || !validToken(token)) return list.slice();
     const prev = list.find(o => o.backend === b);
-    return upsertComputer(list, prev ? { ...prev, token, lastOkAt: now } : { kind: 'mac', backend: b, token, learnedAt: now, lastOkAt: now },
+    const kind = isTailnetOrigin(b) ? 'vm' : 'mac';
+    return upsertComputer(list, prev ? { ...prev, token, lastOkAt: now } : { kind, backend: b, token, learnedAt: now, lastOkAt: now },
         { now, pageOrigin });
 }
 
@@ -133,14 +180,6 @@ export function forgetComputer(list, id) {
 /** Drop every entry a forgotten saved connection covers (same token or backend). */
 export function forgetLinked(list, { token, backend } = {}) {
     return list.filter(c => !(token && c.token === token) && !(backend && c.backend === backend));
-}
-
-/** A VM learned from soa-vms: `vm` from /api/vms, `pair` from /api/vms/<id>/pair. */
-export function vmEntryFromPair(vm, pair, { now = Date.now(), pageOrigin = '' } = {}) {
-    if (!vm || !VM_ID_RE.test(vm.id || '') || !pair || pair.ok === false) return null;
-    const backend = validOrigin(pair.url, pageOrigin);
-    if (!backend || !validToken(pair.token)) return null;
-    return sanitizeEntry({ id: 'vm:' + vm.id, name: vm.name || vm.id, kind: 'vm', backend, token: pair.token, learnedAt: now, lastOkAt: now }, pageOrigin);
 }
 
 /** The token-less way back to the computer a navigation came FROM. */
@@ -161,8 +200,8 @@ export function rememberBack(storage, from, pageOrigin = '', now = Date.now()) {
 }
 
 /**
- * The best VM to offer when the current link is down: a VM with a token, not
- * the current backend, judged reachable by `reachable(entry)` (a ping result
+ * The best VM to offer when the current link is down: a tailnet VM (sanitized
+ * lists hold no other kind) with a token, not the current backend, judged reachable by `reachable(entry)` (a ping result
  * map or function), most recently seen first.
  */
 export function chooseFallback(list, { current = '', reachable = () => true } = {}) {
@@ -188,6 +227,7 @@ export function fallbackCandidates(list, current = '') {
 export function switchPlan(target, { pageOrigin = '', currentBackend = '', now = Date.now() } = {}) {
     const t = sanitizeEntry(target, pageOrigin);
     if (!t) return null;
+    if (t.kind === 'vm' && !isTailnetOrigin(t.backend)) return null;   // belt and braces: sanitizeEntry already refuses
     const page = String(pageOrigin || '');
     if (t.token && (IN_PLACE_ORIGINS.includes(page) || t.backend === page)) {
         return { mode: 'in-place', record: {
@@ -249,40 +289,6 @@ export async function pingComputer(backend, { fetchImpl = globalThis.fetch, prob
     try { return (await probeImpl(backend, timeoutMs)) ? 'ok' : 'down'; } catch (_) { return 'down'; }
 }
 
-/**
- * Ask the paired computer's soa-vms which VMs it reaches and learn each one's
- * public link. `urlFor(path)` builds an authed /preview/6087 URL. Silent when
- * that computer has no soa-vms (401/404/502 — e.g. the phone is on the VM).
- * Returns the updated list.
- */
-export async function learnVms({ urlFor, fetchImpl = globalThis.fetch, storage, pageOrigin = '', now = Date.now() }) {
-    const get = async (path) => {
-        const url = urlFor(path);
-        if (!url) return null;
-        const ac = new AbortController();
-        const timer = setTimeout(() => ac.abort(), 15000);
-        try {
-            const headers = { 'x-soa-vms': '1' };
-            if (new URL(url).origin !== pageOrigin) headers['ngrok-skip-browser-warning'] = '1';
-            const r = await fetchImpl(url, { cache: 'no-store', credentials: 'include', headers, signal: ac.signal });
-            if (!r.ok) return null;
-            return await r.json().catch(() => null);
-        } catch (_) { return null; }
-        finally { clearTimeout(timer); }
-    };
-    let list = readComputers(storage, pageOrigin);
-    const data = await get('/api/vms');
-    if (!data || !Array.isArray(data.vms)) return list;
-    for (const vm of data.vms.slice(0, 16)) {
-        if (!vm || !VM_ID_RE.test(vm.id || '') || !(vm.status && vm.status.reachable)) continue;
-        const pair = await get('/api/vms/' + vm.id + '/pair');
-        const entry = vmEntryFromPair(vm, pair, { now, pageOrigin });
-        if (entry) list = upsertComputer(list, entry, { now, pageOrigin });
-    }
-    writeComputers(storage, list);
-    return list;
-}
-
 /* ── the sheet ─────────────────────────────────────────────────────── */
 
 function h(tag, props = {}, children = []) {
@@ -329,7 +335,7 @@ export function openComputersSheet({ storage, pageOrigin, currentBackend, onSwit
         const list = readComputers(storage, pageOrigin);
         s.body.replaceChildren();
         if (!list.length) {
-            s.body.append(h('p', { class: 'cmp-empty', text: 'No other computers yet. Connect to your Mac once and the cloud VMs it reaches show up here.' }));
+            s.body.append(h('p', { class: 'cmp-empty', text: 'No other computers yet. To add a cloud VM, open VM VIEW on your Mac and scan its QR with this phone. It works while this phone is on your tailnet.' }));
             return;
         }
         // From a computer's own tunnel origin a switch is a navigation: an

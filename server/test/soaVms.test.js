@@ -465,8 +465,14 @@ test('a logs action is forwarded with x-vmdash and only {unit}', async () => {
     assert.equal(down.json.code, 'DOWN');
 });
 
-// ── VM VIEW / PHONE: the VM's own pairing link, fetched on demand ────────
+// ── VM VIEW: the VM's own TAILNET pairing link, fetched on demand ─────────
+// Tailnet only: a VM is never reachable from the internet, so a link the VM
+// reports is accepted only on *.ts.net / a Tailscale IP, and the link + token
+// are handed out only to this Mac's own screen (POST, loopback Origin, no
+// tunnel forwarding headers).
 const FAKE_TOKEN = 'FAKE_test-token_0123456789abcdef';
+const TS = 'https://soa-vm.tail0000.ts.net';
+const LOCAL = { origin: 'http://127.0.0.1:4010' };
 
 async function startPairAgent() {
     const a = { reply: null, code: 200, seen: [] };
@@ -478,7 +484,7 @@ async function startPairAgent() {
             res.end(b);
         };
         if (req.method === 'GET' && req.url === '/api/status') {
-            return send(200, realisticStatus({ soa: { ping: true, tabs: 2, publicUrl: a.statusUrl, passwordSet: true, secret: 'x' } }));
+            return send(200, realisticStatus({ soa: Object.assign({ ping: true, tabs: 2, passwordSet: true, secret: 'x' }, a.statusSoa || {}) }));
         }
         if (req.method === 'GET' && req.url === '/api/pair' && a.reply) return send(a.code, a.reply);
         send(404, { error: 'not found' });
@@ -488,72 +494,103 @@ async function startPairAgent() {
     return a;
 }
 
-test('pair: serves the VM\'s https link, token, dashboard + phone links and a QR', async (t) => {
+const pair = (url, { body = {}, headers = LOCAL } = {}) => request(svc.port, 'POST', url, { body, headers });
+
+test('pair: serves the VM\'s tailnet link, token, dashboard + phone links and a QR', async (t) => {
     const agent = await startPairAgent();
     t.after(() => agent.srv.close());
     const vm = (await add({ name: 'Pair VM', host: '127.0.0.1', port: agent.port })).json.vm;
     t.after(() => request(svc.port, 'POST', `/api/vms/${vm.id}/remove`));
     const url = `/api/vms/${vm.id}/pair`;
 
-    agent.reply = { ok: true, url: 'https://calm-heron.trycloudflare.com/', token: FAKE_TOKEN, password: true, state: 'online' };
-    const r = await request(svc.port, 'GET', url);
+    // vmdash reports https://<dns>/m/ while tailscale serve is on.
+    agent.reply = { ok: true, scope: 'tailnet', url: TS + '/m/', token: FAKE_TOKEN, password: true, state: 'online', funnel: false };
+    const r = await pair(url);
     assert.equal(r.status, 200);
     assert.equal(r.headers['cache-control'], 'no-store');
-    assert.equal(r.json.url, 'https://calm-heron.trycloudflare.com');
+    assert.equal(r.json.url, TS);
     assert.equal(r.json.token, FAKE_TOKEN);
     assert.equal(r.json.passwordSet, true);
     assert.equal(r.json.state, 'online');
+    assert.equal(r.json.funnel, false);
     const dash = new URL(r.json.dashUrl);
-    assert.equal(dash.origin, 'https://calm-heron.trycloudflare.com');
-    assert.equal(dash.searchParams.get('backend'), 'https://calm-heron.trycloudflare.com');
+    assert.equal(dash.origin, TS);
+    assert.equal(dash.searchParams.get('backend'), TS);
     assert.equal(dash.searchParams.get('t'), FAKE_TOKEN);
-    assert.equal(r.json.phoneUrl, `https://calm-heron.trycloudflare.com/m/#t=${FAKE_TOKEN}`);
-    assert.equal(r.json.qr, undefined);                          // only on ?qr=1
-    const q = await request(svc.port, 'GET', url + '?qr=1');
+    assert.equal(r.json.phoneUrl, `${TS}/m/#t=${FAKE_TOKEN}`);
+    assert.equal(r.json.qr, undefined);                          // only on {qr: true}
+    const q = await pair(url, { body: { qr: true } });
     assert.match(q.json.qr, /^<svg[\s>]/);
     assert.equal(agent.seen.filter(s => s.url === '/api/pair').length, 2);
     assert.ok(!svc.child.logs().includes(FAKE_TOKEN), 'the token is never logged');
 
-    // No public link yet: no token handed out, and the panel can explain why.
-    agent.reply = { ok: true, url: null, token: FAKE_TOKEN, password: false, state: 'idle' };
-    const none = await request(svc.port, 'GET', url);
+    // A Tailscale IP literal is a tailnet link too.
+    agent.reply = { ok: true, url: 'https://100.64.0.1', token: FAKE_TOKEN, password: true, state: 'online' };
+    const ip = await pair(url);
+    assert.equal(ip.status, 200);
+    assert.equal(ip.json.url, 'https://100.64.0.1');
+
+    // Serve off: no link, no token, and the panel can explain why.
+    agent.reply = { ok: true, url: null, token: FAKE_TOKEN, password: false, state: 'no-tailnet-serve', funnel: false };
+    const none = await pair(url);
     assert.equal(none.status, 200);
     assert.equal(none.json.url, null);
     assert.equal(none.json.token, undefined);
     assert.equal(none.json.passwordSet, false);
-    assert.equal(none.json.state, 'idle');
+    assert.equal(none.json.state, 'no-tailnet-serve');
+
+    // Funnel on: vmdash withholds the link; the panel gets the flag to warn.
+    agent.reply = { ok: true, url: null, token: null, password: true, state: 'funnel-on', funnel: true, error: 'Funnel is on' };
+    const fun = await pair(url);
+    assert.equal(fun.status, 200);
+    assert.equal(fun.json.url, null);
+    assert.equal(fun.json.funnel, true);
+    assert.equal(fun.json.state, 'funnel-on');
 });
 
-test('pair: a non-https link or a malformed token is refused', async (t) => {
+test('pair: a public, non-https or look-alike link, or a malformed token, is refused', async (t) => {
     const agent = await startPairAgent();
     t.after(() => agent.srv.close());
     const vm = (await add({ name: 'Bad Pair', host: '127.0.0.1', port: agent.port })).json.vm;
     t.after(() => request(svc.port, 'POST', `/api/vms/${vm.id}/remove`));
     const url = `/api/vms/${vm.id}/pair`;
     const bad = [
-        { url: 'http://calm-heron.trycloudflare.com', token: FAKE_TOKEN },
+        // public links: never on a QR, a button or a phone
+        { url: 'https://calm-heron.trycloudflare.com', token: FAKE_TOKEN },
+        { url: 'https://x.ngrok-free.app', token: FAKE_TOKEN },
+        { url: 'https://soa-vm.ts.net.evil.example', token: FAKE_TOKEN },
+        { url: 'https://soa-vm.tail0000.ts.net.evil.example', token: FAKE_TOKEN },
+        { url: 'https://ts.net', token: FAKE_TOKEN },
+        { url: 'https://evil.ts.net', token: FAKE_TOKEN },         // not <machine>.<tailnet>.ts.net
+        { url: 'https://8.8.8.8', token: FAKE_TOKEN },
+        { url: 'https://100.128.0.1', token: FAKE_TOKEN },        // just past 100.64.0.0/10
+        { url: 'https://[2001:db8::1]', token: FAKE_TOKEN },
+        { url: 'https://www.s0a.app', token: FAKE_TOKEN },
+        // shape
+        { url: 'http://soa-vm.tail0000.ts.net', token: FAKE_TOKEN },
         { url: 'javascript:alert(1)', token: FAKE_TOKEN },
-        { url: 'https://user:pw@calm-heron.trycloudflare.com', token: FAKE_TOKEN },
+        { url: 'https://user:pw@soa-vm.tail0000.ts.net', token: FAKE_TOKEN },
         { url: 'not a url', token: FAKE_TOKEN },
-        { url: 'https://calm-heron.trycloudflare.com', token: 'short' },
-        { url: 'https://calm-heron.trycloudflare.com', token: 'FAKE token with spaces 0123456789' },
-        { url: 'https://calm-heron.trycloudflare.com', token: 'FAKE&t=0123456789abcdef#x' },
-        { url: 'https://calm-heron.trycloudflare.com', token: 'x'.repeat(129) },
-        { url: 'https://calm-heron.trycloudflare.com', token: 12345678901234567 },
-        { url: 'https://calm-heron.trycloudflare.com', token: '' },
+        { url: TS, token: 'short' },
+        { url: TS, token: 'FAKE token with spaces 0123456789' },
+        { url: TS, token: 'FAKE&t=0123456789abcdef#x' },
+        { url: TS, token: 'x'.repeat(129) },
+        { url: TS, token: 12345678901234567 },
+        { url: TS, token: '' },
     ];
     for (const reply of bad) {
         agent.reply = Object.assign({ ok: true, state: 'online' }, reply);
-        const r = await request(svc.port, 'GET', url);
+        const r = await pair(url, { body: { qr: true } });
         assert.equal(r.status, 502, JSON.stringify(reply));
         assert.equal(r.json.code, 'BAD_PAIR', JSON.stringify(reply));
         assert.equal(r.json.token, undefined);
+        assert.equal(r.json.qr, undefined);
     }
     // A link but no session token (vmdash state 'no-session'): the link, no token.
-    agent.reply = { ok: true, url: 'https://calm-heron.trycloudflare.com', token: null, password: false, state: 'no-session' };
-    const nt = await request(svc.port, 'GET', url + '?qr=1');
+    agent.reply = { ok: true, url: TS, token: null, password: false, state: 'no-session' };
+    const nt = await pair(url, { body: { qr: true } });
     assert.equal(nt.status, 200);
-    assert.equal(nt.json.url, 'https://calm-heron.trycloudflare.com');
+    assert.equal(nt.json.url, TS);
     assert.equal(nt.json.token, undefined);
     assert.equal(nt.json.dashUrl, undefined);
     assert.equal(nt.json.qr, undefined);
@@ -561,28 +598,72 @@ test('pair: a non-https link or a malformed token is refused', async (t) => {
     assert.equal(nt.json.passwordSet, null, 'no-session: the password state is unknown, not false');
     // The daemon behind vmdash is down: vmdash answers 502 {ok:false}.
     agent.code = 502; agent.reply = { ok: false, error: 'SoA daemon not answering' };
-    const dd = await request(svc.port, 'GET', url);
+    const dd = await pair(url);
     assert.equal(dd.status, 502);
     assert.equal(dd.json.error, 'SoA daemon not answering');
     agent.code = 200;
     // An agent without /api/pair (older vmdash) says so instead of failing vaguely.
     agent.reply = null;
-    const old = await request(svc.port, 'GET', url);
+    const old = await pair(url);
     assert.equal(old.status, 501);
     assert.equal(old.json.code, 'NO_PAIR');
-    assert.equal((await request(svc.port, 'GET', '/api/vms/nope/pair')).status, 404);
-    assert.equal((await request(svc.port, 'POST', url, { body: {} })).status, 405);
+    assert.equal((await pair('/api/vms/nope/pair')).status, 404);
 });
 
-test('status passes through only the SoA fields the panel uses; publicUrl must be https', async (t) => {
+test('pair: only this Mac\'s own screen gets the link (LOCAL_ONLY); GET is gone', async (t) => {
+    const agent = await startPairAgent();
+    t.after(() => agent.srv.close());
+    const vm = (await add({ name: 'Local Pair', host: '127.0.0.1', port: agent.port })).json.vm;
+    t.after(() => request(svc.port, 'POST', `/api/vms/${vm.id}/remove`));
+    const url = `/api/vms/${vm.id}/pair`;
+    agent.reply = { ok: true, url: TS, token: FAKE_TOKEN, password: true, state: 'online' };
+    const before = agent.seen.length;
+    const tunnel = 'https://bright-otter.trycloudflare.com';      // the Mac's tunnel (tunnel.json): an allowed Origin
+    const refused = [
+        { origin: 'http://127.0.0.1:4010', 'x-forwarded-for': '203.0.113.9' },
+        { origin: 'http://127.0.0.1:4010', 'cf-connecting-ip': '203.0.113.9' },
+        { origin: 'http://127.0.0.1:4010', forwarded: 'for=203.0.113.9' },
+        { origin: 'http://127.0.0.1:4010', 'x-forwarded-host': 'bright-otter.trycloudflare.com' },
+        { origin: 'http://127.0.0.1:4010', 'cf-ray': 'abc' },
+        { origin: tunnel },
+        {},                                                         // no Origin at all
+        { origin: 'http://127.0.0.1:4010', referer: tunnel + '/' },
+    ];
+    for (const headers of refused) {
+        const r = await pair(url, { body: { qr: true }, headers });
+        assert.equal(r.status, 403, JSON.stringify(headers));
+        assert.equal(r.json.code, 'LOCAL_ONLY', JSON.stringify(headers));
+        assert.equal(r.json.token, undefined);
+        assert.equal(r.json.qr, undefined);
+    }
+    assert.equal(agent.seen.length, before, 'a refused request never reaches the VM');
+    // Loopback in any form is this Mac.
+    for (const origin of ['http://localhost:4010', 'http://[::1]:4010', 'http://127.0.0.1:7332']) {
+        const r = await pair(url, { headers: { origin, referer: origin + '/' } });
+        assert.equal(r.status, 200, origin);
+        assert.equal(r.json.token, FAKE_TOKEN);
+    }
+    // The old GET (which any paired device could call, Origin-less) is gone.
+    const g = await request(svc.port, 'GET', url + '?qr=1', { headers: LOCAL });
+    assert.equal(g.status, 405);
+    assert.equal(g.json.token, undefined);
+    // /api/health tells the panel whether to ask at all (advisory).
+    assert.equal((await request(svc.port, 'GET', '/api/health', { headers: { referer: 'http://127.0.0.1:4010/' } })).json.local, true);
+    assert.equal((await request(svc.port, 'GET', '/api/health', { headers: { 'x-forwarded-for': '203.0.113.9' } })).json.local, false);
+    assert.equal((await request(svc.port, 'GET', '/api/health', { headers: { referer: tunnel + '/' } })).json.local, false);
+});
+
+test('status passes through only the SoA fields the panel uses; only a tailnet link survives', async (t) => {
     const agent = await startPairAgent();
     t.after(() => agent.srv.close());
     const vm = (await add({ name: 'Status VM', host: '127.0.0.1', port: agent.port })).json.vm;
     t.after(() => request(svc.port, 'POST', `/api/vms/${vm.id}/remove`));
-    agent.statusUrl = 'https://calm-heron.trycloudflare.com';
+    agent.statusSoa = { tailnetUrl: TS + '/m/', funnel: false, publicUrl: 'https://calm-heron.trycloudflare.com' };
     let r = await request(svc.port, 'GET', `/api/vms/${vm.id}`);
-    assert.deepEqual(r.json.status.soa, { ping: true, tabs: 2, publicUrl: 'https://calm-heron.trycloudflare.com', passwordSet: true });
-    agent.statusUrl = 'http://calm-heron.trycloudflare.com';
+    assert.deepEqual(r.json.status.soa, { ping: true, tabs: 2, tailnetUrl: TS, funnel: false, passwordSet: true });
+    agent.statusSoa = { tailnetUrl: 'https://calm-heron.trycloudflare.com', funnel: true };
     r = await request(svc.port, 'GET', `/api/vms/${vm.id}`);
-    assert.equal(r.json.status.soa.publicUrl, null);
+    assert.equal(r.json.status.soa.tailnetUrl, null);
+    assert.equal(r.json.status.soa.funnel, true);
+    assert.equal(r.json.status.soa.publicUrl, undefined);
 });

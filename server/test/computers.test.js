@@ -10,7 +10,7 @@ const source = fs.readFileSync(path.join(__dirname, '../../web/public/m/computer
 const modulePromise = import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
 
 const MAC = 'https://mac-tunnel.example.test';
-const VM = 'https://vm-tunnel.example.test';
+const VM = 'https://soa-vm.tail0000.ts.net';   // a VM is tailnet only
 const MAC_TOKEN = 'fake_mac_token_0123456789';
 const VM_TOKEN = 'fake-vm-token-abcdefghij';
 
@@ -64,13 +64,13 @@ test('upsertComputer refreshes in place, keeps a known token, and caps the list'
     const c = await modulePromise;
     let list = [];
     list = c.upsertComputer(list, { kind: 'vm', id: 'vm:box', name: 'box', backend: VM, token: VM_TOKEN }, { now: 100 });
-    // The VM's quick tunnel rotated: same id, new backend — one row, not two.
-    list = c.upsertComputer(list, { kind: 'vm', id: 'vm:box', name: 'box', backend: 'https://vm2.example.test', token: VM_TOKEN }, { now: 200 });
+    // The VM was renamed on the tailnet: same id, new backend — one row, not two.
+    list = c.upsertComputer(list, { kind: 'vm', id: 'vm:box', name: 'box', backend: 'https://soa-vm2.tail0000.ts.net', token: VM_TOKEN }, { now: 200 });
     assert.equal(list.length, 1);
-    assert.equal(list[0].backend, 'https://vm2.example.test');
+    assert.equal(list[0].backend, 'https://soa-vm2.tail0000.ts.net');
     assert.equal(list[0].learnedAt, 100);
     // A token-less write never erases the token.
-    list = c.upsertComputer(list, { kind: 'vm', id: 'vm:box', backend: 'https://vm2.example.test' }, { now: 300 });
+    list = c.upsertComputer(list, { kind: 'vm', id: 'vm:box', backend: 'https://soa-vm2.tail0000.ts.net' }, { now: 300 });
     assert.equal(list[0].token, VM_TOKEN);
     for (let i = 0; i < 12; i++)
         list = c.upsertComputer(list, { kind: 'mac', backend: `https://m${i}.example.test`, token: MAC_TOKEN, lastOkAt: 1000 + i }, { now: 1000 + i });
@@ -92,24 +92,13 @@ test('recordCurrent keeps a learned VM a VM; an unknown computer is a Mac', asyn
     assert.equal(c.recordCurrent(list, { backend: MAC, token: 'nope' }).length, 2, 'invalid token: unchanged');
 });
 
-test('vmEntryFromPair needs a valid url AND token', async () => {
-    const c = await modulePromise;
-    const vm = { id: 'soa-vm', name: 'SoA VM', status: { reachable: true } };
-    assert.equal(c.vmEntryFromPair(vm, { ok: true, url: VM, token: 'x' }), null);
-    assert.equal(c.vmEntryFromPair(vm, { ok: true, url: 'http://vm.example.test', token: VM_TOKEN }), null);
-    assert.equal(c.vmEntryFromPair({ id: '../x' }, { ok: true, url: VM, token: VM_TOKEN }), null);
-    assert.equal(c.vmEntryFromPair(vm, { ok: false, url: VM, token: VM_TOKEN }), null);
-    const e = c.vmEntryFromPair(vm, { ok: true, url: VM + '/', token: VM_TOKEN, password: true, state: 'running' }, { now: 7 });
-    assert.deepEqual(e, { id: 'vm:soa-vm', name: 'SoA VM', kind: 'vm', backend: VM, token: VM_TOKEN, learnedAt: 7, lastOkAt: 7 });
-});
-
 test('chooseFallback: a reachable VM with a token, not the current one, most recent first', async () => {
     const c = await modulePromise;
     const list = [
         { id: 'mac:a', kind: 'mac', backend: MAC, token: MAC_TOKEN, lastOkAt: 900 },
-        { id: 'vm:old', kind: 'vm', backend: 'https://old.example.test', token: VM_TOKEN, lastOkAt: 100 },
+        { id: 'vm:old', kind: 'vm', backend: 'https://old-vm.tail0000.ts.net', token: VM_TOKEN, lastOkAt: 100 },
         { id: 'vm:new', kind: 'vm', backend: VM, token: VM_TOKEN, lastOkAt: 500 },
-        { id: 'vm:notoken', kind: 'vm', backend: 'https://nt.example.test', token: null, lastOkAt: 999 },
+        { id: 'vm:notoken', kind: 'vm', backend: 'https://nt-vm.tail0000.ts.net', token: null, lastOkAt: 999 },
     ];
     assert.equal(c.chooseFallback(list, { current: MAC }).id, 'vm:new');
     assert.equal(c.chooseFallback(list, { current: VM }).id, 'vm:old');
@@ -201,36 +190,58 @@ test('forgetLinked drops entries with the forgotten token or backend', async () 
     assert.equal(c.forgetLinked(list, {}).length, 2);
 });
 
-test('learnVms learns reachable VMs with a valid pair; a computer without soa-vms is silent', async () => {
+// ── tailnet only: a VM is never reachable from the internet ──────────────
+test('isTailnetOrigin: https MagicDNS names and Tailscale IPs only', async () => {
+    const c = await modulePromise;
+    assert.equal(c.isTailnetOrigin('https://soa-vm.tailc845ea.ts.net/m/#t=x'), 'https://soa-vm.tailc845ea.ts.net');
+    assert.equal(c.isTailnetOrigin('https://100.120.103.33'), 'https://100.120.103.33');
+    assert.equal(c.isTailnetOrigin('https://100.64.0.1:8443'), 'https://100.64.0.1:8443');
+    assert.equal(c.isTailnetOrigin('https://[fd7a:115c:a1e0::4501:67f6]'), 'https://[fd7a:115c:a1e0::4501:67f6]');
+    for (const bad of [
+        'https://calm-heron.trycloudflare.com', 'https://x.ngrok-free.app', 'https://www.s0a.app',
+        'https://soa-vm.ts.net.evil.example', 'https://soa-vm.tailc845ea.ts.net.evil.example', 'https://evil.ts.net', 'https://ts.net',
+        'http://soa-vm.tailc845ea.ts.net', 'https://user:pw@soa-vm.tailc845ea.ts.net',
+        'https://8.8.8.8', 'https://100.128.0.1', 'https://100.63.255.255', 'https://[2001:db8::1]',
+        'javascript:alert(1)', '', null, 42,
+    ]) assert.equal(c.isTailnetOrigin(bad), null, String(bad));
+});
+
+test('a VM entry off the tailnet is never kept, opened or offered', async () => {
+    const c = await modulePromise;
+    const pub = 'https://calm-heron.trycloudflare.com';
+    assert.equal(c.sanitizeEntry({ kind: 'vm', backend: pub, token: VM_TOKEN }), null);
+    assert.equal(c.sanitizeEntry({ kind: 'vm', backend: 'https://8.8.8.8', token: VM_TOKEN }), null);
+    assert.equal(c.sanitizeEntry({ kind: 'mac', backend: pub, token: MAC_TOKEN }).kind, 'mac', 'a Mac may still use its tunnel');
+    assert.deepEqual(c.upsertComputer([], { kind: 'vm', backend: pub, token: VM_TOKEN }), []);
+    assert.equal(c.switchPlan({ kind: 'vm', backend: pub, token: VM_TOKEN }, { pageOrigin: 'https://www.s0a.app' }), null);
+    assert.equal(c.chooseFallback([{ id: 'vm:pub', kind: 'vm', backend: pub, token: VM_TOKEN, lastOkAt: 9 }].map(e => c.sanitizeEntry(e)).filter(Boolean), { current: MAC }), null);
+});
+
+test('purgeComputers rewrites storage without old public-link VMs (and their tokens)', async () => {
     const c = await modulePromise;
     const s = memStore();
-    const urlFor = p => MAC + '/preview/6087' + p + '?t=' + 'fake_query_token_0123';
-    const calls = [];
-    const reply = (status, body) => ({ ok: status < 400, status, json: async () => body });
-    const fetchImpl = async (url, init) => {
-        calls.push({ url, init });
-        const p = new URL(url).pathname;
-        if (p.endsWith('/api/vms')) return reply(200, { ok: true, vms: [
-            { id: 'soa-vm', name: 'SoA VM', status: { reachable: true } },
-            { id: 'down-vm', name: 'Down', status: { reachable: false } },
-            { id: 'bad-vm', name: 'Bad', status: { reachable: true } },
-        ] });
-        if (p.endsWith('/api/vms/soa-vm/pair')) return reply(200, { ok: true, url: VM, token: VM_TOKEN, password: false, state: 'running' });
-        if (p.endsWith('/api/vms/bad-vm/pair')) return reply(200, { ok: true, url: 'http://plain.example.test', token: VM_TOKEN });
-        return reply(404, {});
-    };
-    const list = await c.learnVms({ urlFor, fetchImpl, storage: s, pageOrigin: 'https://www.s0a.app', now: 9 });
-    assert.deepEqual(list.map(x => x.id), ['vm:soa-vm']);
-    assert.ok(calls.every(x => x.init.headers['x-soa-vms'] === '1'));
-    assert.ok(!calls.some(x => x.url.includes('down-vm')), 'unreachable VMs are not asked for a pair');
-    assert.equal(c.readComputers(s).length, 1);
+    const PUB_TOKEN = 'fake_public_vm_token_0123';
+    s.setItem(c.KEY, JSON.stringify({ v: 1, list: [
+        { id: 'vm:soa-vm', kind: 'vm', name: 'SoA VM', backend: 'https://calm-heron.trycloudflare.com', token: PUB_TOKEN },
+        { kind: 'mac', backend: MAC, token: MAC_TOKEN },
+        { id: 'vm:ts', kind: 'vm', name: 'soa-vm', backend: VM, token: VM_TOKEN },
+    ] }));
+    assert.equal(c.purgeComputers(s), 1);
+    const raw = s.getItem(c.KEY);
+    assert.ok(!raw.includes(PUB_TOKEN), 'the public VM\'s token left localStorage');
+    assert.ok(!raw.includes('trycloudflare'));
+    assert.deepEqual(c.readComputers(s).map(x => x.backend), [MAC, VM]);
+    assert.equal(c.purgeComputers(s), 0, 'nothing more to drop');
+    assert.equal(c.purgeComputers(memStore()), 0, 'empty storage is left alone');
+});
 
-    for (const status of [401, 404, 502]) {
-        const s2 = memStore();
-        const none = await c.learnVms({ urlFor, fetchImpl: async () => reply(status, null), storage: s2, pageOrigin: MAC });
-        assert.deepEqual(none, []);
-        assert.equal(s2.getItem(c.KEY), null, 'nothing written');
-    }
-    const thrown = await c.learnVms({ urlFor, fetchImpl: async () => { throw new TypeError('down'); }, storage: memStore(), pageOrigin: MAC });
-    assert.deepEqual(thrown, []);
+test('recordCurrent: the page a VM VIEW QR opened (*.ts.net) is kept as a VM', async () => {
+    const c = await modulePromise;
+    const list = c.recordCurrent([], { backend: VM + '/m/', token: VM_TOKEN, now: 5, pageOrigin: VM });
+    assert.deepEqual([list[0].kind, list[0].name, list[0].backend, list[0].id], ['vm', 'soa-vm', VM, 'vm:' + VM]);
+    // ... and is the VM offered when the Mac's link is down.
+    const both = c.recordCurrent(list, { backend: MAC, token: MAC_TOKEN, now: 6 });
+    assert.equal(c.chooseFallback(both, { current: MAC }).backend, VM);
+    const plan = c.switchPlan(c.chooseFallback(both, { current: MAC }), { pageOrigin: MAC, currentBackend: MAC });
+    assert.equal(new URL(plan.url).origin, VM);
 });
