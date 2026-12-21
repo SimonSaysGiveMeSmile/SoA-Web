@@ -9,11 +9,19 @@
  * into it, through the page's own tab API.
  *
  * VM VIEW offers the VM on its own: "Only this VM" opens the VM's own SoA
- * dashboard (its public link, paired with its own token) in a new browser tab,
- * so nothing from this Mac is in it; "Terminal" is CONNECT. PHONE shows a QR
- * that pairs a phone with the VM directly, so the phone keeps reaching the VM
- * when this Mac is off. The link + token are fetched only when one of these is
- * opened (never by the poll) and are dropped when it closes or after PAIR_TTL_MS.
+ * dashboard (its TAILNET link, paired with its own token) in a new browser tab,
+ * so nothing from this Mac is in it; "Terminal" is CONNECT; and a QR pairs a
+ * phone that is on your tailnet with the VM directly, so the phone keeps
+ * reaching the VM when this Mac is off.
+ *
+ * Tailnet only: a VM is never reachable from the internet. The link is
+ * https://<vm>.<tailnet>.ts.net (tailscale serve on the VM, never Funnel, a
+ * quick tunnel or a door); anything else is refused by soa-vms and again here
+ * (isTailnetOrigin) before it can reach a button or a QR. The link + token are
+ * shown only on this Mac's own screen: soa-vms refuses POST /pair over the
+ * tunnel (LOCAL_ONLY), and the panel does not even ask when /api/health says
+ * this page is not local. They are fetched only when VM VIEW is opened (never
+ * by the poll) and are dropped when it closes or after PAIR_TTL_MS.
  *
  *   mountVmPanel(container, { urlFor, openShell }) → { refresh, destroy }
  *     urlFor(path)          '/api/vms' → absolute URL under /preview/6087
@@ -23,7 +31,7 @@
 export const VMS_PORT = 6087;
 export const VMS_PREFIX = '/preview/' + VMS_PORT;
 
-const VER = 'vms-20261220b';
+const VER = 'vms-20261220d';
 const TIMEOUT_MS = 14000;
 const JOB_POLL_MS = 2000;
 const JOB_MAX_MS = 90000;
@@ -31,6 +39,35 @@ const JOB_MAX_MS = 90000;
 const SSH_RE = /^(?:[a-z_][a-z0-9_.-]{0,31}@)?[a-z0-9](?:[a-z0-9._-]{0,252})$/i;
 const CONFIRM_MS = 4000;
 const PAIR_TTL_MS = 120000;
+const LOCAL_ONLY_HINT = 'VM VIEW works only on this Mac\'s own screen, at http://127.0.0.1:4010. On this Mac already (e.g. www.s0a.app)? Open http://127.0.0.1:4010, or add this page\'s origin to SOA_VMS_LOCAL_ORIGINS.';
+const FIX_STEPS = 'On the VM run vm/vmdash/tailnet-only.sh (it turns on tailscale serve, never Funnel), then put the phone on Tailscale.';
+
+// The rule soa-vms enforces (cleanTailnetUrl), checked again before a link
+// reaches a button or a QR: https, no userinfo, and a MagicDNS machine name
+// (<machine>.<tailnet>.ts.net) or a Tailscale IP (100.64.0.0/10,
+// fd7a:115c:a1e0::/48). → the origin, or null.
+const TS_NAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.ts\.net$/;
+export function isTailnetOrigin(u) {
+    if (typeof u !== 'string' || !u || u.length > 2048) return null;
+    let x; try { x = new URL(u); } catch (_) { return null; }
+    if (x.protocol !== 'https:' || x.username || x.password || !x.hostname || x.port) return null;
+    const h = x.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+    if (v4) {
+        const o = v4.slice(1).map(Number);
+        return o.every(n => n <= 255) && o[0] === 100 && o[1] >= 64 && o[1] <= 127 ? x.origin : null;
+    }
+    if (h.includes(':')) return /^fd7a:115c:a1e0:/.test(h) ? x.origin : null;
+    return TS_NAME_RE.test(h) ? x.origin : null;
+}
+
+// A MagicDNS link must sit on the tailnet soa-vms pinned (the name shape
+// alone does not prove tailnet-only: a Funnel'd host has the same name).
+function onTailnet(u, tailnet) {
+    let h; try { h = new URL(u).hostname.toLowerCase(); } catch (_) { return false; }
+    if (!h.endsWith('.ts.net')) return true;                     // a Tailscale IP
+    return typeof tailnet === 'string' && !!tailnet && h.endsWith('.' + tailnet.toLowerCase());
+}
 
 const $el = (tag, props = {}, children = []) => {
     const n = document.createElement(tag);
@@ -60,8 +97,8 @@ const fmtPct = p => (p == null ? '—' : `${p < 10 ? p.toFixed(1) : Math.round(p
 const shortUnit = u => u.replace(/^com\.soa-web\./, '').replace(/^app\.s0a\.web\.local/, 'daemon').replace(/\.service$/, '');
 
 class VmError extends Error {
-    /** kind: down (service not running) | auth | http | net */
-    constructor(kind, message, status) { super(message); this.kind = kind; this.status = status || 0; }
+    /** kind: down (service not running) | auth | http | net; code: soa-vms' error code */
+    constructor(kind, message, status, code) { super(message); this.kind = kind; this.status = status || 0; this.code = code || null; }
 }
 
 function sameOrigin(url) {
@@ -94,7 +131,7 @@ async function call(urlFor, path, { method = 'GET', body, timeout = TIMEOUT_MS }
     }
     let j = null;
     try { j = await r.json(); } catch (_) {}
-    if (!r.ok || !j || j.ok === false) throw new VmError('http', (j && j.error) || `error ${r.status}`, r.status);
+    if (!r.ok || !j || j.ok === false) throw new VmError('http', (j && j.error) || `error ${r.status}`, r.status, j && typeof j.code === 'string' ? j.code : null);
     return j;
 }
 
@@ -154,11 +191,15 @@ export function mountVmPanel(container, ctx) {
     let addError = '';
     const armed = new Map();         // key → timeout id (two-tap confirm)
     const connectError = new Map();  // id → message
-    // id → {mode: 'menu'|'phone', seq, loading, error, info, timer}. `info`
+    // id → {mode: 'menu', seq, loading, error, info, timer}. `info`
     // holds the VM's pairing token: it never goes into the redraw signature,
     // and it is dropped with the entry (close, a TTL, destroy).
     const views = new Map();
     let viewSeq = 0;
+    // Is this page on this Mac's own screen? null = not asked yet. soa-vms
+    // answers from the request (no tunnel forwarding headers, loopback
+    // Origin/Referer); advisory only, the hard gate is on POST /pair.
+    let local = null;
 
     const toolbar = $el('div', { class: 'vm-toolbar' });
     const list = $el('div', { class: 'vm-list' });
@@ -263,8 +304,7 @@ export function mountVmPanel(container, ctx) {
                 class: 'vm-btn', type: 'button', text: 'CONNECT', title: `Open a tab and run: ssh ${vm.ssh}`,
                 onclick: ev => connect(vm, ev.currentTarget),
             }) : null,
-            viewToggle(vm, 'menu', 'VM VIEW', 'Use this VM on its own — its own dashboard, or a terminal on it'),
-            viewToggle(vm, 'phone', 'PHONE', 'Pair a phone with this VM directly — works when this Mac is off'),
+            viewToggle(vm, 'menu', 'VM VIEW', 'Use this VM on its own: its dashboard, a terminal, or a QR for a phone on your tailnet'),
             $el('button', {
                 class: 'vm-btn ghost', type: 'button', text: isOpen ? 'LESS ▴' : 'MORE ▾', 'aria-expanded': String(isOpen),
                 onclick: () => { if (open.has(vm.id)) open.delete(vm.id); else { open.add(vm.id); loadDetails(vm.id); } render(); },
@@ -289,7 +329,7 @@ export function mountVmPanel(container, ctx) {
         finally { if (btn) btn.disabled = false; }
     }
 
-    // ── VM VIEW / PHONE ────────────────────────────────────────────────
+    // ── VM VIEW ────────────────────────────────────────────────────────
     // Same treatment as MORE ▾ / LESS ▴: a ghost button whose chevron says
     // whether its section is open.
     function viewToggle(vm, mode, label, title) {
@@ -314,34 +354,56 @@ export function mountVmPanel(container, ctx) {
             const v = { mode, seq: ++viewSeq, loading: true, error: null, errorKind: null, info: null, expires: Date.now() + PAIR_TTL_MS };
             v.timer = setTimeout(() => { if (views.get(vm.id) === v) { closeView(vm.id); render(); } }, PAIR_TTL_MS);
             views.set(vm.id, v);
+            local = null;                                  // ask again on every open: a page can become local
             loadPair(vm, v);
         }
         render();
     }
 
+    async function checkLocal() {
+        if (local !== null) return local;
+        try { const h = await call(urlFor, '/api/health'); local = h.local !== false; }
+        catch (_) { return true; }                     // unknown: let POST /pair decide
+        return local;
+    }
+
     async function loadPair(vm, v) {
         try {
-            const info = await call(urlFor, `/api/vms/${encodeURIComponent(vm.id)}/pair${v.mode === 'phone' ? '?qr=1' : ''}`);
-            if (views.get(vm.id) !== v) return;          // closed or reopened meanwhile
-            v.info = info;
+            if (!(await checkLocal())) {
+                if (views.get(vm.id) !== v) return;
+                v.errorKind = 'local';
+            } else {
+                const info = await call(urlFor, `/api/vms/${encodeURIComponent(vm.id)}/pair`, { method: 'POST', body: { qr: true } });
+                if (views.get(vm.id) !== v) return;          // closed or reopened meanwhile
+                // Never trust a link off the tailnet, whatever soa-vms let through.
+                if (info.url != null && (!isTailnetOrigin(info.url) || !onTailnet(info.url, info.tailnet))) v.errorKind = 'public';
+                else v.info = info;
+            }
         } catch (e) {
             if (views.get(vm.id) !== v) return;
             v.error = e.message;
-            v.errorKind = e.kind || null;
+            v.errorKind = e.code === 'LOCAL_ONLY' ? 'local' : e.code === 'BAD_PAIR' ? 'public' : (e.kind || null);
         }
+        if (v.errorKind === 'local') { v.error = null; local = false; }
         v.loading = false;
         v.seq = ++viewSeq;
         if (!destroyed && !armed.size) render();
     }
 
+    // The empty state: no tailnet link yet (serve off), or Funnel on (the VM
+    // would be public, so vmdash withholds the link).
     function noLinkHelp(info) {
-        const why = [];
-        if (info.passwordSet !== true) why.push(info.passwordSet === false ? 'set a PAIRING PASSWORD' : 'check it has a PAIRING PASSWORD');
-        why.push('tap START');
+        if (info.funnel || info.state === 'funnel-on') {
+            return [
+                $el('div', { class: 'vm-issues bad', text: 'FUNNEL IS ON · THIS VM IS PUBLIC · NO QR' }),
+                $el('div', { class: 'vm-hint', text: 'On the VM run: sudo tailscale funnel reset, then vm/vmdash/tailnet-only.sh. A VM must never be reachable from the internet.' }),
+            ];
+        }
         return [
-            $el('div', { class: 'vm-issues warn', text: 'No public link on this VM yet' + (info.state && info.state !== 'idle' ? ` · ${String(info.state).toUpperCase()}` : '') }),
-            $el('div', { class: 'vm-hint', text: `On the VM's own dashboard, open MOBILE LINK, ${why.join(', then ')}. A phone reaches the VM only through that link (it has no Tailscale).` }),
-        ];
+            $el('div', { class: 'vm-issues warn', text: 'NO TAILNET LINK ON THIS VM YET' + (info.state && info.state !== 'idle' ? ` · ${String(info.state).toUpperCase()}` : '') }),
+            $el('div', { class: 'vm-hint', text: FIX_STEPS + ' A phone reaches the VM only while it is on your tailnet.' }),
+            info.reason ? $el('div', { class: 'vm-hint', text: info.reason }) : null,
+        ].filter(Boolean);
     }
 
     // Same as MOBILE LINK's copy: the label flips to ✓ for ~1.4s.
@@ -364,7 +426,7 @@ export function mountVmPanel(container, ctx) {
         const info = v.info;
         const kids = [];
         const head = $el('div', { class: 'vm-out-h' }, [
-            $el('span', { text: v.mode === 'phone' ? 'PAIR A PHONE WITH THIS VM' : 'VM VIEW' }),
+            $el('span', { text: 'VM VIEW' }),
             $el('button', { class: 'vm-mini', type: 'button', text: '✕', title: 'Close', 'aria-label': 'Close', onclick: () => { closeView(vm.id); render(); } }),
         ]);
         kids.push(head);
@@ -386,46 +448,58 @@ export function mountVmPanel(container, ctx) {
                             window.open(u, '_blank', 'noopener,noreferrer');
                         },
                     })
-                    : $el('button', { class: 'vm-btn', type: 'button', text: 'ONLY THIS VM', disabled: true, title: 'Needs the VM\'s public link — see below' });
+                    : $el('button', { class: 'vm-btn', type: 'button', text: 'ONLY THIS VM', disabled: true, title: 'Needs the VM\'s tailnet link, see below' });
             const term = vm.ssh && SSH_RE.test(vm.ssh)
                 ? $el('button', { class: 'vm-btn', type: 'button', text: 'TERMINAL', title: `Open a tab and run: ssh ${vm.ssh}`, onclick: ev => connect(vm, ev.currentTarget) })
                 : $el('button', { class: 'vm-btn', type: 'button', text: 'TERMINAL', disabled: true, title: 'Add an ssh alias to this VM first' });
             body.append(
-                $el('div', { class: 'vm-view-opt' }, [only, $el('span', { class: 'vm-hint', text: 'The VM\'s own dashboard in a new tab · nothing from this Mac' })]),
+                $el('div', { class: 'vm-view-opt' }, [only, $el('span', { class: 'vm-hint', text: 'The VM\'s own dashboard in a new tab · tailnet only · nothing from this Mac' })]),
                 $el('div', { class: 'vm-view-opt' }, [term, $el('span', { class: 'vm-hint', text: vm.ssh ? `A tab here running ssh ${vm.ssh}` : 'Needs an ssh alias' })]),
             );
         }
         if (v.loading) body.appendChild($el('div', { class: 'vm-hint', text: 'Asking the VM for its link…' }));
+        else if (v.errorKind === 'local') {
+            body.append(
+                $el('div', { class: 'vm-issues warn', text: 'LOCAL DESKTOP ONLY · NO QR HERE' }),
+                $el('div', { class: 'vm-hint', text: LOCAL_ONLY_HINT }),
+            );
+        }
+        else if (v.errorKind === 'public') {
+            body.append(
+                $el('div', { class: 'vm-issues bad', text: 'THE VM\'S LINK IS NOT ON YOUR TAILNET · NO QR' }),
+                $el('div', { class: 'vm-hint', text: (v.error ? v.error + '. ' : '') + FIX_STEPS }),
+            );
+        }
         else if (v.error) {
             body.appendChild($el('div', { class: 'vm-issues bad', text: 'Could not get the VM\'s link: ' + v.error }));
             if (v.errorKind === 'net') body.appendChild($el('div', { class: 'vm-hint', text: 'Is Tailscale on here, and the VM running?' }));
         }
         else if (info && !info.url) body.append(...noLinkHelp(info));
-        else if (info && !info.dashUrl) body.appendChild($el('div', { class: 'vm-issues warn', text: 'The VM has a public link but sent no pairing token' + (info.reason ? `: ${info.reason}` : '') }));
-        else if (info && v.mode === 'phone') {
+        else if (info && !info.dashUrl) body.appendChild($el('div', { class: 'vm-issues warn', text: 'The VM has a tailnet link but sent no pairing token' + (info.reason ? `: ${info.reason}` : '') }));
+        else if (info) {
             if (info.qr) {
                 body.append(
                     // MOBILE LINK's QR frame (.mqr-qr/.mqr-img), so both QRs read the same.
                     $el('div', { class: 'mqr-qr' }, [
                         $el('img', { class: 'mqr-img vm-qr', alt: 'pairing QR for this VM', src: 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(info.qr) }),
                     ]),
-                    $el('div', { class: 'vm-hint', text: 'Scan with the phone\'s camera. It pairs with the VM itself, so it keeps working when this Mac is off.' + (info.passwordSet ? ' The VM asks for its pairing password once.' : '') }),
+                    $el('div', { class: 'vm-hint', text: 'Scan with a phone that is on your tailnet. It pairs with the VM itself, so it keeps working when this Mac is off.' + (info.passwordSet ? ' The VM asks for its pairing password once.' : '') }),
                 );
             } else body.appendChild($el('div', { class: 'vm-issues warn', text: 'Could not draw the QR here: soa-vms has no qrcode module. Use the link below.' }));
             // MOBILE LINK's URL row (.mqr-urls/.mqr-url/.mqr-copy), with its ✓ flip.
             const link = `${info.url}/m/`;
             body.appendChild($el('div', { class: 'mqr-urls' }, [
                 $el('div', { class: 'mqr-url' }, [
-                    $el('span', { class: 'mqr-tag', text: 'PUB' }),
+                    $el('span', { class: 'mqr-tag', text: 'TAILNET' }),
                     $el('span', { class: 'mqr-u', text: link }),
-                    $el('button', { class: 'mqr-copy', type: 'button', text: 'copy', title: 'Copy the VM\'s phone link', onclick: ev => copyText(ev.currentTarget, link) }),
+                    $el('button', { class: 'mqr-copy', type: 'button', text: 'copy', title: 'Copy the VM\'s tailnet link', onclick: ev => copyText(ev.currentTarget, link) }),
                 ]),
             ]));
             const at = new Date(v.expires).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
             body.appendChild($el('div', { class: 'vm-hint', text: `This view closes at ${at}` }));
         }
         if (!v.loading && !v.error && info && info.url && info.token && info.passwordSet === false) {
-            body.appendChild($el('div', { class: 'vm-issues warn', text: 'No pairing password on this VM: anyone with its link gets its shell. Set one under MOBILE LINK → PAIRING PASSWORD.' }));
+            body.appendChild($el('div', { class: 'vm-issues warn', text: 'No pairing password on this VM: anyone on your tailnet with its link gets its shell. Set one under MOBILE LINK → PAIRING PASSWORD.' }));
         }
         return $el('div', { class: 'vm-out vm-view' }, kids);
     }

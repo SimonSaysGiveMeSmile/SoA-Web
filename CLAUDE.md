@@ -577,27 +577,81 @@ and talks to each VM's `vmdash` agent (`GET /api/status`, `POST
 `text/plain` (the daemon's JSON parser would eat a JSON body before the proxy),
 and an action that outlives ~8 s becomes a job the panel polls
 (`GET /api/jobs/<id>`), because the proxy drops a request idle for 15 s.
-CONNECT opens a tab and types `ssh <alias>`. **VM VIEW** (on each card) uses
-the VM on its own: *Only this VM* opens the VM's own SoA dashboard in a new
-browser tab (`window.open` of its public link `?backend=<url>&t=<token>`,
-`noopener,noreferrer`; the query form because that is what the dashboard's
-`pickBackendFromURL` reads today, so the token is on the request line to the
-VM's tunnel: move it to `#backend=&t=` once `pickBackendFromURL` reads the
-fragment and the VMs run that build), so nothing from this Mac is in it;
-*Terminal* is CONNECT.
-**PHONE** shows a QR of `<url>/m/#t=<token>` so a phone (which has no
-Tailscale) pairs with the VM directly and keeps reaching it when the Mac is
-off. Both come from `GET /api/vms/<id>/pair[?qr=1]` → the VM's vmdash `GET
-/api/pair`; soa-vms re-checks the link (https only) and the token
-(`^[A-Za-z0-9_-]{16,128}$`), never logs the token, renders the QR itself with
-the repo's `qrcode` (the token never rides a URL to anyone), and the panel
-fetches it only on demand (never in the poll) and drops it on close or after
-2 min. A VM with no public link yet is told to set a pairing password and turn
-its link on in its own MOBILE LINK panel. `passwordSet` is `null` (unknown)
+CONNECT opens a tab and types `ssh <alias>`.
+
+**Tailnet only — a VM is never reachable from the internet.** No cloudflared /
+ngrok quick tunnel, no `soa-doors`, no `SOA_CHANNELS_PUBLIC`, no Tailscale
+**Funnel** and no public bind on a VM (the VM's `com.soa-web.channels.timer`
+stays disabled). The one way in from a phone is: open SoA on **this Mac's own
+screen** → VMs → **VM VIEW** → scan the QR with a phone that is **on the
+tailnet**. The VM side is `tailscale serve` (tailnet-only HTTPS, never
+`funnel`) proxying to its daemon on `127.0.0.1:4010`; `vm/vmdash/tailnet-only.sh`
+in the vmdash repo sets that up idempotently (and refuses while Funnel is on).
+On a VM installed with `deploy/systemd/install.sh` and `SOA_CHANNELS_PUBLIC=0`
+(the env-file default) the channel healer is not installed at all and is
+**masked**, and every unit carries `SOA_CHANNELS_PUBLIC=0 SOA_WEB_AUTOPAIR=0
+SOA_WEB_HOST=127.0.0.1 SOA_DOORS_ENABLE=0 SOA_WEB_TUNNEL_AUTOFETCH=0` as its
+baseline, so a missing env file cannot open a public tunnel at boot.
+
+**VM VIEW** (on each card) uses the VM on its own: *Only this VM* opens the
+VM's own SoA dashboard in a new browser tab (`window.open` of its tailnet link
+`?backend=<url>&t=<token>`, `noopener,noreferrer`; the query form because that
+is what the dashboard's `pickBackendFromURL` reads today), so nothing from this
+Mac is in it; *Terminal* is CONNECT; and a QR of
+`https://<vm>.<tailnet>.ts.net/m/#t=<token>` pairs a phone on the tailnet with
+the VM directly, so it keeps reaching the VM when the Mac is off. All of it
+comes from `POST /api/vms/<id>/pair` (`{qr:true}`) → the VM's vmdash `GET
+/api/pair`, which answers only the Mac's tailnet IPs (`VMDASH_PAIR_PEERS`) and
+reports a link only while `tailscale serve` is on and no Funnel is set
+(`state` `no-tailnet-serve` / `funnel-on` otherwise). soa-vms accepts the link
+only when its host is `<machine>.<tailnet>.ts.net` on **this Mac's own
+tailnet** (pinned: `SOA_VMS_TAILNET_SUFFIX`, else `tailscale status --json`
+MagicDNSSuffix; with neither, no name is accepted) or a Tailscale IP, on port
+443, and points at the same VM (a ts.net name alone proves nothing: a Funnel'd
+host has the same name — Funnel is refused by vmdash); anything else
+(trycloudflare, ngrok, a look-alike `*.ts.net.evil`, plain http) is `BAD_PAIR`
+and never reaches a button or the QR; the panel checks again
+(`isTailnetOrigin`). **Local desktop only:** every POST (`/pair`, `/action`,
+add / update / remove) is refused with 403
+`LOCAL_ONLY` when the request carries a tunnel's forwarding headers
+(`x-forwarded-*`, `forwarded`, `cf-*`, …: the daemon's `/preview` proxy passes
+them through) or its Origin/Referer is not loopback, so the link + token never
+leave the Mac over its public tunnel; `GET /api/health` reports `local` so the
+panel does not even ask off the Mac (`SOA_VMS_LOCAL_ORIGINS` adds exact
+origins; off by default — a dashboard opened from www.s0a.app is told to use
+http://127.0.0.1:4010). These are request headers: a non-browser client that
+holds the Mac's token, on a door that adds no forwarding header, could forge
+them; the real fix (the daemon vouching for locality before `/preview`
+proxies) needs a daemon restart and is pending. soa-vms re-checks the token
+(`^[A-Za-z0-9_-]{16,128}$`), never logs it, renders the QR itself with the
+repo's `qrcode`, and the panel fetches it only on demand (never in the poll)
+and drops it on close or after 2 min. With no tailnet link the panel says to
+run `tailnet-only.sh` on the VM and put the phone on Tailscale; with Funnel on
+it says the VM is public and shows no QR. `passwordSet` is `null` (unknown)
 when vmdash's state is `no-session`; the panel warns "no pairing password"
-only when the VM actually shared a token and said `false`. Plist:
+only when the VM actually shared a token and said `false`.
+
+The phone (`web/public/m/computers.js`) keeps a VM only with a tailnet
+backend: the QR's phone link carries `#t=…&vm=1&tn=<tailnet>`, and only the
+page it opened is recorded as a VM, on that tailnet (`recordCurrent` +
+`rememberVmHint`; a `*.ts.net` page without the hint is a Mac), a VM
+entry with any other backend is never stored, opened or offered, and one saved
+by an older build (a public link) is purged on load (`purgeComputers`). VMs are
+no longer learned through the Mac's tunnel. The phone's terminal socket to the
+VM needs the VM daemon to trust its ts.net origin: add
+`https://<vm>.<tailnet>.ts.net` to the VM's `SOA_WEB_ALLOWED_ORIGINS`, which
+takes effect on the VM daemon's next restart. Plist:
 `deploy/launchd/com.soa-web.vms.plist`; log `~/.s0a-local/logs/vms.log`;
-tests `server/test/soaVms.test.js`. The VM agent (`vmdash`, kept in a separate repo) answers only tailnet/loopback peers.
+tests `server/test/soaVms.test.js`, `server/test/computers.test.js`,
+`server/test/vmPanelTailnet.test.js`. The VM agent (`vmdash`, kept in a
+separate repo) answers only tailnet/loopback peers.
+
+**The boundary that remains:** while the Mac itself is on a public tunnel
+(ngrok / cloudflared / `soa-doors`), a holder of the Mac's pairing token has a
+Mac shell, and from it `ssh soa-vm` (NOPASSWD sudo) or a `curl` to vmdash
+`/api/pair` (which trusts the Mac's tailnet IP). So **Mac token = VM root**
+until the Mac's public doors are retired or the VM's ssh key / pair route
+need the user present (e.g. `ssh-add -c`, Tailscale SSH check mode).
 
 ## Backup doors (soa-doors)
 
