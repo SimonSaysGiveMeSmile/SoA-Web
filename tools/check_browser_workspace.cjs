@@ -9,22 +9,40 @@ const { chromium } = require('playwright');
 const root = path.resolve(__dirname, '../web/public');
 const output = process.env.SOA_BROWSER_QA_DIR || path.join(require('node:os').tmpdir(), 'soa-browser-workspace-qa');
 const seen = [];
+const index = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
+const header = index.slice(index.indexOf('<header class="topbar">'), index.indexOf('</header>', index.indexOf('<header class="topbar">')) + 9);
 const fixture = `<!doctype html><html data-ui="minimal" data-theme="dark"><head><meta charset="utf-8">
 <link rel="stylesheet" href="/assets/styles.css"><link rel="stylesheet" href="/assets/sidebar.css">
 <link rel="stylesheet" href="/assets/minimal.css"><link rel="stylesheet" href="/assets/desktop-packs.css">
-<style>body{margin:0;display:block}.stage{height:calc(100vh - 44px);grid-template-columns:1fr;grid-template-areas:'terms'}
-header{height:44px;display:flex;gap:12px;align-items:center;padding:0 16px;background:var(--soa-bg-panel)}
-.qa-terminal{padding:24px;font:14px/1.7 monospace;color:var(--soa-fg)}</style></head><body>
-<header><button id="toggle-web" aria-expanded="false">WEB</button><button id="terminal-switch">SoA-Codex</button>
-<button id="open-preview">Preview compatibility entry</button></header>
-<main class="stage no-sidebar no-context"><div id="terms" class="terms"><div class="qa-terminal">SoA · Terminal<br>❯ Build the next iteration<br><br>codex · working<br>claude · ready</div></div></main>
+<link rel="stylesheet" href="/assets/browserWorkspace.css"><link rel="stylesheet" href="/assets/voice-control.css">
+<style>.qa-terminal{padding:24px;font:14px/1.7 monospace;color:var(--soa-fg)}</style></head>
+<body><div class="shell" id="shell">${header}
+<main class="stage no-sidebar no-context"><div id="terms" class="terms"><div class="qa-terminal">SoA · Terminal<br>❯ Build the next iteration<br><br>codex · working<br>claude · ready<br>
+<button id="open-preview">Preview compatibility entry</button></div></div></main></div>
 <script type="module">
-import { workspace, installBrowserWorkspace } from '/assets/browserWorkspace.js';
+import { workspace } from '/assets/browserWorkspace.js';
+import { openNewTabChooser, paintThemeAction, wireMoreMenu } from '/assets/desktopControls.js';
 import { openPreviewModal } from '/assets/previewPanel.js';
 window.__SOA_WEB__={_resolvedBackend:location.origin,_resolvedToken:'qa-pair',_resolvedUnlock:'qa-unlock'};
-window.app={termsEl:document.getElementById('terms'),activeId:1,tabs:new Map()};
-installBrowserWorkspace(app); window.qa=workspace(app);
-document.getElementById('terminal-switch').onclick=()=>{app.activeId=app.activeId===1?2:1};
+const el=(tag,props,children=[])=>{
+    const node=document.createElement(tag);
+    for(const [key,value] of Object.entries(props)){
+        if(key==='text')node.textContent=value;
+        else if(key.startsWith('on'))node.addEventListener(key.slice(2),value);
+        else node.setAttribute(key,value);
+    }
+    node.append(...children);return node;
+};
+window.app={termsEl:document.getElementById('terms'),activeId:1,tabs:new Map(),_syncTabsUI(){
+    const terminals=['SoA-Claude','SoA-Codex'].map((text,i)=>el('button',{
+        class:'tab'+(!qa.visible && app.activeId===i+1?' active':''),text,
+        onclick:()=>{app.activeId=i+1;qa.hide();app._syncTabsUI();}
+    }));
+    document.getElementById('tabs').replaceChildren(...terminals,...qa.tabNodes());
+}};
+window.qa=workspace(app);app._syncTabsUI();
+wireMoreMenu({play(){}});paintThemeAction('dark');
+document.getElementById('new-tab').onclick=()=>openNewTabChooser(el,kind=>{if(kind==='webpage')qa.show()});
 document.getElementById('open-preview').onclick=()=>openPreviewModal(app,'5173');
 window.addEventListener('keydown',()=>window.terminalKeys=(window.terminalKeys||0)+1);
 </script></body></html>`;
@@ -63,24 +81,33 @@ const server = http.createServer((req, res) => {
         page.on('pageerror', error => errors.push(error.message));
         await page.goto(base);
         await page.waitForFunction(() => !!window.qa);
+        const newWeb = async () => {
+            await page.locator('#new-tab').click();
+            await page.locator('.newtab-opt').filter({ hasText: 'Web' }).click();
+            assert.equal(await page.locator('#tabs .active').count(), 1);
+            assert.ok(await page.locator('#terms').evaluate(el => el.inert));
+        };
+        const select = title => page.locator('#tabs .bw-select').getByText(title, { exact: true }).click();
         await page.getByRole('button', { name: 'Preview compatibility entry' }).click();
         const draft = page.frameLocator('.bw-page:not([hidden]) iframe').getByRole('textbox', { name: 'Draft' });
         await draft.fill('Keep this unsent draft');
         const firstInstance = await page.locator('.bw-frame').evaluate(frame => frame.contentWindow.instanceId);
+        await newWeb();
         await page.getByRole('textbox', { name: 'Web address' }).fill('5174');
         await page.getByRole('button', { name: 'Go', exact: true }).click();
         await page.frameLocator('.bw-page:not([hidden]) iframe').getByRole('textbox', { name: 'Draft' }).fill('Second tab');
-        await page.getByRole('tab', { name: ':5173', exact: true }).click();
+        await select(':5173');
         assert.equal(await draft.inputValue(), 'Keep this unsent draft');
         assert.equal(await page.locator('.bw-page:not([hidden]) iframe').evaluate(frame => frame.contentWindow.instanceId), firstInstance);
-        await page.getByRole('button', { name: 'Hide web workspace', exact: true }).click();
         await page.getByRole('button', { name: 'SoA-Codex', exact: true }).click();
-        await page.getByRole('button', { name: 'WEB', exact: true }).click();
+        assert.ok(await page.locator('#terms').isVisible());
+        await select(':5173');
         assert.equal(await draft.inputValue(), 'Keep this unsent draft');
         assert.equal(await page.evaluate(() => app.activeId), 2);
         assert.ok(seen.every(url => url.searchParams.get('t') === 'qa-pair' && url.searchParams.get('u') === 'qa-unlock'));
         console.log('PASS: authenticated local preview; draft survives web tab/session switching and hide/show.');
 
+        await newWeb();
         await page.getByRole('textbox', { name: 'Web address' }).fill('https://claude.ai/chat/qa-thread');
         await page.getByRole('button', { name: 'Go', exact: true }).click();
         assert.equal(await page.locator('.bw-page:not([hidden]) iframe').count(), 0);
@@ -107,32 +134,46 @@ const server = http.createServer((req, res) => {
         assert.equal(await page.evaluate(() => window.terminalKeys), 0);
         assert.ok(!(await page.evaluate(() => JSON.stringify(localStorage))).includes('qa-pair'));
         assert.ok(!(await page.evaluate(() => JSON.stringify(localStorage))).includes('qa-unlock'));
-        await page.getByRole('tab', { name: ':5173', exact: true }).click();
+        await select(':5173');
         await page.screenshot({ path: path.join(output, 'desktop-dark.png') });
-        await page.getByRole('button', { name: 'Expand web workspace' }).click();
-        assert.equal((await page.locator('#terms').boundingBox()).width, 0);
-        await page.getByRole('button', { name: 'Show terminal beside web page' }).click();
-        await page.setViewportSize({ width: 760, height: 1000 });
+        assert.equal(await page.locator('#tabs .bw-tab').count(), 3);
+        assert.equal(await page.locator('#toggle-web').count(), 0);
+        await page.setViewportSize({ width: 760, height: 480 });
         const terminal = await page.locator('#terms').boundingBox();
         const panel = await page.locator('.bw-panel').boundingBox();
-        assert.ok(panel.y >= terminal.y + terminal.height - 1);
+        assert.deepEqual(panel, terminal);
         assert.ok(panel.width <= 760);
+        await page.locator('#toggle-more').click();
+        for (const id of ['toggle-camera', 'toggle-voice', 'toggle-theme']) {
+            const row = page.locator('#more-menu #' + id);
+            assert.ok(await row.isVisible());
+            assert.equal(await row.evaluate(el => getComputedStyle(el, '::before').content), 'none');
+            assert.ok(await row.locator('svg').isVisible());
+        }
+        const menu = await page.locator('#more-menu').boundingBox();
+        assert.ok(menu.y + menu.height <= 480);
+        await page.keyboard.press('Escape');
+        assert.ok(!await page.locator('#more-menu').isVisible());
         await page.screenshot({ path: path.join(output, 'narrow-dark.png') });
         await page.evaluate(() => { document.documentElement.dataset.theme = 'light'; document.documentElement.dataset.ui = 'macos27'; });
         await page.screenshot({ path: path.join(output, 'narrow-light-macos.png') });
-        console.log('PASS: keyboard isolation, URL validation, credential-free bookmarks, expand/split, narrow layout.');
+        console.log('PASS: keyboard isolation, URL validation, credential-free bookmarks, shared strip, full tab layout and overflow menu.');
 
         await page.reload();
         await page.waitForFunction(() => !!window.qa);
-        await page.getByRole('button', { name: 'WEB', exact: true }).click();
-        assert.equal(await page.getByRole('tab').count(), 3);
+        assert.equal(await page.locator('.bw-frame').count(), 0);
+        assert.ok(await page.locator('#terms').isVisible());
+        await select(':5174');
+        assert.equal(await page.locator('#tabs .bw-tab').count(), 3);
         await page.getByRole('button', { name: 'Close Claude web tab', exact: true }).click();
-        assert.equal(await page.getByRole('tab').count(), 2);
+        assert.equal(await page.locator('#tabs .bw-tab').count(), 2);
         await page.getByRole('button', { name: 'Close :5173 web tab', exact: true }).click();
         await page.getByRole('button', { name: 'Close :5174 web tab', exact: true }).click();
-        assert.equal(await page.getByText('Your web workspace', { exact: true }).count(), 1);
+        assert.ok(await page.locator('#terms').isVisible());
+        assert.equal(await page.locator('#tabs .bw-tab').count(), 0);
+        assert.equal(await page.locator('#tabs .tab.active').innerText(), 'SoA-Claude');
         assert.deepEqual(errors, []);
-        console.log('PASS: saved tabs restore, close independently, and return to the empty state; no page errors.');
+        console.log('PASS: saved tabs restore, close independently, and return to the terminal; no page errors.');
         console.log('Screenshots:', output);
     } catch (error) {
         if (page && !page.isClosed()) {
