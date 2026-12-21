@@ -1,0 +1,102 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const source = fs.readFileSync(path.join(__dirname, '../../web/public/assets/browserWorkspace.js'), 'utf8')
+    .replace(/^import .*;\n/gm, '').replace(/^export /gm, '');
+function api(saved = null, cfg = {}) {
+    let record;
+    const context = { URL, AbortController, window: { __SOA_WEB__: cfg }, location: { origin: 'https://dashboard.example' },
+        localStorage: { getItem: () => saved, setItem: (key, value) => { record = { key, value }; } } };
+    const result = vm.runInNewContext(source + '\n({ resolveTarget, savedTarget, previewUrl, BrowserWorkspace });', context);
+    return { ...result, record: () => record };
+}
+
+test('web workspace routes localhost paths and query strings through the connected computer', () => {
+    const { resolveTarget, previewUrl } = api();
+    const local = resolveTarget('localhost:5173/editor?q=a%20b#readme');
+    assert.equal(local.path, '/preview/5173/editor?q=a%20b#readme');
+    const url = new URL(previewUrl(local.path, {
+        _resolvedBackend: 'https://private-vm.example.ts.net', _resolvedToken: 'test-pair', _resolvedUnlock: 'test-unlock',
+    }, 'https://dashboard.example'));
+    assert.equal(url.origin, 'https://private-vm.example.ts.net');
+    assert.equal(url.pathname, '/preview/5173/editor');
+    assert.equal(url.searchParams.get('t'), 'test-pair');
+    assert.equal(url.searchParams.get('u'), 'test-unlock');
+    assert.equal(url.searchParams.get('q'), 'a b');
+    assert.equal(url.hash, '#readme');
+    assert.equal(resolveTarget('5173').path, '/preview/5173/');
+});
+
+test('web workspace rejects executable URLs, invalid ports and credentials in addresses', () => {
+    const { resolveTarget } = api();
+    for (const value of ['javascript:alert(1)', 'data:text/html,test', 'file:///tmp/test', 'ftp://example.com',
+        'https://name:password@example.com', '0', '65536', 'http://localhost:99999', '']) {
+        assert.throws(() => resolveTarget(value), undefined, value);
+    }
+});
+
+test('agent web sites use their signed-in browser window; lookalike domains stay separate', () => {
+    const { resolveTarget } = api();
+    for (const url of ['https://chatgpt.com/c/test', 'https://claude.ai/chat/test', 'https://gemini.google.com/app']) {
+        assert.equal(resolveTarget(url).external, true);
+    }
+    assert.equal(resolveTarget('https://chatgpt.com.evil.example/').external, false);
+    assert.equal(resolveTarget('example.com').target, 'https://example.com/');
+});
+
+test('saved bookmarks drop pairing and login secrets but preserve normal page state', () => {
+    const { savedTarget } = api();
+    const url = new URL(savedTarget('https://example.com/editor?q=keep&t=pair&u=unlock&backend=vm&code=oauth&access_token=secret#token=secret'));
+    assert.equal(url.search, '?q=keep');
+    assert.equal(url.hash, '');
+});
+
+test('restored web pages are bounded, validated and scoped to each connected computer', () => {
+    const a = api(JSON.stringify({ pages: [{ target: 'javascript:bad' }, { target: 'https://claude.ai/chat/a' },
+        { target: 'https://claude.ai/chat/a' }, { target: '5173' }], activeIndex: 1 }), { _resolvedBackend: 'https://one.ts.net' });
+    const workspace = new a.BrowserWorkspace({});
+    assert.equal(workspace.pages.length, 2);
+    assert.equal(workspace.pages[1].id, workspace.active);
+    workspace.save();
+    assert.equal(a.record().key, 'soa_web_pages:v1:https://one.ts.net');
+    const b = api(null, { _resolvedBackend: 'https://two.ts.net' });
+    new b.BrowserWorkspace({}).save();
+    assert.notEqual(a.record().key, b.record().key);
+    const rows = Array.from({ length: 40 }, (_, i) => ({ target: `https://example.com/${i}` }));
+    assert.equal(new (api(JSON.stringify({ pages: rows })).BrowserWorkspace)({}).pages.length, 16);
+});
+
+test('focusing a companion window preserves its current conversation and removes opener access', () => {
+    const { BrowserWorkspace } = api();
+    const workspace = new BrowserWorkspace({});
+    const page = { id: 'web-test-1234', target: 'https://claude.ai/' };
+    let opens = 0, focuses = 0;
+    const handle = { closed: false, opener: {}, location: { href: 'about:blank' }, focus() { focuses++; } };
+    const ctx = vm.runInNewContext(source + '\n({ BrowserWorkspace });', {
+        URL, window: { open() { opens++; return handle; } }, location: { origin: 'https://dashboard.example' },
+    });
+    workspace.message = () => {};
+    ctx.BrowserWorkspace.prototype.openWindow.call(workspace, page);
+    assert.equal(handle.opener, null);
+    assert.equal(handle.location.href, 'https://claude.ai/');
+    handle.location.href = 'https://claude.ai/chat/in-progress';
+    ctx.BrowserWorkspace.prototype.openWindow.call(workspace, page);
+    assert.equal(handle.location.href, 'https://claude.ai/chat/in-progress');
+    assert.equal(opens, 1);
+    assert.equal(focuses, 2);
+});
+
+test('a blocked popup reports an actionable error', () => {
+    const { BrowserWorkspace } = api();
+    const workspace = new BrowserWorkspace({});
+    let message;
+    workspace.message = text => { message = text; };
+    const ctx = vm.runInNewContext(source + '\n({ BrowserWorkspace });', {
+        URL, window: { open() { return null; } }, location: { origin: 'https://dashboard.example' },
+    });
+    ctx.BrowserWorkspace.prototype.openWindow.call(workspace, { id: 'web-test-1234', target: 'https://chatgpt.com/' });
+    assert.match(message, /Allow pop-ups/);
+});

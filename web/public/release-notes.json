@@ -1,6 +1,17 @@
 {
   "notes": [
     {
+      "id": "2026-12-20-browser-workspace",
+      "date": "2026-12-20",
+      "kind": "feature",
+      "title": "Web pages beside your terminal",
+      "body": "WEB keeps local previews and saved pages beside your CLI or Chat view. Hide and reopen the panel without losing a page. Agent websites that require their own browser window have direct open controls.",
+      "where": "Top bar → WEB",
+      "surfaces": [
+        "desktop"
+      ]
+    },
+    {
       "id": "2026-11-24-permissions-low",
       "date": "2026-11-24",
       "kind": "change",

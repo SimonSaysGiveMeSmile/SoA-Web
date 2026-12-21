@@ -23,6 +23,7 @@ import { t as tr, getLang, setLang, applyStatic, LANGS } from '/assets/i18n.js?v
 import { getSettings, onSettings, openSettingsModal, saveSettings, iso2ToFlagEmoji } from '/assets/settings.js?v=web-20261102';
 import { PERF, ptime, pstream, prender } from '/assets/perf.js?v=2';
 import { pickFolder } from '/assets/folderPicker.js?v=1';
+import { installBrowserWorkspace } from '/assets/browserWorkspace.js?v=browser-workspace-20261220';
 import { mountContextPanel } from '/assets/contextPanel.js?v=artifacts-20261115';
 import { resolveTheme, xtermTheme, applyThemeAttr, onSystemThemeChange } from '/assets/theme.js?v=web-20261102';
 import { sessionMetadata, modelBadge } from '/m/sessionMetadata.js';
@@ -1746,6 +1747,7 @@ class Shell {
             this.audio.play('panels');
             this._openNewTabChooser();
         });
+        installBrowserWorkspace(this);
 
         const bcastBtn = $('#broadcast');
         if (bcastBtn) bcastBtn.addEventListener('click', () => { this.audio.play('panels'); this._openBroadcast(); });
@@ -5674,7 +5676,7 @@ class Shell {
             title: `Open localhost:${p.port} (${p.process}) in the preview`,
             text: `:${p.port} — ${p.process}`,
             onclick: async () => {
-                try { const wp = await import('/assets/previewPanel.js?v=web-20261102'); wp.openPreviewModal(this, String(p.port)); }
+                try { const wp = await import('/assets/previewPanel.js?v=browser-workspace-20261220'); wp.openPreviewModal(this, String(p.port)); }
                 catch (err) { console.warn('[monitor] preview open failed', err); }
             },
         })));
@@ -7541,7 +7543,7 @@ class Shell {
                 title: `Open localhost:${p.port} (${p.process}) in the preview`,
                 text: `:${p.port} — ${p.process}`,
                 onclick: async () => {
-                    try { const wp = await import('/assets/previewPanel.js?v=web-20261102'); wp.openPreviewModal(this, String(p.port)); }
+                    try { const wp = await import('/assets/previewPanel.js?v=browser-workspace-20261220'); wp.openPreviewModal(this, String(p.port)); }
                     catch (err) { console.warn('[manager] preview open failed', err); }
                 } }))
             : [el('div', { class: 'mgrv-empty', text: 'No open localhost ports.' })];
@@ -7715,8 +7717,7 @@ class Shell {
     }
 
     // New-tab chooser: every "+" asks what to open — a Terminal (shell tab), a
-    // Localhost port, or a Webpage URL. The two web options open in the preview
-    // panel (not a persistent tab).
+    // Localhost port, or a persistent web companion beside the terminal.
     _openNewTabChooser() {
         const backdrop = el('div', { class: 'soa-modal-backdrop' });
         const card = el('div', { class: 'soa-modal soa-newtab' });
@@ -7733,7 +7734,7 @@ class Shell {
             el('div', { class: 'newtab-title', text: 'OPEN NEW…' }),
             opt('terminal', '❯_', 'Terminal', 'A shell in a new tab'),
             opt('localhost', '◉', 'Localhost', 'Preview a local port (e.g. 5555)'),
-            opt('webpage', '⊕', 'Webpage', 'Open any URL'),
+            opt('webpage', '⊕', 'Web workspace', 'Saved pages and agent chats beside your terminal'),
         );
         backdrop.appendChild(card);
         backdrop.addEventListener('click', (e) => { if (e.target === backdrop) close(); });
@@ -7984,14 +7985,9 @@ class Shell {
             if (raw == null) return;
             target = String(raw).trim().replace(/[^\d]/g, '');
             if (!/^\d{1,5}$/.test(target)) return;
-        } else {
-            const raw = window.prompt('Web address (URL or localhost:port):');
-            if (raw == null) return;
-            target = String(raw).trim();
-            if (!target) return;
         }
         try {
-            const wp = await import('/assets/previewPanel.js?v=web-20261102');
+            const wp = await import('/assets/previewPanel.js?v=browser-workspace-20261220');
             wp.openPreviewModal(this, target);
         } catch (err) { console.warn('[preview] open failed', err); }
     }
