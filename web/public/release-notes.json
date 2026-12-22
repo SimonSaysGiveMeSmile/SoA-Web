@@ -1,6 +1,17 @@
 {
   "notes": [
     {
+      "id": "2026-12-22-web-sign-in",
+      "date": "2026-12-22",
+      "kind": "fix",
+      "title": "Sign in inside a Web tab",
+      "body": "ChatGPT, Claude and Gemini keep sign-in visible in the web app. If a link expires, choose Start again to return to the provider in the same tab. Chrome sign-in on the paired Mac is optional.",
+      "where": "+ → Web",
+      "surfaces": [
+        "desktop"
+      ]
+    },
+    {
       "id": "2026-12-22-macos-native-tabs",
       "date": "2026-12-22",
       "kind": "feature",
@@ -16,8 +27,8 @@
       "date": "2026-12-22",
       "kind": "fix",
       "title": "Sign in with Chrome on your Mac",
-      "body": "If Google blocks sign-in, choose Sign in and open Chrome on your Mac. Once signed in, choose Use in SoA to return to the same Web tab. Save any drafts first.",
-      "where": "Web tab → Sign in",
+      "body": "If Google blocks sign-in, choose Chrome sign-in and open Chrome on your Mac. Once signed in, choose Use in SoA to return to the same Web tab. Save any drafts first.",
+      "where": "Web tab → Chrome sign-in",
       "surfaces": [
         "desktop"
       ]

@@ -33,6 +33,14 @@
     .bw-navigation { gap: 4px; padding: 6px; }
     .bw-btn { padding: 7px; }
 }
+/* Keep the full sign-in origin visible even beside an open sidebar. */
+.bw-panel { container-type: inline-size; }
+@container (max-width: 540px) {
+    .bw-navigation:has(.bw-signin:not([hidden])) { flex-wrap: wrap; padding: 6px; gap: 4px; }
+    .bw-navigation:has(.bw-signin:not([hidden])) .bw-address { order: -1; flex: 0 0 100%; box-sizing: border-box; }
+    .bw-navigation .bw-btn { padding-inline: 7px; }
+    .bw-navigation .bw-signin { margin-left: auto; }
+}
 @media (pointer: coarse) { .bw-btn { min-height: 40px; } }
 
 /* A private browser is the tab content. Its address stays in the shared toolbar. */

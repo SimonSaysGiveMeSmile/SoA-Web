@@ -1,7 +1,7 @@
 /** Device-local web tabs. Only the strip is shared with terminal sessions. */
 import { maybeFocus } from '/m/focusPolicy.js?v=web-20261102';
-import { nativeBrowserAvailable, mountNativeBrowser } from '/assets/nativeBrowser.js?v=webkit-tabs-20261222';
-import { mountChat } from '/assets/chatView.js?v=webkit-tabs-20261222';
+import { nativeBrowserAvailable, mountNativeBrowser } from '/assets/nativeBrowser.js?v=web-recovery-20261222';
+import { mountChat } from '/assets/chatView.js?v=web-recovery-20261222';
 
 const LIMIT = 16;
 export const AGENT_SITES = [
@@ -48,7 +48,12 @@ export function resolveTarget(raw) {
             path: `/preview/${port}${url.pathname}${url.search}${url.hash}` };
     }
     const agent = !url.port && AGENT_SITES.find(site => site.hosts.includes(url.hostname));
-    if (agent) url.protocol = 'https:';
+    if (agent) {
+        url.protocol = 'https:';
+        // A saved or pasted callback has no matching live login flow. Never
+        // replay it, even after removing its single-use query parameters.
+        if (/^\/(?:api\/)?(?:auth|oauth)\/callback(?:\/|$)/i.test(url.pathname)) url = new URL(agent.url);
+    }
     return { target: url.href, title: agent ? agent.title : url.hostname, local: false, agent: !!agent };
 }
 
@@ -134,7 +139,10 @@ export class BrowserWorkspace {
         this.address = el('input', { class: 'bw-address', type: 'text',
             placeholder: this.cfg._sandbox ? 'Web address' : 'Web address or localhost:port',
             'aria-label': 'Web address', autocomplete: 'off', spellcheck: 'false',
-            oninput: () => { this.current.draft = this.address.value; } });
+            oninput: () => {
+                this.current.draft = this.address.value;
+                this.updateNavigation(this.views.get(this.active));
+            } });
         this.backButton = this.button('←', 'Back', () => {
             const view = this.views.get(this.active);
             (view?.native || view?.chat)?.back();
@@ -142,12 +150,18 @@ export class BrowserWorkspace {
         this.forwardButton = this.button('→', 'Forward', () => this.views.get(this.active)?.native?.forward());
         this.dismissButton = this.button('×', 'Close popup', () => this.views.get(this.active)?.native?.dismiss());
         this.reloadButton = this.button('↻', 'Reload active web page', () => this.reload());
-        this.loginButton = this.button('Sign in', 'Sign in using Chrome on this Mac', () => this.views.get(this.active)?.chat?.login.open());
+        this.loginButton = this.button('Chrome sign-in', 'Chrome sign-in on this Mac', () => this.views.get(this.active)?.chat?.login.open());
         this.loginButton.classList.add('bw-signin');
         this.windowButton = this.button('↗', 'Open or focus browser window', () => this.openWindow());
+        this.goButton = el('button', { class: 'bw-btn', type: 'submit', text: 'Go' });
+        this.restartButton = this.button('Start again', '', () => this.views.get(this.active)?.chat?.restart());
         const form = el('form', { class: 'bw-navigation', onsubmit: event => {
-            event.preventDefault(); this.navigate(this.address.value);
-        } }, [this.backButton, this.forwardButton, this.reloadButton, this.address, this.dismissButton, el('button', { class: 'bw-btn', type: 'submit', text: 'Go' }), this.loginButton, this.windowButton]);
+            event.preventDefault();
+            // During sign-in the displayed origin is informational. Submitting
+            // it would open the identity provider in an unrelated iframe.
+            if (!this.goButton.hidden) this.navigate(this.address.value);
+        } }, [this.backButton, this.forwardButton, this.reloadButton, this.address, this.dismissButton,
+            this.goButton, this.restartButton, this.loginButton, this.windowButton]);
         this.status = el('div', { class: 'bw-status', role: 'status', 'aria-live': 'polite', hidden: '' });
         this.body = el('div', { class: 'bw-body' });
         this.empty = el('div', { class: 'bw-empty' }, [el('strong', { text: 'Open a web page' }),
@@ -163,7 +177,9 @@ export class BrowserWorkspace {
             event.stopPropagation();
             if (event.key === 'Escape' && event.target === this.address) {
                 delete this.current.draft;
-                this.address.value = this.current.target;
+                const view = this.views.get(this.active);
+                this.address.value = view?.host || this.current.target;
+                this.updateNavigation(view);
                 this.message();
                 this.address.blur();
             }
@@ -294,6 +310,13 @@ export class BrowserWorkspace {
         this.forwardButton.disabled = !view?.state?.forward;
         this.dismissButton.hidden = !view?.state?.popup;
         this.loginButton.hidden = !view?.chat?.login.available;
+        this.goButton.hidden = !!view?.chat && this.current.draft == null;
+        this.restartButton.hidden = !this.goButton.hidden;
+        if (this.goButton.hidden) {
+            this.restartButton.textContent = view.signingIn ? 'Start again' : 'Home';
+            this.restartButton.setAttribute('aria-label', this.restartButton.textContent + ' at ' + this.current.title);
+            this.restartButton.title = 'Start again at ' + this.current.title + '. Unsent text in this tab will be lost.';
+        }
         this.address.setAttribute('aria-busy', String(!!view?.state?.loading));
         this.windowButton.title = view?.native ? 'Open site in default browser' : 'Open or focus browser window';
         this.windowButton.setAttribute('aria-label', this.windowButton.title);
@@ -329,10 +352,13 @@ export class BrowserWorkspace {
                 node, title: info.title, url: savedTarget(page.target), signal: view.abort.signal,
                 endpoint: action => previewUrl('/preview/6091/' + action, this.cfg),
                 loginEndpoint: action => previewUrl('/preview/6092/' + action, this.cfg),
-                onHost: host => {
+                onHost: (host, startUrl) => {
                     // Show the actual sign-in origin, never its OAuth path or tokens.
-                    view.host = host === new URL(info.target).hostname ? info.target : 'https://' + host + '/';
-                    if (this.selectedId === page.id && page.draft == null) this.address.value = view.host;
+                    view.signingIn = !AGENT_SITES.some(site => site.hosts.includes(host));
+                    view.host = host === new URL(startUrl).hostname ? startUrl : 'https://' + host + '/';
+                    if (this.selectedId !== page.id) return;
+                    if (page.draft == null) this.address.value = view.host;
+                    this.updateNavigation(view);
                 },
             });
             return;
