@@ -15,8 +15,9 @@ to your CLI or Chat view. Use **+ → Web** again for another page.
   stay out of terminal sorting, archiving, broadcasts, and server snapshots.
 - Up to 16 saved pages return on dashboard reload and load when selected.
   Blank tabs and unsent drafts only last until you close the page or reload.
-- Choose **ChatGPT**, **Claude** or **Gemini** on a new web tab. On a paired
-  computer with the chat helper installed, the live site opens inside SoA.
+- Choose **ChatGPT**, **Claude** or **Gemini** on a new web tab. In SoA Desktop
+  for Mac, the site opens directly in WebKit. In a browser dashboard, the chat
+  helper streams the live site from the paired computer.
   For Google sign-in, follow the steps below. Switching to a terminal
   pauses the stream and keeps your draft. Close the tab to end that page.
 - **←** goes back within a chat, **↻** reloads it, and **↗** is optional.
@@ -33,7 +34,54 @@ stripped from bookmarks. Local previews use the existing authenticated
 `/preview/<port>/` route. External sites receive neither pairing nor unlock
 credentials from SoA.
 
-## Sign in on the Mac
+## SoA Desktop for Mac
+
+Open **SoA Desktop**, then **+ → Web**. Choose ChatGPT, Claude or Gemini, or
+enter an HTTPS address. In this app, pages run directly in separate native
+WebKit views inside the terminal strip. Click a terminal and return to the
+Web tab to continue typing. Use **×** beside the address to dismiss a popup.
+The site’s own controls handle sign-in, uploads and text editing. The **↗**
+button opens the current site's home page in the default browser. Localhost
+previews and ordinary desktop browser sessions keep their existing behavior.
+
+| Action | Shortcut |
+| --- | --- |
+| New Web tab | ⌘T |
+| Address | ⌘L |
+| Next or previous tab, including terminals | Control-Tab or Control-Shift-Tab |
+| Back or forward | ⌘[ or ⌘] |
+| Reload Web tab | ⌘R |
+| Close Web tab | ⌘W |
+
+On macOS 14 or later with the Apple developer command-line tools installed,
+start the existing local daemon on 127.0.0.1 port 4010 and build from the
+repository root.
+
+```sh
+scripts/build-macos "$HOME/Applications"
+open "$HOME/Applications/SoA Desktop.app"
+```
+
+The script builds and signs locally for this Mac. It leaves the older Son of
+Anton app untouched. Run `tools/check_macos.sh` for an isolated smoke test.
+It uses disposable website data, port 7411 and the public ChatGPT and Claude
+landing pages. It does not enter credentials or send chat messages.
+
+The dashboard has its own storage and retains the daemon's normal access
+checks. Sites share a separate persistent WebKit store with standard web
+origin isolation. They cannot call the native dashboard bridge. The address
+bar reports only the current origin after navigation, keeping sign-in
+callbacks in WebKit. Saved Web tabs are local to this app. Your regular browser's
+logins and preferences are separate. Sign in once in the app, subject to
+each provider's requirements. Some providers [restrict embedded
+sign-in](https://support.google.com/accounts/answer/7675428?hl=en). If a
+redirect returns HTTP 400, **Start again** opens the site's home page without
+replaying the failed URL. Save drafts before reloading or closing a page.
+
+To roll back, quit SoA Desktop and use the previous browser dashboard.
+Removing the app leaves the daemon, terminal sessions and website data intact.
+
+## Sign in from the browser dashboard on the Mac
 
 Google [may reject sign-in in embedded or software-controlled browsers](https://support.google.com/accounts/answer/7675428?hl=en).
 When the dashboard connects to the Mac over localhost, the optional sign-in

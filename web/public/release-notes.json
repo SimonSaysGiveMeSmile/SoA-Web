@@ -1,6 +1,17 @@
 {
   "notes": [
     {
+      "id": "2026-12-22-macos-native-tabs",
+      "date": "2026-12-22",
+      "kind": "feature",
+      "title": "Native Web tabs in SoA Desktop for Mac",
+      "body": "Open HTTPS pages beside your terminals in the optional Mac app. Switch with Control-Tab, keep drafts open and handle sign-in popups inside the same tab.",
+      "where": "SoA Desktop → + → Web",
+      "surfaces": [
+        "desktop"
+      ]
+    },
+    {
       "id": "2026-12-22-native-sign-in",
       "date": "2026-12-22",
       "kind": "fix",

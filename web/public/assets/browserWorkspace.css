@@ -64,3 +64,7 @@
 .bw-login p { opacity: .82; }
 .bw-login .bw-btn:first-child, .bw-signin, .bw-login span { color: var(--soa-accent); }
 .bw-login .bw-btn:first-child { border-color: currentColor; }
+
+/* Native sites sit below the address bar, which stays in the trusted dashboard. */
+.bw-address[aria-busy="true"] { border-color: var(--soa-accent); }
+.bw-native { background: var(--soa-bg); }

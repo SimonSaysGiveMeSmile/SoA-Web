@@ -1,6 +1,7 @@
 /** Device-local web tabs. Only the strip is shared with terminal sessions. */
 import { maybeFocus } from '/m/focusPolicy.js?v=web-20261102';
-import { mountChat } from '/assets/chatView.js?v=native-login-20261222';
+import { nativeBrowserAvailable, mountNativeBrowser } from '/assets/nativeBrowser.js?v=webkit-tabs-20261222';
+import { mountChat } from '/assets/chatView.js?v=webkit-tabs-20261222';
 
 const LIMIT = 16;
 export const AGENT_SITES = [
@@ -134,14 +135,19 @@ export class BrowserWorkspace {
             placeholder: this.cfg._sandbox ? 'Web address' : 'Web address or localhost:port',
             'aria-label': 'Web address', autocomplete: 'off', spellcheck: 'false',
             oninput: () => { this.current.draft = this.address.value; } });
-        this.backButton = this.button('←', 'Back in chat browser', () => this.views.get(this.active)?.chat?.back());
+        this.backButton = this.button('←', 'Back', () => {
+            const view = this.views.get(this.active);
+            (view?.native || view?.chat)?.back();
+        });
+        this.forwardButton = this.button('→', 'Forward', () => this.views.get(this.active)?.native?.forward());
+        this.dismissButton = this.button('×', 'Close popup', () => this.views.get(this.active)?.native?.dismiss());
         this.reloadButton = this.button('↻', 'Reload active web page', () => this.reload());
         this.loginButton = this.button('Sign in', 'Sign in using Chrome on this Mac', () => this.views.get(this.active)?.chat?.login.open());
         this.loginButton.classList.add('bw-signin');
         this.windowButton = this.button('↗', 'Open or focus browser window', () => this.openWindow());
         const form = el('form', { class: 'bw-navigation', onsubmit: event => {
             event.preventDefault(); this.navigate(this.address.value);
-        } }, [this.backButton, this.reloadButton, this.address, el('button', { class: 'bw-btn', type: 'submit', text: 'Go' }), this.loginButton, this.windowButton]);
+        } }, [this.backButton, this.forwardButton, this.reloadButton, this.address, this.dismissButton, el('button', { class: 'bw-btn', type: 'submit', text: 'Go' }), this.loginButton, this.windowButton]);
         this.status = el('div', { class: 'bw-status', role: 'status', 'aria-live': 'polite', hidden: '' });
         this.body = el('div', { class: 'bw-body' });
         this.empty = el('div', { class: 'bw-empty' }, [el('strong', { text: 'Open a web page' }),
@@ -164,6 +170,15 @@ export class BrowserWorkspace {
         });
     }
     message(text = '') { this.status.textContent = text; this.status.hidden = !text; }
+    nativeStatus(view) {
+        this.message(view.state?.error || '');
+        if (!view.state?.badRequest) return;
+        const home = new URL(view.info.target).origin + '/';
+        this.status.append(' ', this.button('Start again', 'Start again at ' + home, () => {
+            this.message();
+            view.native.navigate(home);
+        }));
+    }
     show(raw = '') {
         let info;
         try { if (raw) info = resolveTarget(raw); }
@@ -201,6 +216,7 @@ export class BrowserWorkspace {
         this.visible = false;
         this.panel.hidden = true;
         this.views.get(this.active)?.chat?.setActive(false);
+        this.views.get(this.active)?.native?.setActive(false);
         this.app.termsEl.inert = false;
         if (sync) this.app._syncTabsUI();
     }
@@ -216,8 +232,13 @@ export class BrowserWorkspace {
             if (!page.target) this.close(page.id);
             return true;
         }
-        if (page.target !== info.target) {
-            this.dispose(page.id);
+        const view = this.views.get(page.id);
+        if (page.target !== info.target || view?.native) {
+            if (view?.native && !info.local && info.target.startsWith('https://')) {
+                view.info = info;
+                view.host = info.target;
+                view.native.navigate(savedTarget(info.target));
+            } else this.dispose(page.id);
             delete page.windowName;
             page.target = info.target;
             page.title = info.title;
@@ -257,17 +278,46 @@ export class BrowserWorkspace {
         for (const [id, view] of this.views) view.node.hidden = id !== this.active;
         if (page.target && !this.views.has(page.id)) this.createView(page);
         const current = this.views.get(page.id);
-        this.reloadButton.disabled = !page.target || !!(current?.info.agent && !current.chat);
-        this.backButton.hidden = !current?.chat;
-        this.loginButton.hidden = !current?.chat?.login.available;
+        this.updateNavigation(current);
+        if (current?.state?.error) this.nativeStatus(current);
         if (current?.host && page.draft == null) this.address.value = current.host;
-        for (const [id, view] of this.views) view.chat?.setActive(this.visible && id === this.active);
+        for (const [id, view] of this.views) {
+            view.chat?.setActive(this.visible && id === this.active);
+            view.native?.setActive(this.visible && id === this.active);
+        }
+    }
+    updateNavigation(view) {
+        this.reloadButton.disabled = !this.current?.target || !!(view?.info.agent && !view.chat && !view.native);
+        this.backButton.hidden = !view?.chat && !view?.native;
+        this.backButton.disabled = !!view?.native && !view.state?.back;
+        this.forwardButton.hidden = !view?.native;
+        this.forwardButton.disabled = !view?.state?.forward;
+        this.dismissButton.hidden = !view?.state?.popup;
+        this.loginButton.hidden = !view?.chat?.login.available;
+        this.address.setAttribute('aria-busy', String(!!view?.state?.loading));
+        this.windowButton.title = view?.native ? 'Open site in default browser' : 'Open or focus browser window';
+        this.windowButton.setAttribute('aria-label', this.windowButton.title);
     }
     createView(page) {
         const info = resolveTarget(page.target);
         const node = el('div', { class: 'bw-page', id: page.id, role: 'region', 'aria-label': info.title });
         const view = { node, info, abort: new AbortController() };
         this.views.set(page.id, view); this.body.append(node);
+        if (!info.local && !this.cfg._sandbox && info.target.startsWith('https://') && nativeBrowserAvailable()) {
+            node.classList.add('bw-native');
+            view.native = mountNativeBrowser({
+                node, url: savedTarget(page.target), signal: view.abort.signal,
+                onState: state => {
+                    view.state = state;
+                    if (state.address) view.host = state.address;
+                    if (this.selectedId !== page.id) return;
+                    if (view.host && page.draft == null) this.address.value = view.host;
+                    this.updateNavigation(view);
+                    this.nativeStatus(view);
+                },
+            });
+            return;
+        }
         if (info.agent) {
             if (this.cfg._sandbox) {
                 node.append(el('div', { class: 'bw-external' }, [el('strong', { text: info.title }),
@@ -319,11 +369,14 @@ export class BrowserWorkspace {
     reload(page = this.current) {
         if (!page?.target) return;
         const view = this.views.get(page.id);
+        if (view?.native) { view.native.reload(); return; }
         if (view?.chat) { view.chat.reload(); return; }
         view?.abort.abort(); view?.node.remove(); this.views.delete(page.id); this.render();
     }
     openWindow(page = this.current) {
         if (!page?.target) return;
+        const native = this.views.get(page.id)?.native;
+        if (native) { native.external(); return; }
         const info = resolveTarget(page.target);
         const src = info.local ? previewUrl(info.path, this.cfg) : info.target;
         try {

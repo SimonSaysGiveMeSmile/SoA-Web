@@ -247,6 +247,41 @@ sockets.on('connection', socket => {
         assert.equal(await page.locator('#tabs .bw-tab').count(), 2);
         await page.getByRole('button', { name: 'Close :5173 web tab', exact: true }).click();
         await page.getByRole('button', { name: 'Close :5174 web tab', exact: true }).click();
+        await page.evaluate(() => {
+            window.nativeEvents = [];
+            window.webkit = { messageHandlers: { soaBrowser: { postMessage: msg => nativeEvents.push(msg) } } };
+            qa.show('https://chatgpt.com/?token=discard');
+        });
+        await page.waitForFunction(() => nativeEvents.at(-1)?.action === 'place');
+        const firstPage = await page.evaluate(() => nativeEvents[0]);
+        assert.equal(firstPage.action, 'create');
+        assert.equal(firstPage.url, 'https://chatgpt.com/');
+        assert.equal(await page.locator('.bw-chat-screen, .bw-frame, .bw-signin:visible').count(), 0);
+        await page.locator('#new-tab').click();
+        await page.waitForFunction(() => nativeEvents.at(-1)?.action === 'hide');
+        await page.keyboard.press('Escape');
+        await page.waitForFunction(() => nativeEvents.at(-1)?.action === 'place');
+        await page.evaluate(() => qa.show('https://claude.ai/'));
+        await page.waitForFunction(id => nativeEvents.at(-1)?.action === 'place' && nativeEvents.at(-1).id !== id, firstPage.id);
+        await select('ChatGPT');
+        await page.waitForFunction(id => nativeEvents.filter(e => e.id === id).at(-1)?.action === 'place', firstPage.id);
+        assert.equal(await page.evaluate(() => nativeEvents.filter(e => e.action === 'create').length), 2);
+        await page.evaluate(id => window.dispatchEvent(new CustomEvent('soa-native-state', {
+            detail: { id, address: 'https://auth.openai.com/', popup: true, back: true },
+        })), firstPage.id);
+        assert.equal(await page.locator('.bw-address').inputValue(), 'https://auth.openai.com/');
+        await page.getByRole('button', { name: 'Close popup' }).click();
+        assert.equal(await page.evaluate(() => nativeEvents.at(-1).action), 'dismiss');
+        await page.evaluate(id => window.dispatchEvent(new CustomEvent('soa-native-state', {
+            detail: { id, error: 'Bad Request (400) from auth.openai.com.', badRequest: true },
+        })), firstPage.id);
+        await page.getByRole('button', { name: 'Start again at https://chatgpt.com/' }).click();
+        assert.equal(await page.evaluate(() => nativeEvents.filter(e => e.action === 'navigate').at(-1).url), 'https://chatgpt.com/');
+        await page.getByRole('button', { name: 'Close ChatGPT web tab' }).click();
+        await page.getByRole('button', { name: 'Close Claude web tab' }).click();
+        assert.equal(await page.evaluate(() => nativeEvents.filter(e => e.action === 'close').length), 2);
+        assert.doesNotMatch(await page.evaluate(() => JSON.stringify(nativeEvents)), /qa-pair|qa-unlock|discard/);
+        console.log('PASS: native tabs use separate pages, return space to menus and never start a stream or frame.');
         assert.ok(await page.locator('#terms').isVisible());
         assert.equal(await page.locator('#tabs .bw-tab').count(), 0);
         assert.equal(await page.locator('#tabs .tab.active').innerText(), 'SoA-Claude');
