@@ -1,6 +1,17 @@
 {
   "notes": [
     {
+      "id": "2026-12-22-chat-tabs",
+      "date": "2026-12-22",
+      "kind": "feature",
+      "title": "Chat sites inside web tabs",
+      "body": "Open ChatGPT, Claude or Gemini beside your terminals on a computer running the chat browser helper. Sign in once in the new tab. Switching tabs keeps your draft.",
+      "where": "Top bar → + → Web",
+      "surfaces": [
+        "desktop"
+      ]
+    },
+    {
       "id": "2026-12-20-inline-web-tabs",
       "date": "2026-12-20",
       "kind": "feature",
