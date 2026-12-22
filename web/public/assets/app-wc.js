@@ -16,11 +16,11 @@
 
 import { AudioFX } from '/assets/audiofx.js?v=18';
 import { t as tr, getLang, setLang, applyStatic, LANGS } from '/assets/i18n.js?v=35';
-import { mountSandboxSidebar } from '/assets/widgets.js?v=native-login-20261222';
+import { mountSandboxSidebar } from '/assets/widgets.js?v=webkit-tabs-20261222';
 import { openNewTabChooser, paintThemeAction, wireMoreMenu } from '/assets/desktopControls.js?v=inline-web-20261220';
-import { workspace } from '/assets/browserWorkspace.js?v=native-login-20261222';
+import { workspace } from '/assets/browserWorkspace.js?v=webkit-tabs-20261222';
 import { applyThemeAttr, resolveTheme, xtermTheme } from '/assets/theme.js?v=web-20261102';
-import { getSettings, onSettings, openSettingsModal, saveSettings } from '/assets/settings.js?v=native-login-20261222';
+import { getSettings, onSettings, openSettingsModal, saveSettings } from '/assets/settings.js?v=webkit-tabs-20261222';
 import { maybeFocus } from '/m/focusPolicy.js?v=web-20261102';
 // The WebContainer API is vendored into /assets/vendor (was esm.sh, but a
 // cross-origin static import makes the whole module graph — and therefore

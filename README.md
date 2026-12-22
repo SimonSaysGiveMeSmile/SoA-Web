@@ -22,6 +22,13 @@ Derived from [SoA-Prod](https://github.com/SimonSaysGiveMeSmile) (the desktop So
 - **Token-usage panel.** Per-session and per-project spend for Claude Code and Codex, with budget alerts and throttling.
 - **Auth.** Shared password with signed HttpOnly cookies, or delegate to an upstream proxy; the server refuses to start unauthenticated on a public interface.
 
+## SoA Desktop for Mac
+
+The optional [native Mac app](docs/browser-workspace.md#soa-desktop-for-mac) opens
+the same local terminal dashboard and gives each HTTPS Web tab a separate
+WebKit view. Build it on macOS 14 or later with `scripts/build-macos`. It uses
+your existing local daemon and requires no new service.
+
 ## Tech stack
 
 Node.js (>= 18), Express, `ws`, `node-pty`, `qrcode`, xterm.js, plain browser ES modules (no build step), Cloudflare Tunnel / ngrok for remote access, a Capacitor iOS shell in `mobile-ios/`, launchd plists for macOS supervision. Tests use `node:test`.

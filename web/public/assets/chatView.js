@@ -1,4 +1,4 @@
-import { mountLogin } from '/assets/chatLogin.js?v=native-login-20261222';
+import { mountLogin } from '/assets/chatLogin.js?v=webkit-tabs-20261222';
 
 // A top-level Chrome page on the paired computer, shown in the web tab.
 // The profile key belongs to this dashboard browser and backend. It never
