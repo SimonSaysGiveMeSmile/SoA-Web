@@ -1,11 +1,22 @@
 {
   "notes": [
     {
+      "id": "2026-12-22-native-sign-in",
+      "date": "2026-12-22",
+      "kind": "fix",
+      "title": "Sign in with Chrome on your Mac",
+      "body": "If Google blocks sign-in, choose Sign in and open Chrome on your Mac. Once signed in, choose Use in SoA to return to the same Web tab. Save any drafts first.",
+      "where": "Web tab → Sign in",
+      "surfaces": [
+        "desktop"
+      ]
+    },
+    {
       "id": "2026-12-22-chat-tabs",
       "date": "2026-12-22",
       "kind": "feature",
       "title": "Chat sites inside web tabs",
-      "body": "Open ChatGPT, Claude or Gemini beside your terminals on a computer running the chat browser helper. Sign in once in the new tab. Switching tabs keeps your draft.",
+      "body": "Open ChatGPT, Claude or Gemini beside your terminals on a computer running the chat browser helper. Switching tabs keeps your draft.",
       "where": "Top bar → + → Web",
       "surfaces": [
         "desktop"

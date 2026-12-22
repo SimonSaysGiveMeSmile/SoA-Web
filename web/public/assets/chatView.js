@@ -1,22 +1,27 @@
+import { mountLogin } from '/assets/chatLogin.js?v=native-login-20261222';
+
 // A top-level Chrome page on the paired computer, shown in the web tab.
 // The profile key belongs to this dashboard browser and backend. It never
 // goes in a URL, a saved web tab, or a request to the chat provider.
 function secret() {
     return [...crypto.getRandomValues(new Uint8Array(32))].map(n => n.toString(16).padStart(2, '0')).join('');
 }
-function profileKey(origin) {
+function profileKey(origin, site) {
     const key = 'soa_chat_profile:v1:' + origin;
     let id;
-    try { id = localStorage.getItem(key); } catch (_) {}
+    try { id = localStorage.getItem(key + ':' + site) || localStorage.getItem(key); } catch (_) {}
     if (/^[a-f0-9]{64}$/.test(id)) return id;
     id = secret();
     try { localStorage.setItem(key, id); } catch (_) {}
     return id;
 }
 
-export function mountChat({ node, title, url, endpoint, signal, onHost }) {
+export function mountChat({ node, title, url, endpoint, loginEndpoint, signal, onHost }) {
     const tab = secret();
-    const profile = profileKey(new URL(endpoint('ticket')).origin);
+    const origin = new URL(endpoint('ticket')).origin;
+    const host = new URL(url).hostname;
+    const site = host === 'chat.openai.com' ? 'chatgpt.com' : host;
+    let profile = profileKey(origin, site);
     const screen = document.createElement('img');
     screen.className = 'bw-chat-screen';
     screen.alt = title;
@@ -41,6 +46,21 @@ export function mountChat({ node, title, url, endpoint, signal, onHost }) {
 
     let ws, active = false, visible = false, attempt = 0, generation = 0, loaded = false;
     let timer, resizeTimer, messageTimer, currentImage, copiedAt = 0;
+    const login = mountLogin({
+        node, title, site, endpoint: loginEndpoint, signal, secret,
+        switchProfile(next) {
+            // Commit only after the separate Chrome has quit. Other live pages
+            // keep their old profile and drafts until they are reopened.
+            localStorage.setItem('soa_chat_profile:v1:' + origin + ':' + site, next);
+            send({ type: 'close' });
+            disconnect();
+            profile = next;
+            onHost(host);
+            screen.removeAttribute('src');
+            attempt = 0;
+            if (visible) connect();
+        },
+    });
     const bounds = () => ({ width: node.clientWidth, height: node.clientHeight });
     function send(data) {
         if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(data));
@@ -112,7 +132,7 @@ export function mountChat({ node, title, url, endpoint, signal, onHost }) {
                 }
                 let m;
                 try { m = JSON.parse(event.data); } catch (_) { return; }
-                if (m.host) onHost(m.host);
+                if (m.host) { onHost(m.host); login.onHost(m.host); }
                 if (m.notice) show(m.notice, false, true);
                 if (m.error) { disconnect(); show(m.error, true); }
                 if (m.selection && copiedAt && Date.now() - copiedAt < 3000) {
@@ -225,6 +245,7 @@ export function mountChat({ node, title, url, endpoint, signal, onHost }) {
             modifiers: (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0) });
     };
     return {
+        login,
         setActive(value) { active = value; sync(); },
         back() { send({ type: 'back' }); },
         reload() { if (loaded) send({ type: 'reload' }); else retry.click(); },

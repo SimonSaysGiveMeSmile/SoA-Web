@@ -1,6 +1,6 @@
 /** Device-local web tabs. Only the strip is shared with terminal sessions. */
 import { maybeFocus } from '/m/focusPolicy.js?v=web-20261102';
-import { mountChat } from '/assets/chatView.js?v=chat-tabs-20261222';
+import { mountChat } from '/assets/chatView.js?v=native-login-20261222';
 
 const LIMIT = 16;
 export const AGENT_SITES = [
@@ -136,10 +136,12 @@ export class BrowserWorkspace {
             oninput: () => { this.current.draft = this.address.value; } });
         this.backButton = this.button('←', 'Back in chat browser', () => this.views.get(this.active)?.chat?.back());
         this.reloadButton = this.button('↻', 'Reload active web page', () => this.reload());
+        this.loginButton = this.button('Sign in', 'Sign in using Chrome on this Mac', () => this.views.get(this.active)?.chat?.login.open());
+        this.loginButton.classList.add('bw-signin');
         this.windowButton = this.button('↗', 'Open or focus browser window', () => this.openWindow());
         const form = el('form', { class: 'bw-navigation', onsubmit: event => {
             event.preventDefault(); this.navigate(this.address.value);
-        } }, [this.backButton, this.reloadButton, this.address, el('button', { class: 'bw-btn', type: 'submit', text: 'Go' }), this.windowButton]);
+        } }, [this.backButton, this.reloadButton, this.address, el('button', { class: 'bw-btn', type: 'submit', text: 'Go' }), this.loginButton, this.windowButton]);
         this.status = el('div', { class: 'bw-status', role: 'status', 'aria-live': 'polite', hidden: '' });
         this.body = el('div', { class: 'bw-body' });
         this.empty = el('div', { class: 'bw-empty' }, [el('strong', { text: 'Open a web page' }),
@@ -257,6 +259,7 @@ export class BrowserWorkspace {
         const current = this.views.get(page.id);
         this.reloadButton.disabled = !page.target || !!(current?.info.agent && !current.chat);
         this.backButton.hidden = !current?.chat;
+        this.loginButton.hidden = !current?.chat?.login.available;
         if (current?.host && page.draft == null) this.address.value = current.host;
         for (const [id, view] of this.views) view.chat?.setActive(this.visible && id === this.active);
     }
@@ -275,6 +278,7 @@ export class BrowserWorkspace {
             view.chat = mountChat({
                 node, title: info.title, url: savedTarget(page.target), signal: view.abort.signal,
                 endpoint: action => previewUrl('/preview/6091/' + action, this.cfg),
+                loginEndpoint: action => previewUrl('/preview/6092/' + action, this.cfg),
                 onHost: host => {
                     // Show the actual sign-in origin, never its OAuth path or tokens.
                     view.host = host === new URL(info.target).hostname ? info.target : 'https://' + host + '/';
