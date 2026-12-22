@@ -38,12 +38,16 @@ test('web workspace rejects executable URLs, invalid ports and credentials in ad
     }
 });
 
-test('agent web sites use their signed-in browser window; lookalike domains stay separate', () => {
+test('agent sites select the in-tab browser only for trusted HTTPS hosts', () => {
     const { resolveTarget } = api();
     for (const url of ['https://chatgpt.com/c/test', 'https://claude.ai/chat/test', 'https://gemini.google.com/app']) {
-        assert.equal(resolveTarget(url).external, true);
+        assert.equal(resolveTarget(url).agent, true);
     }
-    assert.equal(resolveTarget('https://chatgpt.com.evil.example/').external, false);
+    for (const other of ['https://chatgpt.com.evil.example/', 'https://unrelated.chatgpt.com/', 'https://chatgpt.com:444/']) {
+        assert.equal(resolveTarget(other).agent, false);
+    }
+    assert.equal(resolveTarget('http://chatgpt.com/').target, 'https://chatgpt.com/');
+    assert.doesNotMatch(source, /requires its own browser window|if \(this.navigate\(site.url\)\) this.openWindow/);
     assert.equal(resolveTarget('example.com').target, 'https://example.com/');
 });
 

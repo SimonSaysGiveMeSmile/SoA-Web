@@ -1,5 +1,6 @@
 /** Device-local web tabs. Only the strip is shared with terminal sessions. */
 import { maybeFocus } from '/m/focusPolicy.js?v=web-20261102';
+import { mountChat } from '/assets/chatView.js?v=chat-tabs-20261222';
 
 const LIMIT = 16;
 export const AGENT_SITES = [
@@ -45,8 +46,9 @@ export function resolveTarget(raw) {
         return { target: url.href, title: `:${port}`, local: true,
             path: `/preview/${port}${url.pathname}${url.search}${url.hash}` };
     }
-    const agent = AGENT_SITES.find(site => site.hosts.some(h => url.hostname === h || url.hostname.endsWith('.' + h)));
-    return { target: url.href, title: agent ? agent.title : url.hostname, local: false, external: !!agent };
+    const agent = !url.port && AGENT_SITES.find(site => site.hosts.includes(url.hostname));
+    if (agent) url.protocol = 'https:';
+    return { target: url.href, title: agent ? agent.title : url.hostname, local: false, agent: !!agent };
 }
 
 // Bookmarks never include SoA pairing credentials or OAuth/login secrets.
@@ -132,16 +134,17 @@ export class BrowserWorkspace {
             placeholder: this.cfg._sandbox ? 'Web address' : 'Web address or localhost:port',
             'aria-label': 'Web address', autocomplete: 'off', spellcheck: 'false',
             oninput: () => { this.current.draft = this.address.value; } });
+        this.backButton = this.button('←', 'Back in chat browser', () => this.views.get(this.active)?.chat?.back());
         this.reloadButton = this.button('↻', 'Reload active web page', () => this.reload());
         this.windowButton = this.button('↗', 'Open or focus browser window', () => this.openWindow());
         const form = el('form', { class: 'bw-navigation', onsubmit: event => {
             event.preventDefault(); this.navigate(this.address.value);
-        } }, [this.reloadButton, this.address, el('button', { class: 'bw-btn', type: 'submit', text: 'Go' }), this.windowButton]);
+        } }, [this.backButton, this.reloadButton, this.address, el('button', { class: 'bw-btn', type: 'submit', text: 'Go' }), this.windowButton]);
         this.status = el('div', { class: 'bw-status', role: 'status', 'aria-live': 'polite', hidden: '' });
         this.body = el('div', { class: 'bw-body' });
         this.empty = el('div', { class: 'bw-empty' }, [el('strong', { text: 'Open a web page' }),
-            el('div', { class: 'bw-agents' }, AGENT_SITES.map(site => this.button(site.title + ' ↗', `Open ${site.title}`, () => {
-                if (this.navigate(site.url)) this.openWindow();
+            el('div', { class: 'bw-agents' }, AGENT_SITES.map(site => this.button(site.title, `Open ${site.title}`, () => {
+                this.navigate(site.url);
             }))) ]);
         this.body.append(this.empty);
         this.panel.append(form, this.status, this.body);
@@ -195,6 +198,7 @@ export class BrowserWorkspace {
         if (!this.visible) return;
         this.visible = false;
         this.panel.hidden = true;
+        this.views.get(this.active)?.chat?.setActive(false);
         this.app.termsEl.inert = false;
         if (sync) this.app._syncTabsUI();
     }
@@ -250,18 +254,33 @@ export class BrowserWorkspace {
         this.windowButton.disabled = !page.target;
         for (const [id, view] of this.views) view.node.hidden = id !== this.active;
         if (page.target && !this.views.has(page.id)) this.createView(page);
-        this.reloadButton.disabled = !page.target || !!this.views.get(page.id)?.info.external;
+        const current = this.views.get(page.id);
+        this.reloadButton.disabled = !page.target || !!(current?.info.agent && !current.chat);
+        this.backButton.hidden = !current?.chat;
+        if (current?.host && page.draft == null) this.address.value = current.host;
+        for (const [id, view] of this.views) view.chat?.setActive(this.visible && id === this.active);
     }
     createView(page) {
         const info = resolveTarget(page.target);
         const node = el('div', { class: 'bw-page', id: page.id, role: 'region', 'aria-label': info.title });
         const view = { node, info, abort: new AbortController() };
         this.views.set(page.id, view); this.body.append(node);
-        if (info.external) {
-            node.append(el('div', { class: 'bw-external' }, [el('strong', { text: info.title }),
-                el('p', { text: 'This site requires its own browser window.' }),
-                this.button(`Open ${info.title} ↗`, `Open or focus ${info.title}`, () => this.openWindow(page)),
-                el('span', { text: 'Uses your browser’s existing sign-in.' })]));
+        if (info.agent) {
+            if (this.cfg._sandbox) {
+                node.append(el('div', { class: 'bw-external' }, [el('strong', { text: info.title }),
+                    el('p', { text: 'Connect a computer to use chat inside this tab.' }),
+                    this.button('Open in browser ↗', 'Open or focus ' + info.title, () => this.openWindow(page))]));
+                return;
+            }
+            view.chat = mountChat({
+                node, title: info.title, url: savedTarget(page.target), signal: view.abort.signal,
+                endpoint: action => previewUrl('/preview/6091/' + action, this.cfg),
+                onHost: host => {
+                    // Show the actual sign-in origin, never its OAuth path or tokens.
+                    view.host = host === new URL(info.target).hostname ? info.target : 'https://' + host + '/';
+                    if (this.selectedId === page.id && page.draft == null) this.address.value = view.host;
+                },
+            });
             return;
         }
         const frame = el('iframe', { class: 'bw-frame', title: info.title, referrerpolicy: 'no-referrer',
@@ -296,7 +315,7 @@ export class BrowserWorkspace {
     reload(page = this.current) {
         if (!page?.target) return;
         const view = this.views.get(page.id);
-        if (view?.info.external) { this.openWindow(page); return; }
+        if (view?.chat) { view.chat.reload(); return; }
         view?.abort.abort(); view?.node.remove(); this.views.delete(page.id); this.render();
     }
     openWindow(page = this.current) {

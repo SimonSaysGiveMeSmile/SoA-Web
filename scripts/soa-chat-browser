@@ -1,0 +1,12 @@
+#!/usr/bin/env node
+// Optional local helper for interactive + → Web chat tabs. No public listener.
+const { stateFile } = require('../server/src/stateDir');
+const { createService } = require('../server/src/chatService');
+const port = Number(process.env.SOA_WEB_PORT) || 4010;
+const origins = ['https://www.s0a.app', 'https://s0a.app',
+    'http://localhost:' + port, 'http://127.0.0.1:' + port,
+    ...(process.env.SOA_WEB_ALLOWED_ORIGINS || '').split(',').map(s => s.trim()).filter(Boolean)];
+const service = createService({ root: stateFile('chat-profiles'), origins });
+service.server.listen(6091, '127.0.0.1');
+process.once('SIGTERM', service.close);
+process.once('SIGINT', service.close);

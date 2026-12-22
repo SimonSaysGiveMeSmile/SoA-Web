@@ -387,4 +387,4 @@ function mount(app, requireAuthed, sessions, { isLocal } = {}) {
     });
 }
 
-module.exports = { mount, localOrAuthed, command, subscribe, subscribeAll, unsubscribe, unsubscribeAll, teardown, teardownAll, listInstances, ensure };
+module.exports = { findChrome, mount, localOrAuthed, command, subscribe, subscribeAll, unsubscribe, unsubscribeAll, teardown, teardownAll, listInstances, ensure };

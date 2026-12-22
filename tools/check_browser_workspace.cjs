@@ -55,6 +55,10 @@ const server = http.createServer((req, res) => {
         if (url.searchParams.get('t') !== 'qa-pair' || url.searchParams.get('u') !== 'qa-unlock') {
             res.statusCode = 401; res.end('Needs pairing and password'); return;
         }
+        if (url.pathname === '/preview/6091/ticket' && req.method === 'POST' && req.headers['x-soa-chat'] === '1') {
+            res.setHeader('content-type', 'application/json');
+            res.end(JSON.stringify({ ticket: 'd'.repeat(64) })); return;
+        }
         res.setHeader('content-type', 'text/html');
         res.end('<!doctype html><body><h1>Local app</h1><input aria-label="Draft" placeholder="Draft"><script>window.instanceId=Math.random()</script></body>');
         return;
@@ -68,6 +72,19 @@ const server = http.createServer((req, res) => {
     fs.createReadStream(file).pipe(res);
 });
 
+const events = [];
+const sockets = new (require('ws').WebSocketServer)({ server, path: '/preview/6091/view' });
+sockets.on('connection', socket => {
+    socket.on('message', raw => {
+        const data = JSON.parse(raw);
+        events.push(data);
+        if (data.type === 'start') {
+            socket.send(JSON.stringify({ host: new URL(data.url).hostname }));
+            socket.send(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64'));
+        }
+    });
+});
+
 (async () => {
     fs.mkdirSync(output, { recursive: true });
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -76,7 +93,7 @@ const server = http.createServer((req, res) => {
     try {
         browser = await chromium.launch({ headless: true, executablePath: process.env.SOA_BROWSER_EXECUTABLE || undefined });
         page = await browser.newPage({ viewport: { width: 1440, height: 950 } });
-        page.setDefaultTimeout(10000);
+        page.setDefaultTimeout(20000);
         const errors = [];
         page.on('pageerror', error => errors.push(error.message));
         await page.goto(base);
@@ -108,26 +125,35 @@ const server = http.createServer((req, res) => {
         console.log('PASS: authenticated local preview; draft survives web tab/session switching and hide/show.');
 
         await newWeb();
+        await page.evaluate(() => { window.opens = 0; window.open = () => { window.opens++; return null; }; });
+        await page.getByRole('button', { name: 'Open ChatGPT', exact: true }).click();
+        const screen = page.locator('.bw-chat:not([hidden]) .bw-chat-screen[src]');
+        await screen.waitFor();
+        assert.equal(events[0].url, 'https://chatgpt.com/');
+        assert.equal(await page.evaluate(() => opens), 0);
+        assert.equal(await page.locator('.bw-page:not([hidden]) iframe').count(), 0);
+        await screen.click();
+        await page.keyboard.type('draft');
+        await page.keyboard.insertText('美');
+        await page.getByRole('button', { name: 'SoA-Codex', exact: true }).click();
+        await select('ChatGPT');
+        await page.waitForTimeout(180);
+        assert.equal(events.filter(e => e.type === 'start').length, 1);
+        assert.ok(events.some(e => e.type === 'pause'));
+        assert.equal(events.at(-1).type, 'view');
+        assert.equal(events.filter(e => e.type === 'key' && !e.up).map(e => e.key).join(''), 'draft');
+        assert.ok(events.some(e => e.type === 'text' && e.text === '美'));
+        assert.doesNotMatch(JSON.stringify(events), /qa-pair|qa-unlock/);
         await page.getByRole('textbox', { name: 'Web address' }).fill('https://claude.ai/chat/qa-thread');
         await page.getByRole('button', { name: 'Go', exact: true }).click();
-        assert.equal(await page.locator('.bw-page:not([hidden]) iframe').count(), 0);
-        assert.equal(await page.getByRole('button', { name: 'Open or focus Claude', exact: true }).count(), 1);
-        await page.evaluate(() => {
-            window.opens = [];
-            window.popup = { closed: false, location: { href: 'about:blank' }, focus() { this.focusCount = (this.focusCount || 0) + 1; } };
-            window.open = (url, name) => { window.opens.push({ url, name }); return window.popup; };
-        });
-        await page.getByRole('button', { name: 'Open or focus Claude', exact: true }).click();
-        await page.evaluate(() => { popup.location.href = 'https://claude.ai/chat/unsent'; });
-        await page.getByRole('button', { name: 'Open or focus Claude', exact: true }).click();
-        assert.equal(await page.evaluate(() => opens.length), 1);
-        assert.equal(await page.evaluate(() => popup.location.href), 'https://claude.ai/chat/unsent');
-        assert.equal(await page.evaluate(() => popup.opener), null);
-        console.log('PASS: agent sites use a reusable browser companion without resetting a conversation.');
+        await screen.waitFor();
+        assert.equal(events.filter(e => e.type === 'start').at(-1).url, 'https://claude.ai/chat/qa-thread');
+        assert.equal(await page.evaluate(() => opens), 0);
+        console.log('PASS: ChatGPT and Claude stay inline, keyboard input stays in the tab, and background streams pause.');
 
         await page.getByRole('textbox', { name: 'Web address' }).fill('javascript:alert(1)');
         await page.getByRole('button', { name: 'Go', exact: true }).click();
-        assert.match(await page.getByRole('status').innerText(), /http or https/);
+        assert.match(await page.locator('.bw-status').innerText(), /http or https/);
         await page.evaluate(() => { window.terminalKeys = 0; });
         await page.getByRole('textbox', { name: 'Web address' }).fill('5173');
         await page.getByRole('textbox', { name: 'Web address' }).press('a');
@@ -191,6 +217,8 @@ const server = http.createServer((req, res) => {
         throw error;
     } finally {
         if (browser) await browser.close();
+        for (const socket of sockets.clients) socket.terminate();
+        sockets.close();
         await new Promise(resolve => server.close(resolve));
     }
 })().catch(error => { console.error(error); process.exitCode = 1; });

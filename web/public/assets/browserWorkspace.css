@@ -34,3 +34,21 @@
     .bw-btn { padding: 7px; }
 }
 @media (pointer: coarse) { .bw-btn { min-height: 40px; } }
+
+/* A private browser is the tab content. Its address stays in the shared toolbar. */
+.bw-chat { position: relative; min-height: 0; overflow: hidden; }
+.bw-chat-screen { position: absolute; inset: 0; width: 100%; height: 100%; user-select: none; touch-action: none; }
+.bw-chat-screen:not([src]), .bw-chat-overlay[hidden], .bw-panel .bw-btn[hidden] { display: none; }
+.bw-panel .bw-chat-key {
+    position: absolute; bottom: 0; left: 0; width: 1px; height: 1px; opacity: 0;
+    padding: 0; border: 0; resize: none; pointer-events: none; font-size: 16px;
+}
+.bw-chat-overlay {
+    position: absolute; inset: 0; display: flex; flex-direction: column; gap: 14px;
+    align-items: center; justify-content: center; padding: 16px; text-align: center;
+    background: var(--soa-bg); color: var(--soa-fg); font: 13px/1.5 var(--font-display);
+}
+.bw-chat-overlay.is-notice {
+    inset: auto 12px 12px; padding: 10px; border-radius: 8px;
+    background: var(--soa-bg-panel); border: 1px solid var(--soa-line); pointer-events: none;
+}
