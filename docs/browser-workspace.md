@@ -1,6 +1,6 @@
 # Web tabs
 
-Choose **+ → Web** on the desktop dashboard and enter an address. The **+**
+Open [the web app](https://www.s0a.app) and choose **+ → Web**. Enter an address or choose a chat provider. The **+**
 button stays visible even when the toolbar is collapsed. Each page has a globe
 and its own close button in the terminal tab strip. Select a terminal to return
 to your CLI or Chat view. Use **+ → Web** again for another page.
@@ -15,11 +15,13 @@ to your CLI or Chat view. Use **+ → Web** again for another page.
   stay out of terminal sorting, archiving, broadcasts, and server snapshots.
 - Up to 16 saved pages return on dashboard reload and load when selected.
   Blank tabs and unsent drafts only last until you close the page or reload.
-- Choose **ChatGPT**, **Claude** or **Gemini** on a new web tab. In SoA Desktop
-  for Mac, the site opens directly in WebKit. In a browser dashboard, the chat
-  helper streams the live site from the paired computer.
-  For Google sign-in, follow the steps below. Switching to a terminal
-  pauses the stream and keeps your draft. Close the tab to end that page.
+- **ChatGPT**, **Claude** and **Gemini** stream from your paired computer
+  in the web app. No SoA Desktop installation is needed. Switching to a
+  terminal pauses the stream and keeps your draft. Closing the tab ends the page.
+- Sign in on the provider's page. If you see **Bad Request**, choose
+  **Start again** on a sign-in page or **Home** on the chat site. This opens
+  the provider's homepage in the same tab and keeps the profile. Unsent
+  text in that tab is lost. Switching tabs leaves drafts intact.
 - **←** goes back within a chat, **↻** reloads it, and **↗** is optional.
   Use **↗** for file uploads, native media, or a sign-in method that requires
   a different browser. That window has its own login. A sandbox without a
@@ -87,8 +89,8 @@ Google [may reject sign-in in embedded or software-controlled browsers](https://
 When the dashboard connects to the Mac over localhost, the optional sign-in
 helper lets you sign in directly in Chrome.
 
-1. In the ChatGPT, Claude or Gemini tab, choose **Sign in → Open Chrome**.
-   Visiting Google Accounts in a chat also offers this choice.
+1. If the provider blocks in-tab login, choose **Chrome sign-in → Open Chrome**.
+   The separate window only opens when you ask for it.
 2. Sign in on the provider's site in the separate Chrome window. Complete any
    verification there. You can keep using Chrome until you are ready to switch.
 3. When you see your chat, save any drafts. Return to the dashboard and choose

@@ -1,4 +1,4 @@
-import { mountLogin } from '/assets/chatLogin.js?v=webkit-tabs-20261222';
+import { mountLogin } from '/assets/chatLogin.js?v=web-recovery-20261222';
 
 // A top-level Chrome page on the paired computer, shown in the web tab.
 // The profile key belongs to this dashboard browser and backend. It never
@@ -17,7 +17,7 @@ function profileKey(origin, site) {
 }
 
 export function mountChat({ node, title, url, endpoint, loginEndpoint, signal, onHost }) {
-    const tab = secret();
+    let tab = secret();
     const origin = new URL(endpoint('ticket')).origin;
     const host = new URL(url).hostname;
     const site = host === 'chat.openai.com' ? 'chatgpt.com' : host;
@@ -52,13 +52,8 @@ export function mountChat({ node, title, url, endpoint, loginEndpoint, signal, o
             // Commit only after the separate Chrome has quit. Other live pages
             // keep their old profile and drafts until they are reopened.
             localStorage.setItem('soa_chat_profile:v1:' + origin + ':' + site, next);
-            send({ type: 'close' });
-            disconnect();
             profile = next;
-            onHost(host);
-            screen.removeAttribute('src');
-            attempt = 0;
-            if (visible) connect();
+            reopen(url);
         },
     });
     const bounds = () => ({ width: node.clientWidth, height: node.clientHeight });
@@ -79,6 +74,21 @@ export function mountChat({ node, title, url, endpoint, loginEndpoint, signal, o
         ws?.close();
         ws = null;
         loaded = false;
+    }
+    function reopen(nextUrl) {
+        // A reconnect reattaches the old Chrome page for 90 seconds. Use a
+        // fresh page ID here to leave the failed redirect, retaining login.
+        send({ type: 'close' });
+        disconnect();
+        tab = secret();
+        url = nextUrl;
+        onHost(new URL(url).hostname, url);
+        screen.removeAttribute('src');
+        if (currentImage) URL.revokeObjectURL(currentImage);
+        currentImage = null;
+        input.value = '';
+        copiedAt = attempt = 0;
+        if (visible) connect();
     }
     function failure(reason) {
         disconnect();
@@ -132,7 +142,7 @@ export function mountChat({ node, title, url, endpoint, loginEndpoint, signal, o
                 }
                 let m;
                 try { m = JSON.parse(event.data); } catch (_) { return; }
-                if (m.host) { onHost(m.host); login.onHost(m.host); }
+                if (m.host) onHost(m.host, url);
                 if (m.notice) show(m.notice, false, true);
                 if (m.error) { disconnect(); show(m.error, true); }
                 if (m.selection && copiedAt && Date.now() - copiedAt < 3000) {
@@ -247,6 +257,7 @@ export function mountChat({ node, title, url, endpoint, loginEndpoint, signal, o
     return {
         login,
         setActive(value) { active = value; sync(); },
+        restart() { reopen('https://' + site + '/'); },
         back() { send({ type: 'back' }); },
         reload() { if (loaded) send({ type: 'reload' }); else retry.click(); },
     };

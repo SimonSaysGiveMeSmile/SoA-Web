@@ -58,6 +58,21 @@ test('saved bookmarks drop pairing and login secrets but preserve normal page st
     assert.equal(url.hash, '');
 });
 
+test('chat callbacks are never reopened as bookmarks with expired or missing sign-in state', () => {
+    const { resolveTarget, savedTarget } = api();
+    for (const [raw, home] of [
+        ['https://chatgpt.com/api/auth/callback/openai?code=used&state=old', 'https://chatgpt.com/'],
+        ['https://chat.openai.com/auth/callback?error=expired', 'https://chatgpt.com/'],
+        ['https://claude.ai/oauth/callback?code=old', 'https://claude.ai/'],
+        ['https://gemini.google.com/auth/callback', 'https://gemini.google.com/'],
+    ]) {
+        assert.equal(resolveTarget(raw).target, home);
+        assert.equal(savedTarget(raw), home);
+    }
+    assert.equal(savedTarget('https://example.com/auth/callback?welcome=1'), 'https://example.com/auth/callback?welcome=1');
+    assert.equal(savedTarget('https://claude.ai/chat/thread#auth'), 'https://claude.ai/chat/thread#auth');
+});
+
 test('restored web pages are bounded, validated and scoped to each connected computer', () => {
     const a = api(JSON.stringify({ pages: [{ target: 'javascript:bad' }, { target: 'https://claude.ai/chat/a' },
         { target: 'https://claude.ai/chat/a' }, { target: '5173' }], activeIndex: 1 }), { _resolvedBackend: 'https://one.ts.net' });

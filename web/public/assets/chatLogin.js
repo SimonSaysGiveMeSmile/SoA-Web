@@ -32,7 +32,7 @@ export function mountLogin({ node, title, site, endpoint, signal, switchProfile,
         heading.textContent = id ? 'Finish in Chrome' : 'Sign in to ' + title;
         message.textContent = id
             ? 'Sign in to ' + title + ' in the new Chrome window. Use in SoA closes that window and reloads this tab. Save any drafts first.'
-            : 'Google may block sign-in here. Use a separate Chrome window, then return to this tab. Your sign-in stays in a dedicated profile on this Mac.';
+            : 'If sign-in fails here, finish in a separate Chrome window on this Mac, then return to this tab. Chrome uses a dedicated profile.';
         primary.textContent = id ? 'Use in SoA' : 'Open Chrome';
         secondary.textContent = id ? 'Discard sign-in' : 'Back';
         status.textContent = error;
@@ -93,8 +93,5 @@ export function mountLogin({ node, title, site, endpoint, signal, switchProfile,
     return {
         available: local,
         open() { if (local && !busy) { show(); primary.focus({ preventScroll: true }); } },
-        onHost(host) {
-            if (local && !busy && panel.hidden && ['accounts.google.com', 'accounts.google.ca'].includes(host)) show();
-        },
     };
 }
