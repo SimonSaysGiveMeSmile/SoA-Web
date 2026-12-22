@@ -9,11 +9,12 @@ const { chromium } = require('playwright');
 const root = path.resolve(__dirname, '../web/public');
 const output = process.env.SOA_BROWSER_QA_DIR || path.join(require('node:os').tmpdir(), 'soa-browser-workspace-qa');
 const seen = [];
+const logins = [];
 const index = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
 const header = index.slice(index.indexOf('<header class="topbar">'), index.indexOf('</header>', index.indexOf('<header class="topbar">')) + 9);
 const fixture = `<!doctype html><html data-ui="minimal" data-theme="dark"><head><meta charset="utf-8">
 <link rel="stylesheet" href="/assets/styles.css"><link rel="stylesheet" href="/assets/sidebar.css">
-<link rel="stylesheet" href="/assets/minimal.css"><link rel="stylesheet" href="/assets/desktop-packs.css">
+<link rel="stylesheet" href="/assets/design-packs.css"><link rel="stylesheet" href="/assets/minimal.css"><link rel="stylesheet" href="/assets/desktop-packs.css">
 <link rel="stylesheet" href="/assets/browserWorkspace.css"><link rel="stylesheet" href="/assets/voice-control.css">
 <style>.qa-terminal{padding:24px;font:14px/1.7 monospace;color:var(--soa-fg)}</style></head>
 <body><div class="shell" id="shell">${header}
@@ -54,6 +55,17 @@ const server = http.createServer((req, res) => {
         if (url.pathname === '/preview/5999/') { res.setHeader('content-type', 'application/json'); res.end('{}'); return; }
         if (url.searchParams.get('t') !== 'qa-pair' || url.searchParams.get('u') !== 'qa-unlock') {
             res.statusCode = 401; res.end('Needs pairing and password'); return;
+        }
+        if (url.pathname.startsWith('/preview/6092/') && req.method === 'POST' && req.headers['x-soa-chat'] === '1') {
+            let body = '';
+            req.on('data', chunk => { body += chunk; });
+            req.on('end', () => {
+                const action = url.pathname.split('/').pop();
+                logins.push({ action, ...JSON.parse(body) });
+                res.setHeader('content-type', 'application/json');
+                res.end(JSON.stringify(action === 'use' ? { profile: 'b'.repeat(64) } : { opened: true }));
+            });
+            return;
         }
         if (url.pathname === '/preview/6091/ticket' && req.method === 'POST' && req.headers['x-soa-chat'] === '1') {
             res.setHeader('content-type', 'application/json');
@@ -144,10 +156,50 @@ sockets.on('connection', socket => {
         assert.equal(events.filter(e => e.type === 'key' && !e.up).map(e => e.key).join(''), 'draft');
         assert.ok(events.some(e => e.type === 'text' && e.text === '美'));
         assert.doesNotMatch(JSON.stringify(events), /qa-pair|qa-unlock/);
+        const sign = page.getByRole('button', { name: 'Sign in using Chrome on this Mac' });
+        const open = page.getByRole('button', { name: 'Open Chrome', exact: true });
+        const use = page.getByRole('button', { name: 'Use in SoA', exact: true });
+        const original = events[0].profile;
+        for (const ws of sockets.clients) ws.send(JSON.stringify({ host: 'accounts.google.com' }));
+        await open.waitFor();
+        assert.equal(logins.length, 0);
+        await page.setViewportSize({ width: 390, height: 520 });
+        for (const ui of ['tron', 'liquid', 'brutalist', 'classic', 'dos', 'macos27', 'windows11', 'neumorphism', 'minimal']) {
+            await page.evaluate(ui => { document.documentElement.dataset.ui = ui; }, ui);
+            const fits = await page.evaluate(() => ['.bw-navigation', '.bw-login:not([hidden])'].every(sel => {
+                const el = document.querySelector(sel);
+                return el.scrollWidth <= el.clientWidth + 1;
+            }));
+            assert.ok(fits, 'Sign-in fits the narrow tab in ' + ui);
+        }
+        await page.screenshot({ path: path.join(output, 'narrow-login.png') });
+        await page.setViewportSize({ width: 1440, height: 950 });
+        await open.click();
+        await use.waitFor();
+        assert.equal(logins[0].site, 'chatgpt.com');
+        await page.getByRole('button', { name: 'Discard sign-in' }).click();
+        await use.waitFor({ state: 'hidden' });
+        assert.equal(events.filter(e => e.type === 'start').length, 1);
+        await sign.click();
+        await open.click();
+        await use.waitFor();
+        await page.getByRole('button', { name: 'SoA-Codex', exact: true }).click();
+        await select('ChatGPT');
+        await use.click();
+        await use.waitFor({ state: 'hidden' });
+        await screen.waitFor();
+        assert.deepEqual(logins.map(row => row.action), ['start', 'cancel', 'start', 'use']);
+        assert.equal(logins[2].id, logins[3].id);
+        assert.notEqual(logins[0].id, logins[2].id);
+        assert.equal(events.filter(e => e.type === 'start').at(-1).profile, 'b'.repeat(64));
+        assert.ok(seen.every(url => !url.href.includes(logins[2].id)));
+        assert.ok(!(await page.evaluate(() => JSON.stringify(sessionStorage))).includes(logins[2].id));
+        console.log('PASS: Google handoff prompts first, cancel keeps the page, and confirmation reopens only the chosen provider.');
         await page.getByRole('textbox', { name: 'Web address' }).fill('https://claude.ai/chat/qa-thread');
         await page.getByRole('button', { name: 'Go', exact: true }).click();
         await screen.waitFor();
         assert.equal(events.filter(e => e.type === 'start').at(-1).url, 'https://claude.ai/chat/qa-thread');
+        assert.equal(events.filter(e => e.type === 'start').at(-1).profile, original);
         assert.equal(await page.evaluate(() => opens), 0);
         console.log('PASS: ChatGPT and Claude stay inline, keyboard input stays in the tab, and background streams pause.');
 

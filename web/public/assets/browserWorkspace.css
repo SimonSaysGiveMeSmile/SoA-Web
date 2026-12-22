@@ -52,3 +52,15 @@
     inset: auto 12px 12px; padding: 10px; border-radius: 8px;
     background: var(--soa-bg-panel); border: 1px solid var(--soa-line); pointer-events: none;
 }
+
+.bw-login {
+    position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center;
+    justify-content: safe center; gap: 12px; padding: 20px; overflow: auto; text-align: center;
+    background: var(--soa-bg); color: var(--soa-fg); font: 13px/1.55 var(--font-display);
+}
+.bw-login[hidden], .bw-login [hidden] { display: none; }
+.bw-login strong { font-size: 18px; }
+.bw-login p, .bw-login span { max-width: 44ch; margin: 0; }
+.bw-login p { opacity: .82; }
+.bw-login .bw-btn:first-child, .bw-signin, .bw-login span { color: var(--soa-accent); }
+.bw-login .bw-btn:first-child { border-color: currentColor; }

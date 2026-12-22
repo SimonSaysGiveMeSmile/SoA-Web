@@ -1,0 +1,9 @@
+#!/usr/bin/env node
+// Optional interactive login companion. This is local to the signed-in Mac.
+const { stateFile } = require('../server/src/stateDir');
+const { createLoginService } = require('../server/src/chatLogin');
+const port = Number(process.env.SOA_WEB_PORT) || 4010;
+const origins = ['https://www.s0a.app', 'https://s0a.app',
+    'http://localhost:' + port, 'http://127.0.0.1:' + port];
+const server = createLoginService({ root: stateFile('chat-profiles'), origins });
+server.listen(6092, '127.0.0.1');

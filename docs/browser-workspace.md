@@ -17,7 +17,7 @@ to your CLI or Chat view. Use **+ → Web** again for another page.
   Blank tabs and unsent drafts only last until you close the page or reload.
 - Choose **ChatGPT**, **Claude** or **Gemini** on a new web tab. On a paired
   computer with the chat helper installed, the live site opens inside SoA.
-  Sign in directly with the provider on first use. Switching to a terminal
+  For Google sign-in, follow the steps below. Switching to a terminal
   pauses the stream and keeps your draft. Close the tab to end that page.
 - **←** goes back within a chat, **↻** reloads it, and **↗** is optional.
   Use **↗** for file uploads, native media, or a sign-in method that requires
@@ -32,6 +32,34 @@ key, with a separate sandbox collection. Pairing and login parameters are
 stripped from bookmarks. Local previews use the existing authenticated
 `/preview/<port>/` route. External sites receive neither pairing nor unlock
 credentials from SoA.
+
+## Sign in on the Mac
+
+Google [may reject sign-in in embedded or software-controlled browsers](https://support.google.com/accounts/answer/7675428?hl=en).
+When the dashboard connects to the Mac over localhost, the optional sign-in
+helper lets you sign in directly in Chrome.
+
+1. In the ChatGPT, Claude or Gemini tab, choose **Sign in → Open Chrome**.
+   Visiting Google Accounts in a chat also offers this choice.
+2. Sign in on the provider's site in the separate Chrome window. Complete any
+   verification there. You can keep using Chrome until you are ready to switch.
+3. When you see your chat, save any drafts. Return to the dashboard and choose
+   **Use in SoA**. This quits just the dedicated Chrome instance and reopens
+   the provider in the same Web tab. **Discard sign-in** closes the new
+   instance and discards its temporary profile, keeping the original tab.
+
+The native window uses a new Chrome profile on this Mac. SoA never attaches
+browser controls during this step or reads or transfers cookies. After you
+switch, the streamed tab uses the same profile. Only the provider can confirm
+a login or decide how long it lasts. Other open pages keep their profiles
+and drafts. New tabs for this provider use the selected profile. The **↗**
+button opens your regular browser separately and does not transfer a login.
+
+The sign-in helper listens on 127.0.0.1:6092. It accepts only trusted local
+dashboard requests, rejects forwarded requests and opens fixed provider
+homepages. It cannot launch arbitrary URLs or select an existing profile.
+An unclaimed profile expires 30 minutes after its Chrome instance exits.
+The Mac sign-in control is unavailable over a remote or VM connection.
 
 ## Private chat browser
 
@@ -53,21 +81,25 @@ A dropped connection has 90 seconds to rejoin its live page. A dashboard reload
 opens fresh pages. There is no database migration or daemon restart.
 
 For a standard local installation with Google Chrome, from the repository root,
-install the helper once for the signed-in Mac user.
+install each missing helper once for the signed-in Mac user.
 
 ```sh
 cp deploy/launchd/com.soa-web.chat-browser.plist ~/Library/LaunchAgents/
 launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.soa-web.chat-browser.plist
+cp deploy/launchd/com.soa-web.chat-login.plist ~/Library/LaunchAgents/
+launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.soa-web.chat-login.plist
 ```
 
 For development, set `SOA_WEB_STATE_DIR` and `SOA_WEB_PORT` to match the
-daemon, then run `node scripts/soa-chat-browser` in the same account.
+daemon, then run `node scripts/soa-chat-browser` and `node scripts/soa-chat-login` in the same account.
 Defaults support the production dashboard and loopback daemon origins. Only
 add trusted dashboard origins to `SOA_WEB_ALLOWED_ORIGINS`. Do not publish
 or forward the helper port. To stop the helper, use
 `launchctl bootout "gui/$(id -u)/com.soa-web.chat-browser"` and remove its
-LaunchAgent plist. This leaves the Chrome profile data intact.
+LaunchAgent plist. To disable only native sign-in, finish pending sign-ins,
+then use `launchctl bootout "gui/$(id -u)/com.soa-web.chat-login"` and remove
+its plist. Existing chat profiles remain intact.
 
-Run `node --test server/test/browserWorkspace.test.js server/test/chatBrowser.test.js server/test/chatService.test.js`
+Run `node --test server/test/browserWorkspace.test.js server/test/chatBrowser.test.js server/test/chatService.test.js server/test/chatLogin.test.js`
 and `node tools/check_browser_workspace.cjs` with Playwright and Chromium.
 Set `SOA_BROWSER_EXECUTABLE` to use a locally installed Chrome.
