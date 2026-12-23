@@ -12,7 +12,7 @@ import { QuotaAccountsView } from '/m/quotaAccountsView.js?v=usage-hover-2026110
  */
 
 import { t as tr } from '/assets/i18n.js?v=35';
-import { getSettings, saveSettings, onSettings } from '/assets/settings.js?v=web-recovery-20261222';
+import { getSettings, saveSettings, onSettings } from '/assets/settings.js?v=yt-web-20261222';
 import { AnimatedWorldView } from '/assets/animated-world-view.js?v=world-view-animated-20260928';
 import { perfStart, perfStop, perfSnapshot, perfVerdict } from '/assets/perf.js?v=2';
 import { Dictation, isEditable } from '/m/dictation.js?v=web-20261102';
@@ -1816,7 +1816,7 @@ class NetStatWidget extends Widget {
                 onclick: async () => {
                     if (mine) return;
                     try {
-                        const wp = await import('/assets/previewPanel.js?v=web-recovery-20261222');
+                        const wp = await import('/assets/previewPanel.js?v=yt-web-20261222');
                         wp.openPreviewModal(window.__SOA_WEB__._shell, String(p.port));
                     } catch (_) {}
                 },

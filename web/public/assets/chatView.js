@@ -1,4 +1,4 @@
-import { mountLogin } from '/assets/chatLogin.js?v=web-recovery-20261222';
+import { mountLogin } from '/assets/chatLogin.js?v=yt-web-20261222';
 
 // A top-level Chrome page on the paired computer, shown in the web tab.
 // The profile key belongs to this dashboard browser and backend. It never
@@ -16,7 +16,7 @@ function profileKey(origin, site) {
     return id;
 }
 
-export function mountChat({ node, title, url, endpoint, loginEndpoint, signal, onHost }) {
+export function mountChat({ node, title, url, endpoint, loginEndpoint, signal, onHost, onVideo }) {
     let tab = secret();
     const origin = new URL(endpoint('ticket')).origin;
     const host = new URL(url).hostname;
@@ -46,7 +46,7 @@ export function mountChat({ node, title, url, endpoint, loginEndpoint, signal, o
 
     let ws, active = false, visible = false, attempt = 0, generation = 0, loaded = false;
     let timer, resizeTimer, messageTimer, currentImage, copiedAt = 0;
-    const login = mountLogin({
+    const login = loginEndpoint ? mountLogin({
         node, title, site, endpoint: loginEndpoint, signal, secret,
         switchProfile(next) {
             // Commit only after the separate Chrome has quit. Other live pages
@@ -55,7 +55,7 @@ export function mountChat({ node, title, url, endpoint, loginEndpoint, signal, o
             profile = next;
             reopen(url);
         },
-    });
+    }) : null;
     const bounds = () => ({ width: node.clientWidth, height: node.clientHeight });
     function send(data) {
         if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(data));
@@ -102,7 +102,9 @@ export function mountChat({ node, title, url, endpoint, loginEndpoint, signal, o
         disconnect();
         if (!visible || signal.aborted) return;
         const run = generation;
-        const unavailable = 'Chat browser unavailable on the connected computer.';
+        const unavailable = onVideo
+            ? 'YouTube browsing is unavailable on this computer. Paste a video link above to play it here.'
+            : 'Chat browser unavailable on the connected computer.';
         show('Connecting to ' + title + '…');
         timer = setTimeout(() => failure(unavailable), 55000);
         try {
@@ -113,7 +115,7 @@ export function mountChat({ node, title, url, endpoint, loginEndpoint, signal, o
             if (run !== generation) return;
             if (response.status === 401 || response.status === 403) {
                 disconnect();
-                show('Reconnect to your computer to open this chat.', true);
+                show('Reconnect to your computer to open this site.', true);
                 return;
             }
             if (!response.ok) throw new Error();
@@ -143,6 +145,7 @@ export function mountChat({ node, title, url, endpoint, loginEndpoint, signal, o
                 let m;
                 try { m = JSON.parse(event.data); } catch (_) { return; }
                 if (m.host) onHost(m.host, url);
+                if (m.youtubeVideo && visible) onVideo?.(m.youtubeVideo);
                 if (m.notice) show(m.notice, false, true);
                 if (m.error) { disconnect(); show(m.error, true); }
                 if (m.selection && copiedAt && Date.now() - copiedAt < 3000) {

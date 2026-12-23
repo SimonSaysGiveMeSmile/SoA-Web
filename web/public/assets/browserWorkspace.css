@@ -23,6 +23,8 @@
 .bw-body { flex: 1; min-height: 0; display: flex; position: relative; overflow: auto; }
 .bw-page { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .bw-frame { flex: 1; min-height: 0; width: 100%; border: 0; background: white; }
+.bw-player { flex: 1; width: 100%; min-height: 0; border: 0; background: #000; }
+.bw-chat:has(.bw-player) > :not(.bw-player) { display: none; }
 .bw-empty, .bw-external { flex: 1; min-width: 0; display: flex; align-items: center; justify-content: center; flex-direction: column; gap: 12px; padding: 24px; text-align: center; font: 13px/1.5 var(--font-mono); }
 .bw-empty strong, .bw-external strong { font: 18px var(--font-display); }
 .bw-empty span, .bw-external span, .bw-external p { opacity: .7; margin: 0; }

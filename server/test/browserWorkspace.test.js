@@ -8,7 +8,7 @@ const source = fs.readFileSync(path.join(__dirname, '../../web/public/assets/bro
     .replace(/^import .*;\n/gm, '').replace(/^export /gm, '');
 function api(saved = null, cfg = {}) {
     let record;
-    const context = { URL, AbortController, window: { __SOA_WEB__: cfg }, location: { origin: 'https://dashboard.example' },
+    const context = { URL, URLSearchParams, AbortController, window: { __SOA_WEB__: cfg }, location: { origin: 'https://dashboard.example' },
         localStorage: { getItem: () => saved, setItem: (key, value) => { record = { key, value }; } } };
     const result = vm.runInNewContext(source + '\n({ resolveTarget, savedTarget, previewUrl, BrowserWorkspace });', context);
     return { ...result, record: () => record };
@@ -145,4 +145,37 @@ test('closing an inactive web page leaves the CLI or current web page selected',
     web.close(web.pages[1].id);
     assert.equal(web.selectedId, first);
     assert.equal(updates, 2);
+});
+
+test('bare YouTube names, saved broken hosts and searches use YouTube browsing', () => {
+    const { resolveTarget, BrowserWorkspace } = api(JSON.stringify({ pages: [{ target: 'https://youtube/' }] }));
+    for (const name of ['YouTube', 'youtube.com', 'YT', 'https://youtube/', 'http://m.youtube.com/']) {
+        const info = resolveTarget(name);
+        assert.equal(info.target, 'https://www.youtube.com/');
+        assert.equal(info.youtube, true);
+        assert.equal(info.agent, false);
+    }
+    assert.equal(new BrowserWorkspace({}).current.target, 'https://www.youtube.com/');
+    const query = new URL(resolveTarget('youtube café & jazz').target);
+    assert.equal(query.pathname, '/results');
+    assert.equal(query.searchParams.get('search_query'), 'café & jazz');
+    for (const other of ['youtube.example.com', 'www.youtube.com.evil.example', 'youtube.com:444', 'youtube.com:8443']) {
+        assert.ok(!resolveTarget('https://' + other).youtube);
+    }
+});
+
+test('YouTube links use validated player IDs, preserve timestamps and discard tracking or login data', () => {
+    const { resolveTarget, savedTarget } = api();
+    for (const url of ['youtu.be/M7lc1UVf-VE?t=1m15s&si=abc', 'youtube.com/watch?v=M7lc1UVf-VE&t=75&u=drop',
+        'm.youtube.com/shorts/M7lc1UVf-VE#t=75s', 'www.youtube.com/live/M7lc1UVf-VE?start=75',
+        'https://www.youtube-nocookie.com/embed/M7lc1UVf-VE?start=75&token=discard']) {
+        const info = resolveTarget(url);
+        assert.equal(info.player, 'https://www.youtube-nocookie.com/embed/M7lc1UVf-VE?start=75');
+        assert.equal(resolveTarget(savedTarget(url)).player, info.player);
+        assert.doesNotMatch(info.target, /drop|abc|discard/);
+    }
+    for (const url of ['youtube.com/watch?v=broken', 'youtube.com/embed/evil%2Fexample', 'https://example.com/watch?v=M7lc1UVf-VE']) {
+        assert.ok(!resolveTarget(url).player);
+    }
+    assert.throws(() => resolveTarget('https://user@youtube.com/watch?v=M7lc1UVf-VE'));
 });

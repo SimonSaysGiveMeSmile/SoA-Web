@@ -1,6 +1,17 @@
 {
   "notes": [
     {
+      "id": "2026-12-22-youtube-web",
+      "date": "2026-12-22",
+      "kind": "fix",
+      "title": "YouTube in Web tabs",
+      "body": "Type youtube to browse on your paired computer, or yt followed by a search. Select a video or paste a link to watch in the same tab. Use Back to return to results.",
+      "where": "+ → Web → YouTube",
+      "surfaces": [
+        "desktop"
+      ]
+    },
+    {
       "id": "2026-12-22-web-sign-in",
       "date": "2026-12-22",
       "kind": "fix",
