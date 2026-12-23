@@ -40,6 +40,16 @@ function youtubeVideo(raw) {
 }
 
 const clamp = (n, min, max) => Math.max(min, Math.min(max, Math.round(Number(n) || 0)));
+// Keep layout and pointer input in CSS pixels. Limit the backing surface, even
+// when a zoomed or unusually large screen requests many pixels per CSS pixel.
+function viewport(view) {
+    const width = clamp(view.width, 320, 2200);
+    const height = clamp(view.height, 200, 1600);
+    const dpr = Number.isFinite(view.dpr) ? Math.max(1, view.dpr) : 1;
+    const deviceScaleFactor = Math.min(dpr, 2, Math.sqrt(5_000_000 / (width * height)), 3200 / width, 2400 / height);
+    return { width, height, deviceScaleFactor, mobile: false };
+}
+
 function inputCommand(m) {
     if (!m || typeof m !== 'object') return null;
     if (m.type === 'text' && typeof m.text === 'string' && m.text.length <= 65536) {
@@ -168,6 +178,11 @@ class ChatPage {
         const { frameTree } = await this.send('Page.getFrameTree');
         this.main = frameTree.frame.id;
         await this.send('Page.setInterceptFileChooserDialog', { enabled: true });
+        // A decorative loop can keep an otherwise idle chat transmitting
+        // full frames. Ask the streamed page to use its own low-motion UI.
+        await this.send('Emulation.setEmulatedMedia', {
+            features: [{ name: 'prefers-reduced-motion', value: 'reduce' }],
+        }).catch(() => {});
         await this.send('Fetch.enable', { patterns: [{ resourceType: 'Document' }] });
     }
     send(method, params) {
@@ -190,7 +205,14 @@ class ChatPage {
     async onEvent(method, p) {
         if (this.closed) return;
         if (method === 'Page.screencastFrame') {
-            if (this.casting && this.host) this.notify(Buffer.from(p.data, 'base64'));
+            if (this.casting && this.host) {
+                const image = Buffer.from(p.data, 'base64');
+                if (!this.lastImage?.equals(image)) {
+                    this.lastImage = image;
+                    this.notify(image);
+                    this.frameActivity();
+                }
+            }
             await this.send('Page.screencastFrameAck', { sessionId: p.sessionId });
         } else if (method === 'Fetch.requestPaused') {
             const top = p.frameId === this.main;
@@ -230,28 +252,85 @@ class ChatPage {
             this.notify({ notice: 'Use ↗ for file uploads.' });
         } else if (method === 'detached' || method === 'Inspector.detached' || method === 'Inspector.targetCrashed') this.fail();
     }
+    castOptions(sharp) {
+        const { width, height, deviceScaleFactor: scale } = this.metrics;
+        return { format: 'jpeg', everyNthFrame: 1, quality: sharp ? 90 : 74,
+            maxWidth: Math.min(sharp ? 3200 : 1440, Math.round(width * scale)),
+            maxHeight: Math.min(sharp ? 2400 : 1000, Math.round(height * scale)) };
+    }
+    changeQuality(sharp) {
+        if (!this.casting || this.closed || this.switching || this.sharp === sharp) return;
+        clearTimeout(this.refine);
+        this.sharp = sharp;
+        this.lastFrame = 0;
+        // Only change the encoder. Resizing the page here would move click
+        // targets, reflow the document and invalidate the user's scroll.
+        this.switching = this.send('Page.stopScreencast')
+            .then(async () => {
+                if (this.closed) return;
+                await this.send('Page.startScreencast', this.castOptions(sharp));
+                // A tap on an unchanged page may deliver no distinct frame.
+                if (!sharp && !this.closed) this.frameActivity();
+            })
+            .catch(() => this.fail())
+            .finally(() => { this.switching = null; });
+    }
+    frameActivity() {
+        if (this.sharp) {
+            // A blinking caret should keep its sharp frame. A burst of new
+            // frames (scroll inertia, previews, streaming replies) should not.
+            const now = Date.now();
+            if (now - this.lastFrame < 110) this.changeQuality(false);
+            this.lastFrame = now;
+        } else {
+            clearTimeout(this.refine);
+            this.refine = setTimeout(() => this.changeQuality(true), 240);
+            this.refine.unref();
+        }
+    }
     async setView(view) {
         await this.ready;
+        if (this.switching) await this.switching;
         if (this.closed) return;
-        if (!view) {
-            if (!this.casting) return;
+        const metrics = view && viewport(view);
+        if (this.casting) {
+            if (metrics && metrics.width === this.metrics.width && metrics.height === this.metrics.height &&
+                metrics.deviceScaleFactor === this.metrics.deviceScaleFactor) return;
+            clearTimeout(this.refine);
             this.casting = false;
+            this.lastImage = null;
             await this.send('Page.stopScreencast');
-            await this.send('Emulation.setFocusEmulationEnabled', { enabled: false });
-            return;
+            if (!view) {
+                await this.send('Emulation.setFocusEmulationEnabled', { enabled: false });
+                // Playback is local to the dashboard. Park the hidden results
+                // page too, so its hover previews can't compete with the video.
+                // Never suspend chat generation or an identity provider.
+                if (this.site === 'www.youtube.com' && CHAT.get(this.host) === this.site) {
+                    try {
+                        await this.send('Page.setWebLifecycleState', { state: 'frozen' });
+                        this.frozen = true;
+                    } catch (_) { /* Older Chrome can still pause the stream. */ }
+                }
+                return;
+            }
         }
-        const width = clamp(view.width, 320, 2200);
-        const height = clamp(view.height, 200, 1600);
-        await this.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
-        if (this.casting || this.closed) return;
+        if (!view || this.closed) return;
+        if (this.frozen) {
+            await this.send('Page.setWebLifecycleState', { state: 'active' });
+            this.frozen = false;
+        }
+        this.metrics = metrics;
+        await this.send('Emulation.setDeviceMetricsOverride', metrics);
+        if (this.closed) return;
         await this.send('Emulation.setFocusEmulationEnabled', { enabled: true });
+        this.sharp = false;
         this.casting = true;
         if (this.host) this.notify({ host: this.host });
         if (!this.started) {
             this.started = true;
             this.navigate(this.url);
         }
-        await this.send('Page.startScreencast', { format: 'jpeg', quality: 85, maxWidth: 1560, maxHeight: 1180, everyNthFrame: 1 });
+        await this.send('Page.startScreencast', this.castOptions(false));
     }
     async input(m) {
         if (!this.casting || this.closed) return;
@@ -266,7 +345,12 @@ class ChatPage {
             return;
         }
         const command = inputCommand(m);
-        if (command) await this.send(...command);
+        if (command) {
+            if (command[0] === 'Input.insertText' || ['mouseWheel', 'keyDown', 'mousePressed'].includes(command[1].type)) {
+                this.changeQuality(false);
+            }
+            await this.send(...command);
+        }
     }
     fail() {
         if (!this.closed) this.notify({ error: 'The chat browser stopped. Reconnect to continue.' });
@@ -278,6 +362,8 @@ class ChatPage {
     close() {
         if (this.closed) return;
         this.closed = true;
+        clearTimeout(this.refine);
+        this.lastImage = null;
         if (this.session) this.browser.off(this.session, this.event);
         if (this.target) this.removeTarget();
     }

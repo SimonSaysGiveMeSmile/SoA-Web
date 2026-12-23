@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { chatSite, canVisit, inputCommand } = require('../src/chatBrowser');
+const { chatSite, canVisit, inputCommand, ChatPage } = require('../src/chatBrowser');
 
 test('only HTTPS chat sites can start a browser, with separate sign-in navigation', () => {
     assert.equal(chatSite('https://chatgpt.com/c/123'), 'chatgpt.com');
@@ -36,7 +36,6 @@ test('paired YouTube browsing only accepts YouTube and Google sign-in hosts', ()
 });
 
 test('YouTube full and in-page navigations hand off only the selected video to the dashboard player', async () => {
-    const { ChatPage } = require('../src/chatBrowser');
     const events = [], commands = [];
     const page = Object.assign(Object.create(ChatPage.prototype), {
         main: 'main', site: 'www.youtube.com', host: 'www.youtube.com', notify: value => events.push(value),
@@ -56,4 +55,94 @@ test('YouTube full and in-page navigations hand off only the selected video to t
         request: { url: 'https://www.youtube.com/shorts/abcdefghijk' } });
     assert.deepEqual(events.at(-1), { youtubeVideo: 'abcdefghijk' });
     assert.equal(commands.at(-1)[0], 'Fetch.failRequest');
+});
+
+function stream(site = 'chatgpt.com') {
+    const commands = [];
+    const page = Object.assign(Object.create(ChatPage.prototype), {
+        started: true, site, host: site, notify() {},
+        send: async (method, params) => { commands.push([method, params]); },
+    });
+    const calls = method => commands.filter(([name]) => name === method).map(([, params]) => params);
+    return { page, calls };
+}
+
+test('Retina refinement leaves layout and input in CSS pixels and scroll switches back to smaller frames', async () => {
+    const { page, calls } = stream();
+    const view = { width: 1400, height: 830, dpr: 2 };
+    await page.setView(view);
+    await page.setView(view);
+    const casts = () => calls('Page.startScreencast');
+    assert.equal(casts().length, 1);
+    assert.equal(casts()[0].maxWidth, 1440);
+    await page.onEvent('Page.screencastFrame', { sessionId: 1, data: 'AQ==' });
+    await new Promise(resolve => setTimeout(resolve, 300));
+    assert.equal(casts().at(-1).maxWidth, 2800);
+    assert.equal(casts().at(-1).maxHeight, 1660);
+    assert.ok(casts().at(-1).quality > casts()[0].quality);
+    await page.input({ type: 'pointer', action: 'mouseWheel', x: 124, y: 319, dy: 12 });
+    await page.switching;
+    assert.deepEqual(casts().at(-1), casts()[0]);
+    assert.equal(calls('Input.dispatchMouseEvent')[0].y, 319);
+    assert.deepEqual(calls('Emulation.setDeviceMetricsOverride'), [
+        { width: 1400, height: 830, deviceScaleFactor: 2, mobile: false },
+    ]);
+    // Even a scroll at the edge of the page (no repaint) must settle.
+    await new Promise(resolve => setTimeout(resolve, 300));
+    assert.equal(casts().at(-1).maxWidth, 2800);
+    await page.setView(null);
+});
+
+test('density changes are bounded and a paused or closed page cannot restart its stream', async () => {
+    const { page, calls } = stream();
+    await page.setView({ width: 900, height: 600 });
+    await page.setView({ width: 900, height: 600, dpr: 2 });
+    await page.setView({ width: 90000, height: 60000, dpr: 1e9 });
+    const metrics = calls('Emulation.setDeviceMetricsOverride');
+    assert.deepEqual(metrics.slice(0, 2).map(m => m.deviceScaleFactor), [1, 2]);
+    const { width, height, deviceScaleFactor } = metrics[2];
+    assert.ok(width * height * deviceScaleFactor ** 2 <= 5_000_001);
+    page.frameActivity();
+    await page.setView(null);
+    page.changeQuality(true);
+    assert.equal(calls('Page.startScreencast').length, 3);
+    await page.setView({ width: 700, height: 500, dpr: 3 });
+    page.frameActivity();
+    page.close();
+    await new Promise(resolve => setTimeout(resolve, 300));
+    assert.equal(calls('Page.startScreencast').length, 4);
+});
+
+test('YouTube results freeze behind playback and resume for Back, chat and sign-in remain live', async () => {
+    for (const [site, host, expected] of [
+        ['www.youtube.com', 'www.youtube.com', ['frozen', 'active']],
+        ['www.youtube.com', 'accounts.google.com', []],
+        ['chatgpt.com', 'chatgpt.com', []],
+    ]) {
+        const { page, calls } = stream(site);
+        page.host = host;
+        await page.setView({ width: 1280, height: 720 });
+        await page.setView(null);
+        await page.setView({ width: 1280, height: 720 });
+        assert.deepEqual(calls('Page.setWebLifecycleState').map(m => m.state), expected);
+        assert.equal(page.casting, true);
+    }
+});
+
+test('identical frames are acknowledged but only sent once, including a fresh frame after resume', async () => {
+    const { page, calls } = stream();
+    const images = [];
+    page.notify = data => { if (Buffer.isBuffer(data)) images.push(data[0]); };
+    const frame = () => page.onEvent('Page.screencastFrame', { sessionId: 9, data: 'AQ==' });
+    const view = { width: 720, height: 480, dpr: 1 };
+    await page.setView(view);
+    await frame();
+    await frame();
+    await page.setView(null);
+    await frame();
+    await page.setView(view);
+    await frame();
+    assert.deepEqual(images, [1, 1]);
+    assert.equal(calls('Page.screencastFrameAck').length, 4);
+    page.close();
 });

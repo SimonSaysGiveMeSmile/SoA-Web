@@ -9,6 +9,30 @@ const { chatSite, ChromePipe, ChatPage } = require('./chatBrowser');
 const SECRET = /^[0-9a-f]{64}$/;
 const RECONNECT_MS = 90_000;
 
+// The HTTP proxy can accept writes long before the browser sees them. Bound
+// outstanding frames end to end, keeping only the latest unsent image. Frames
+// are numbered implicitly in WebSocket order, starting over on every socket.
+function frameStream(ws, enabled) {
+    let sent = 0, seen = 0, latest;
+    function write(data) {
+        if (!enabled) {
+            if (ws.bufferedAmount < 1024 * 1024) ws.send(data);
+        } else if (sent - seen < 2) {
+            sent++;
+            ws.send(data);
+        } else latest = data;
+    }
+    return {
+        write,
+        acknowledge(frame) {
+            if (!Number.isSafeInteger(frame) || frame <= seen || frame > sent) return;
+            seen = frame;
+            if (latest) { write(latest); latest = null; }
+        },
+        pause() { latest = null; seen = sent; },
+    };
+}
+
 // The authenticated /preview proxy strips SoA credentials upstream. Require a
 // one-time ticket from its HTTP gate as well, including on older WS proxies.
 function createService({ root, origins, Browser = ChromePipe, Page = ChatPage }) {
@@ -79,15 +103,16 @@ function createService({ root, origins, Browser = ChromePipe, Page = ChatPage })
             entry.page = new Page(profile.browser, m.url, data => {
                 const client = entry.ws;
                 if (client?.readyState !== 1) return;
-                if (Buffer.isBuffer(data)) {
-                    if (client.bufferedAmount < 1024 * 1024) client.send(data);
-                } else client.send(JSON.stringify(data));
+                if (Buffer.isBuffer(data)) entry.frames.write(data);
+                else client.send(JSON.stringify(data));
             });
             profile.tabs.set(m.tab, entry);
         }
         clearTimeout(entry.expiry);
         const old = entry.ws;
         entry.ws = ws;
+        entry.frames = frameStream(ws, m.frameAck === true);
+        if (m.frameAck === true) ws.send(JSON.stringify({ frameAck: true }));
         old?.close(1000);
         const failed = () => { if (entry.ws === ws) ws.close(1011); };
         const view = size => {
@@ -101,6 +126,7 @@ function createService({ root, origins, Browser = ChromePipe, Page = ChatPage })
         ws.on('close', () => {
             if (entry.ws !== ws || profile.tabs.get(m.tab) !== entry) return;
             entry.ws = null;
+            entry.frames = null;
             view(null);
             entry.expiry = setTimeout(() => dispose(profile, m.tab, entry), RECONNECT_MS);
             entry.expiry.unref();
@@ -108,7 +134,8 @@ function createService({ root, origins, Browser = ChromePipe, Page = ChatPage })
         return event => {
             if (entry.ws !== ws) return;
             if (event.type === 'close') dispose(profile, m.tab, entry);
-            else if (event.type === 'pause') view(null);
+            else if (event.type === 'frame') entry.frames.acknowledge(event.seen);
+            else if (event.type === 'pause') { entry.frames.pause(); view(null); }
             else if (event.type === 'view') view(event);
             else {
                 // Chrome processes pipe commands in order. Do not wait a full round trip

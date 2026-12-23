@@ -1,7 +1,7 @@
 /** Device-local web tabs. Only the strip is shared with terminal sessions. */
 import { maybeFocus } from '/m/focusPolicy.js?v=web-20261102';
-import { nativeBrowserAvailable, mountNativeBrowser } from '/assets/nativeBrowser.js?v=yt-web-20261222';
-import { mountChat } from '/assets/chatView.js?v=yt-web-20261222';
+import { nativeBrowserAvailable, mountNativeBrowser } from '/assets/nativeBrowser.js?v=browser-perf-20261222';
+import { mountChat } from '/assets/chatView.js?v=browser-perf-20261222';
 
 const LIMIT = 16;
 const YOUTUBE = 'https://www.youtube.com/';

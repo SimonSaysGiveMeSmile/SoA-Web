@@ -18,6 +18,12 @@ to your CLI or Chat view. Use **+ → Web** again for another page.
 - **ChatGPT**, **Claude** and **Gemini** stream from your paired computer
   in the web app. No SoA Desktop installation is needed. Switching to a
   terminal pauses the stream and keeps your draft. Closing the tab ends the page.
+- On high-density displays, text sharpens automatically when scrolling and
+  typing stop. The paired browser uses up to 2× resolution within a five-megapixel
+  budget. During movement it sends smaller frames and skips outdated images
+  when a connection falls behind. The page layout and click positions stay fixed.
+  Streamed sites use their reduced-motion setting where available. This leaves
+  your regular browser settings and the YouTube player unchanged.
 - Sign in on the provider's page. If you see **Bad Request**, choose
   **Start again** on a sign-in page or **Home** on the chat site. This opens
   the provider's homepage in the same tab and keeps the profile. Unsent
@@ -43,6 +49,9 @@ search such as `yt jazz piano`. Browsing and search use the paired computer's
 browser helper. Its YouTube profile is separate from chat and muted on the host.
 Selecting a video opens YouTube's player in the Web tab. Press Play to watch
 on this device, then use **←** to return to the results.
+The hidden results page pauses during playback, and fullscreen video pauses
+sidebar polling. YouTube controls video quality separately. Use the player's
+**Settings → Quality** menu to pick an available resolution.
 
 Pasting a watch, Shorts, live, embed or `youtu.be` video link works without
 a paired browser. Start times such as `?t=1m15s` are preserved. The

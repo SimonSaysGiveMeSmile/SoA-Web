@@ -1,6 +1,17 @@
 {
   "notes": [
     {
+      "id": "2026-12-22-browser-performance",
+      "date": "2026-12-22",
+      "kind": "fix",
+      "title": "Sharper Web tabs",
+      "body": "Paired pages use lighter frames while you scroll and sharpen automatically when you stop. YouTube pauses the hidden results page during playback.",
+      "where": "+ → Web",
+      "surfaces": [
+        "desktop"
+      ]
+    },
+    {
       "id": "2026-12-22-youtube-web",
       "date": "2026-12-22",
       "kind": "fix",

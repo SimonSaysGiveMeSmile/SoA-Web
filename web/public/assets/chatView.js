@@ -1,4 +1,4 @@
-import { mountLogin } from '/assets/chatLogin.js?v=yt-web-20261222';
+import { mountLogin } from '/assets/chatLogin.js?v=browser-perf-20261222';
 
 // A top-level Chrome page on the paired computer, shown in the web tab.
 // The profile key belongs to this dashboard browser and backend. It never
@@ -56,9 +56,21 @@ export function mountChat({ node, title, url, endpoint, loginEndpoint, signal, o
             reopen(url);
         },
     }) : null;
-    const bounds = () => ({ width: node.clientWidth, height: node.clientHeight });
-    function send(data) {
+    const bounds = () => ({ width: node.clientWidth, height: node.clientHeight, dpr: window.devicePixelRatio || 1 });
+    function write(data) {
         if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(data));
+    }
+    let wheel, wheelFrame;
+    function flushWheel() {
+        if (!wheel) return;
+        cancelAnimationFrame(wheelFrame);
+        write(wheel);
+        wheel = null;
+    }
+    function send(data) {
+        // A click, keystroke or pause must not overtake the last scroll.
+        flushWheel();
+        write(data);
     }
     function show(text = '', failed = false, notice = false) {
         clearTimeout(messageTimer);
@@ -70,6 +82,9 @@ export function mountChat({ node, title, url, endpoint, loginEndpoint, signal, o
     }
     function disconnect() {
         ++generation;
+        screen.onload = screen.onerror = null;
+        cancelAnimationFrame(wheelFrame);
+        wheel = null;
         clearTimeout(timer);
         ws?.close();
         ws = null;
@@ -124,15 +139,23 @@ export function mountChat({ node, title, url, endpoint, loginEndpoint, signal, o
             if (!/^[a-f0-9]{64}$/.test(ticket)) throw new Error();
             const socketUrl = new URL(endpoint('view'));
             socketUrl.protocol = socketUrl.protocol === 'https:' ? 'wss:' : 'ws:';
+            let frameAck = false, received = 0;
+            // Changing src may supersede an earlier image before load. The
+            // cumulative receipt also retires skipped or undecodable images.
+            const acknowledge = () => {
+                if (frameAck && run === generation) write({ type: 'frame', seen: received });
+            };
+            screen.onload = screen.onerror = acknowledge;
             ws = new WebSocket(socketUrl);
             ws.onopen = () => {
-                if (run === generation) send({ type: 'start', ticket, profile, tab, url, ...bounds() });
+                if (run === generation) send({ type: 'start', ticket, profile, tab, url, frameAck: true, ...bounds() });
             };
             ws.onclose = () => { if (run === generation) failure(unavailable); };
             ws.onmessage = event => {
                 if (run !== generation) return;
                 if (event.data instanceof Blob) {
-                    if (!visible) return;
+                    received++;
+                    if (!visible) { acknowledge(); return; }
                     clearTimeout(timer);
                     attempt = 0;
                     const previous = currentImage;
@@ -144,6 +167,7 @@ export function mountChat({ node, title, url, endpoint, loginEndpoint, signal, o
                 }
                 let m;
                 try { m = JSON.parse(event.data); } catch (_) { return; }
+                if (m.frameAck === true) frameAck = true;
                 if (m.host) onHost(m.host, url);
                 if (m.youtubeVideo && visible) onVideo?.(m.youtubeVideo);
                 if (m.notice) show(m.notice, false, true);
@@ -169,10 +193,13 @@ export function mountChat({ node, title, url, endpoint, loginEndpoint, signal, o
     }
     retry.onclick = () => { attempt = 0; connect(); };
     document.addEventListener('visibilitychange', sync, { signal });
-    const resize = new ResizeObserver(() => {
+    function resized() {
         clearTimeout(resizeTimer);
         resizeTimer = setTimeout(() => { if (visible) send({ type: 'view', ...bounds() }); }, 120);
-    });
+    }
+    // Moving to another screen can change pixel density without changing CSS size.
+    window.addEventListener('resize', resized, { signal });
+    const resize = new ResizeObserver(resized);
     resize.observe(node);
     signal.addEventListener('abort', () => {
         resize.disconnect();
@@ -187,8 +214,19 @@ export function mountChat({ node, title, url, endpoint, loginEndpoint, signal, o
     function pointer(e, action, extra = {}) {
         const r = screen.getBoundingClientRect();
         const scale = (value, length, min, max) => Math.max(0, Math.min(1, value / length)) * Math.max(min, Math.min(max, length));
-        send({ type: 'pointer', action, x: scale(e.clientX - r.left, r.width, 320, 2200),
-            y: scale(e.clientY - r.top, r.height, 200, 1600), ...extra });
+        const event = { type: 'pointer', action, x: scale(e.clientX - r.left, r.width, 320, 2200),
+            y: scale(e.clientY - r.top, r.height, 200, 1600), ...extra };
+        if (action !== 'mouseWheel') return send(event);
+        // Trackpads can deliver several fractional deltas between paints. Keep
+        // their sum, without crossing the per-command limit on the helper.
+        const dx = extra.dx || 0, dy = extra.dy || 0;
+        if (wheel && (Math.abs(wheel.dx + dx) > 3000 || Math.abs(wheel.dy + dy) > 3000)) flushWheel();
+        if (!wheel) {
+            wheel = { ...event, dx: 0, dy: 0 };
+            wheelFrame = requestAnimationFrame(flushWheel);
+        }
+        wheel.dx += dx;
+        wheel.dy += dy;
     }
     let touch, clicks = 0, lastClick, lastHover = 0;
     screen.onpointerdown = e => {
