@@ -47,11 +47,13 @@ function createService({ root, origins, Browser = ChromePipe, Page = ChatPage })
         }
     }
     function attach(ws, origin, m) {
-        const key = createHash('sha256').update(origin + '/' + m.profile).digest('hex');
+        // Never share Google cookies or background audio with a chat profile.
+        const youtube = chatSite(m.url) === 'www.youtube.com';
+        const key = createHash('sha256').update(origin + '/' + m.profile + (youtube ? '/youtube' : '')).digest('hex');
         let profile = profiles.get(key);
         if (!profile) {
             if (profiles.size >= 4) throw new Error('Capacity');
-            const browser = new Browser(path.join(root, key));
+            const browser = new Browser(path.join(root, key), { mute: youtube });
             profile = { browser, tabs: new Map() };
             profiles.set(key, profile);
             browser.once('closed', () => {

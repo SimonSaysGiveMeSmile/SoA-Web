@@ -235,6 +235,40 @@ sockets.on('connection', socket => {
         assert.equal(await page.evaluate(() => opens), 0);
         console.log('PASS: ChatGPT and Claude stay inline, keyboard input stays in the tab, and background streams pause.');
 
+        await page.route('https://www.youtube-nocookie.com/**', route => route.fulfill({
+            contentType: 'text/html', body: '<title>Fixture player</title>',
+        }));
+        await newWeb();
+        await page.getByRole('button', { name: 'Open YouTube', exact: true }).click();
+        await screen.waitFor();
+        const youtubePage = await page.evaluate(() => qa.selectedId);
+        assert.equal(await address.inputValue(), 'https://www.youtube.com/');
+        assert.ok(!await sign.isVisible());
+        assert.equal(await page.locator('.bw-page:not([hidden]) iframe').count(), 0);
+        for (const ws of sockets.clients) ws.send(JSON.stringify({ youtubeVideo: 'M7lc1UVf-VE' }));
+        const player = page.locator('iframe.bw-player');
+        await player.waitFor();
+        assert.equal(await player.count(), 1);
+        assert.equal(await player.getAttribute('src'), 'https://www.youtube-nocookie.com/embed/M7lc1UVf-VE');
+        assert.ok(await player.evaluate(f => f.hasAttribute('credentialless') && f.allowFullscreen &&
+            f.referrerPolicy === 'strict-origin-when-cross-origin'));
+        assert.equal(await address.inputValue(), 'https://www.youtube.com/watch?v=M7lc1UVf-VE');
+        await page.getByRole('button', { name: 'SoA-Codex', exact: true }).click();
+        await select('YouTube');
+        assert.equal(await page.evaluate(() => qa.selectedId), youtubePage);
+        assert.ok(await player.isVisible());
+        await page.getByRole('button', { name: 'Back', exact: true }).click();
+        await screen.waitFor();
+        assert.equal(await player.count(), 0);
+        await address.fill('youtu.be/M7lc1UVf-VE?t=42&si=ignore');
+        await address.press('Enter');
+        await player.waitFor();
+        assert.equal(await player.getAttribute('src'), 'https://www.youtube-nocookie.com/embed/M7lc1UVf-VE?start=42');
+        assert.equal(await page.evaluate(() => opens), 0);
+        await page.getByRole('button', { name: 'Close YouTube web tab' }).click();
+        await select('Claude');
+        console.log('PASS: YouTube browser, player, Back, terminal switch and direct video stay in one tab.');
+
         await page.getByRole('textbox', { name: 'Web address' }).fill('javascript:alert(1)');
         await page.getByRole('button', { name: 'Go', exact: true }).click();
         assert.match(await page.locator('.bw-status').innerText(), /http or https/);

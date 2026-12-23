@@ -10,6 +10,7 @@ const { findChrome } = require('./agentBrowser');
 const CHAT = new Map([
     ['chatgpt.com', 'chatgpt.com'], ['chat.openai.com', 'chatgpt.com'],
     ['claude.ai', 'claude.ai'], ['gemini.google.com', 'gemini.google.com'],
+    ['www.youtube.com', 'www.youtube.com'], ['youtube.com', 'www.youtube.com'], ['m.youtube.com', 'www.youtube.com'],
 ]);
 const LOGIN = new Set(['accounts.google.com', 'accounts.google.ca', 'appleid.apple.com', 'account.apple.com',
     'login.live.com', 'login.microsoftonline.com']);
@@ -23,9 +24,19 @@ function host(raw) {
 function chatSite(raw) { return CHAT.get(host(raw)) || null; }
 function canVisit(site, raw) {
     const name = host(raw);
+    if (site === 'www.youtube.com') return chatSite(raw) === site ||
+        ['consent.youtube.com', 'consent.google.com', 'accounts.google.com', 'accounts.google.ca'].includes(name);
     return !!site && (chatSite(raw) === site || LOGIN.has(name) ||
         (site === 'chatgpt.com' && ['auth.openai.com', 'auth0.openai.com'].includes(name)) ||
         (site === 'claude.ai' && name === 'auth.anthropic.com'));
+}
+
+function youtubeVideo(raw) {
+    if (chatSite(raw) !== 'www.youtube.com') return null;
+    const url = new URL(raw);
+    const id = url.pathname === '/watch' ? url.searchParams.get('v') :
+        url.pathname.match(/^\/(?:shorts|live|embed)\/([^/]+)\/?$/)?.[1];
+    return id && /^[a-zA-Z0-9_-]{11}$/.test(id) ? id : null;
 }
 
 const clamp = (n, min, max) => Math.max(min, Math.min(max, Math.round(Number(n) || 0)));
@@ -62,7 +73,7 @@ function inputCommand(m) {
 }
 
 class ChromePipe extends EventEmitter {
-    constructor(profile) {
+    constructor(profile, { mute = false } = {}) {
         super();
         const bin = findChrome();
         if (!bin) throw new Error('Chrome unavailable');
@@ -72,6 +83,7 @@ class ChromePipe extends EventEmitter {
             '--no-first-run', '--no-default-browser-check', '--disable-notifications',
             // The dashboard is foreground even though its backing window is minimized.
             '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows',
+            ...(mute ? ['--mute-audio'] : []),
             '--user-data-dir=' + profile,
         ], { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] });
         this.pending = new Map();
@@ -166,6 +178,15 @@ class ChatPage {
             if (r.errorText && r.errorText !== 'net::ERR_ABORTED') this.notify({ error: 'Could not load the site. Try reloading.' });
         }).catch(() => this.fail());
     }
+    async back(fromVideo = false) {
+        const { currentIndex, entries } = await this.send('Page.getNavigationHistory');
+        const previous = entries[currentIndex - 1];
+        const canReturn = previous && canVisit(this.site, previous.url) &&
+            (!fromVideo || (chatSite(previous.url) === this.site && !youtubeVideo(previous.url)));
+        if (canReturn) {
+            await this.send('Page.navigateToHistoryEntry', { entryId: previous.id });
+        } else if (fromVideo) this.navigate('https://www.youtube.com/');
+    }
     async onEvent(method, p) {
         if (this.closed) return;
         if (method === 'Page.screencastFrame') {
@@ -173,11 +194,25 @@ class ChatPage {
             await this.send('Page.screencastFrameAck', { sessionId: p.sessionId });
         } else if (method === 'Fetch.requestPaused') {
             const top = p.frameId === this.main;
+            const video = top && this.site === 'www.youtube.com' && youtubeVideo(p.request.url);
+            if (video) {
+                await this.send('Fetch.failRequest', { requestId: p.requestId, errorReason: 'Aborted' });
+                this.notify({ youtubeVideo: video });
+                return;
+            }
             const allow = top ? canVisit(this.site, p.request.url) : !!host(p.request.url);
             if (allow) await this.send('Fetch.continueRequest', { requestId: p.requestId });
             else {
                 await this.send('Fetch.failRequest', { requestId: p.requestId, errorReason: 'Aborted' });
-                if (top) this.notify({ notice: 'Only this chat and its sign-in pages can open here.' });
+                if (top) this.notify({ notice: 'Use ↗ to open links outside this site.' });
+            }
+        } else if (method === 'Page.navigatedWithinDocument' && p.frameId === this.main && this.site === 'www.youtube.com') {
+            // YouTube selects most videos with pushState, without a document
+            // request. Leave the browsing page on the results behind the player.
+            const video = youtubeVideo(p.url);
+            if (video) {
+                this.notify({ youtubeVideo: video });
+                await this.back(true);
             }
         } else if (method === 'Page.frameNavigated' && !p.frame.parentId) {
             this.main = p.frame.id;
@@ -188,7 +223,7 @@ class ChatPage {
             this.notify({ host: name });
         } else if (method === 'Page.windowOpen') {
             if (canVisit(this.site, p.url)) this.navigate(p.url);
-            else this.notify({ notice: 'This link opens outside the chat. Use ↗ for other sites.' });
+            else this.notify({ notice: 'Use ↗ to open links outside this site.' });
         } else if (method === 'Page.javascriptDialogOpening') {
             await this.send('Page.handleJavaScriptDialog', { accept: false });
         } else if (method === 'Page.fileChooserOpened') {
@@ -221,12 +256,7 @@ class ChatPage {
     async input(m) {
         if (!this.casting || this.closed) return;
         if (m.type === 'reload') return this.send('Page.reload');
-        if (m.type === 'back') {
-            const { currentIndex, entries } = await this.send('Page.getNavigationHistory');
-            const previous = entries[currentIndex - 1];
-            if (previous && canVisit(this.site, previous.url)) await this.send('Page.navigateToHistoryEntry', { entryId: previous.id });
-            return;
-        }
+        if (m.type === 'back') return this.back();
         if (m.type === 'copy') {
             // Only the user's selection, on a copy gesture. No caller-provided script.
             const { result } = await this.send('Runtime.evaluate', {

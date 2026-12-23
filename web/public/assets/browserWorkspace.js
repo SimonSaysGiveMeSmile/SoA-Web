@@ -1,9 +1,13 @@
 /** Device-local web tabs. Only the strip is shared with terminal sessions. */
 import { maybeFocus } from '/m/focusPolicy.js?v=web-20261102';
-import { nativeBrowserAvailable, mountNativeBrowser } from '/assets/nativeBrowser.js?v=web-recovery-20261222';
-import { mountChat } from '/assets/chatView.js?v=web-recovery-20261222';
+import { nativeBrowserAvailable, mountNativeBrowser } from '/assets/nativeBrowser.js?v=yt-web-20261222';
+import { mountChat } from '/assets/chatView.js?v=yt-web-20261222';
 
 const LIMIT = 16;
+const YOUTUBE = 'https://www.youtube.com/';
+const YOUTUBE_HOSTS = new Set(['youtube', 'yt', 'youtube.com', 'www.youtube.com', 'm.youtube.com',
+    'youtu.be', 'youtube-nocookie.com', 'www.youtube-nocookie.com']);
+const VIDEO_ID = /^[A-Za-z0-9_-]{11}$/;
 export const AGENT_SITES = [
     { title: 'ChatGPT', url: 'https://chatgpt.com/', hosts: ['chatgpt.com', 'chat.openai.com'] },
     { title: 'Claude', url: 'https://claude.ai/', hosts: ['claude.ai'] },
@@ -21,6 +25,31 @@ function el(tag, props = {}, children = []) {
     return node;
 }
 
+// The site blocks ordinary frames. Browse on the paired computer, but play a
+// selected video locally so audio, controls and fullscreen work on this device.
+function youtubeTarget(url) {
+    const info = { title: 'YouTube', local: false, agent: false, youtube: true };
+    const path = url.pathname;
+    const id = url.hostname === 'youtu.be' ? path.slice(1).replace(/\/$/, '') :
+        path === '/watch' ? url.searchParams.get('v') : path.match(/^\/(?:shorts|embed|live)\/([^/]+)\/?$/)?.[1];
+    if (id && VIDEO_ID.test(id)) {
+        const time = url.searchParams.get('start') || url.searchParams.get('t') || new URLSearchParams(url.hash.slice(1)).get('t');
+        const match = time?.match(/^(?:(\d{1,4})h)?(?:(\d{1,6})m)?(\d{1,8})?s?$/i);
+        const seconds = match ? (+match[1] || 0) * 3600 + (+match[2] || 0) * 60 + (+match[3] || 0) : 0;
+        // Construct both URLs from known fields. Never send pairing or tracking
+        // parameters from a pasted link to the player.
+        const target = YOUTUBE + 'watch?v=' + id + (seconds ? '&start=' + seconds : '');
+        const player = 'https://www.youtube-nocookie.com/embed/' + id + (seconds ? '?start=' + seconds : '');
+        return { ...info, target, player };
+    }
+    if (url.hostname === 'youtu.be' || url.hostname.endsWith('youtube-nocookie.com')) {
+        throw new Error('Enter a valid YouTube video link.');
+    }
+    url.protocol = 'https:';
+    url.hostname = 'www.youtube.com';
+    return { ...info, target: url.href };
+}
+
 export function resolveTarget(raw) {
     const text = String(raw || '').trim();
     if (!text || text.length > 4096) throw new Error('Enter a web address or local port.');
@@ -28,6 +57,12 @@ export function resolveTarget(raw) {
         const port = Number(text);
         if (!port || port > 65535) throw new Error('Use a port from 1 to 65535.');
         return { target: String(port), title: `:${port}`, local: true, path: `/preview/${port}/` };
+    }
+    const search = text.match(/^(?:youtube|yt)\s+(.+)$/i);
+    if (search) {
+        const results = new URL('results', YOUTUBE);
+        results.searchParams.set('search_query', search[1]);
+        return youtubeTarget(results);
     }
     let value = text;
     if (!/^https?:\/\//i.test(value)) {
@@ -47,6 +82,7 @@ export function resolveTarget(raw) {
         return { target: url.href, title: `:${port}`, local: true,
             path: `/preview/${port}${url.pathname}${url.search}${url.hash}` };
     }
+    if (!url.port && YOUTUBE_HOSTS.has(url.hostname)) return youtubeTarget(url);
     const agent = !url.port && AGENT_SITES.find(site => site.hosts.includes(url.hostname));
     if (agent) {
         url.protocol = 'https:';
@@ -145,16 +181,29 @@ export class BrowserWorkspace {
             } });
         this.backButton = this.button('←', 'Back', () => {
             const view = this.views.get(this.active);
+            if (view?.player && view.chat) {
+                this.closePlayer(view);
+                this.render();
+                return;
+            }
             (view?.native || view?.chat)?.back();
         });
         this.forwardButton = this.button('→', 'Forward', () => this.views.get(this.active)?.native?.forward());
         this.dismissButton = this.button('×', 'Close popup', () => this.views.get(this.active)?.native?.dismiss());
         this.reloadButton = this.button('↻', 'Reload active web page', () => this.reload());
-        this.loginButton = this.button('Chrome sign-in', 'Chrome sign-in on this Mac', () => this.views.get(this.active)?.chat?.login.open());
+        this.loginButton = this.button('Chrome sign-in', 'Chrome sign-in on this Mac', () => this.views.get(this.active)?.chat?.login?.open());
         this.loginButton.classList.add('bw-signin');
         this.windowButton = this.button('↗', 'Open or focus browser window', () => this.openWindow());
         this.goButton = el('button', { class: 'bw-btn', type: 'submit', text: 'Go' });
-        this.restartButton = this.button('Start again', '', () => this.views.get(this.active)?.chat?.restart());
+        this.restartButton = this.button('Start again', '', () => {
+            const view = this.views.get(this.active);
+            if (view?.player) {
+                if (!view.chat) return this.navigate(YOUTUBE);
+                this.closePlayer(view);
+            }
+            view?.chat?.restart();
+            this.render();
+        });
         const form = el('form', { class: 'bw-navigation', onsubmit: event => {
             event.preventDefault();
             // During sign-in the displayed origin is informational. Submitting
@@ -165,7 +214,7 @@ export class BrowserWorkspace {
         this.status = el('div', { class: 'bw-status', role: 'status', 'aria-live': 'polite', hidden: '' });
         this.body = el('div', { class: 'bw-body' });
         this.empty = el('div', { class: 'bw-empty' }, [el('strong', { text: 'Open a web page' }),
-            el('div', { class: 'bw-agents' }, AGENT_SITES.map(site => this.button(site.title, `Open ${site.title}`, () => {
+            el('div', { class: 'bw-agents' }, [...AGENT_SITES, { title: 'YouTube', url: YOUTUBE }].map(site => this.button(site.title, `Open ${site.title}`, () => {
                 this.navigate(site.url);
             }))) ]);
         this.body.append(this.empty);
@@ -178,7 +227,7 @@ export class BrowserWorkspace {
             if (event.key === 'Escape' && event.target === this.address) {
                 delete this.current.draft;
                 const view = this.views.get(this.active);
-                this.address.value = view?.host || this.current.target;
+                this.address.value = view?.videoUrl || view?.host || this.current.target;
                 this.updateNavigation(view);
                 this.message();
                 this.address.blur();
@@ -249,7 +298,7 @@ export class BrowserWorkspace {
             return true;
         }
         const view = this.views.get(page.id);
-        if (page.target !== info.target || view?.native) {
+        if (page.target !== info.target || view?.native || view?.player) {
             if (view?.native && !info.local && info.target.startsWith('https://')) {
                 view.info = info;
                 view.host = info.target;
@@ -288,7 +337,6 @@ export class BrowserWorkspace {
     }
     render() {
         const page = this.current;
-        this.address.value = page.draft ?? page.target;
         this.empty.hidden = !!page.target;
         this.windowButton.disabled = !page.target;
         for (const [id, view] of this.views) view.node.hidden = id !== this.active;
@@ -296,30 +344,48 @@ export class BrowserWorkspace {
         const current = this.views.get(page.id);
         this.updateNavigation(current);
         if (current?.state?.error) this.nativeStatus(current);
-        if (current?.host && page.draft == null) this.address.value = current.host;
+        this.address.value = page.draft ?? current?.videoUrl ?? current?.host ?? page.target;
         for (const [id, view] of this.views) {
-            view.chat?.setActive(this.visible && id === this.active);
+            view.chat?.setActive(this.visible && id === this.active && !view.player);
             view.native?.setActive(this.visible && id === this.active);
         }
     }
     updateNavigation(view) {
-        this.reloadButton.disabled = !this.current?.target || !!(view?.info.agent && !view.chat && !view.native);
+        this.reloadButton.disabled = !this.current?.target || !!(view && !view.chat && !view.native && !view.player && !view.frame);
         this.backButton.hidden = !view?.chat && !view?.native;
         this.backButton.disabled = !!view?.native && !view.state?.back;
         this.forwardButton.hidden = !view?.native;
         this.forwardButton.disabled = !view?.state?.forward;
         this.dismissButton.hidden = !view?.state?.popup;
-        this.loginButton.hidden = !view?.chat?.login.available;
-        this.goButton.hidden = !!view?.chat && this.current.draft == null;
+        this.loginButton.hidden = !view?.chat?.login?.available;
+        this.goButton.hidden = !!(view?.chat || view?.player) && this.current.draft == null;
         this.restartButton.hidden = !this.goButton.hidden;
         if (this.goButton.hidden) {
             this.restartButton.textContent = view.signingIn ? 'Start again' : 'Home';
             this.restartButton.setAttribute('aria-label', this.restartButton.textContent + ' at ' + this.current.title);
-            this.restartButton.title = 'Start again at ' + this.current.title + '. Unsent text in this tab will be lost.';
+            this.restartButton.title = view.info.youtube ? 'YouTube home' :
+                'Start again at ' + this.current.title + '. Unsent text in this tab will be lost.';
         }
         this.address.setAttribute('aria-busy', String(!!view?.state?.loading));
         this.windowButton.title = view?.native ? 'Open site in default browser' : 'Open or focus browser window';
         this.windowButton.setAttribute('aria-label', this.windowButton.title);
+    }
+    showPlayer(view, info) {
+        if (view.player || view.abort.signal.aborted) return;
+        view.chat?.setActive(false);
+        view.videoUrl = info.target;
+        // Use a separate credentialless context under the web app's COEP.
+        // The player needs the dashboard origin, never its pairing URL.
+        view.player = el('iframe', { class: 'bw-player', title: 'YouTube player',
+            credentialless: '', referrerpolicy: 'strict-origin-when-cross-origin',
+            allow: 'autoplay; encrypted-media; picture-in-picture; fullscreen', allowfullscreen: '',
+            src: info.player });
+        view.node.append(view.player);
+    }
+    closePlayer(view) {
+        view.player.remove();
+        delete view.player;
+        delete view.videoUrl;
     }
     createView(page) {
         const info = resolveTarget(page.target);
@@ -341,23 +407,33 @@ export class BrowserWorkspace {
             });
             return;
         }
-        if (info.agent) {
+        if (info.player) {
+            this.showPlayer(view, info);
+            return;
+        }
+        if (info.agent || info.youtube) {
             if (this.cfg._sandbox) {
                 node.append(el('div', { class: 'bw-external' }, [el('strong', { text: info.title }),
-                    el('p', { text: 'Connect a computer to use chat inside this tab.' }),
+                    el('p', { text: info.youtube ? 'Paste a video link above to play it here, or connect a computer to browse.' :
+                        'Connect a computer to use chat inside this tab.' }),
                     this.button('Open in browser ↗', 'Open or focus ' + info.title, () => this.openWindow(page))]));
                 return;
             }
             view.chat = mountChat({
                 node, title: info.title, url: savedTarget(page.target), signal: view.abort.signal,
                 endpoint: action => previewUrl('/preview/6091/' + action, this.cfg),
-                loginEndpoint: action => previewUrl('/preview/6092/' + action, this.cfg),
+                loginEndpoint: info.agent ? action => previewUrl('/preview/6092/' + action, this.cfg) : null,
+                onVideo: info.youtube ? id => {
+                    if (typeof id !== 'string' || !VIDEO_ID.test(id) || this.selectedId !== page.id) return;
+                    this.showPlayer(view, resolveTarget(YOUTUBE + 'watch?v=' + id));
+                    this.render();
+                } : null,
                 onHost: (host, startUrl) => {
                     // Show the actual sign-in origin, never its OAuth path or tokens.
-                    view.signingIn = !AGENT_SITES.some(site => site.hosts.includes(host));
+                    view.signingIn = !YOUTUBE_HOSTS.has(host) && !AGENT_SITES.some(site => site.hosts.includes(host));
                     view.host = host === new URL(startUrl).hostname ? startUrl : 'https://' + host + '/';
                     if (this.selectedId !== page.id) return;
-                    if (page.draft == null) this.address.value = view.host;
+                    if (page.draft == null) this.address.value = view.videoUrl || view.host;
                     this.updateNavigation(view);
                 },
             });
@@ -396,6 +472,7 @@ export class BrowserWorkspace {
         if (!page?.target) return;
         const view = this.views.get(page.id);
         if (view?.native) { view.native.reload(); return; }
+        if (view?.player) { view.player.src = view.player.src; return; }
         if (view?.chat) { view.chat.reload(); return; }
         view?.abort.abort(); view?.node.remove(); this.views.delete(page.id); this.render();
     }
@@ -403,9 +480,14 @@ export class BrowserWorkspace {
         if (!page?.target) return;
         const native = this.views.get(page.id)?.native;
         if (native) { native.external(); return; }
-        const info = resolveTarget(page.target);
+        const info = resolveTarget(this.views.get(page.id)?.videoUrl || page.target);
         const src = info.local ? previewUrl(info.path, this.cfg) : info.target;
         try {
+            if (info.youtube && page.windowTarget !== src) {
+                this.windows.delete(page.id);
+                delete page.windowName;
+                page.windowTarget = src;
+            }
             let handle = this.windows.get(page.id);
             if (handle && !handle.closed) { handle.focus(); return; }
             handle = window.open('', page.windowName ||= `soa-${this.newId()}`);

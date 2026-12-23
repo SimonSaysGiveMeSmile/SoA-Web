@@ -7,7 +7,7 @@ const { createService } = require('../src/chatService');
 async function fixture(t) {
     const seen = [];
     class Browser extends EventEmitter {
-        constructor(dir) { super(); this.dir = dir; }
+        constructor(dir, options) { super(); this.dir = dir; this.mute = options.mute; }
         close() { this.emit('closed'); }
     }
     class Page {
@@ -55,6 +55,17 @@ test('chat service requires the dashboard origin, a custom header and a single-u
     second.start();
     assert.equal((await once(second.ws, 'close'))[0], 1008);
     assert.equal(seen.length, 1);
+});
+
+test('YouTube browsing is isolated and muted even when a chat uses the same profile key', async t => {
+    const {connect, seen} = await fixture(t);
+    const first = await connect(); first.start(); await once(first.ws, 'message');
+    const second = await connect(); second.start({ url: 'https://www.youtube.com/' }); await once(second.ws, 'message');
+    assert.equal(seen.length, 2);
+    assert.notEqual(seen[0].browser.dir, seen[1].browser.dir);
+    assert.equal(seen[0].browser.mute, false);
+    assert.equal(seen[1].browser.mute, true);
+    assert.equal(seen[0].closed, undefined);
 });
 
 test('chat tabs reject arbitrary pages and invalid profiles before browser startup', async t => {

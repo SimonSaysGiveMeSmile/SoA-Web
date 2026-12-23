@@ -36,6 +36,22 @@ stripped from bookmarks. Local previews use the existing authenticated
 `/preview/<port>/` route. External sites receive neither pairing nor unlock
 credentials from SoA.
 
+## YouTube in the web app
+
+Choose **+ → Web → YouTube**, type `youtube` in the address bar or enter a
+search such as `yt jazz piano`. Browsing and search use the paired computer's
+browser helper. Its YouTube profile is separate from chat and muted on the host.
+Selecting a video opens YouTube's player in the Web tab. Press Play to watch
+on this device, then use **←** to return to the results.
+
+Pasting a watch, Shorts, live, embed or `youtu.be` video link works without
+a paired browser. Start times such as `?t=1m15s` are preserved. The
+[embedded player](https://developers.google.com/youtube/player_parameters)
+uses a separate frame on youtube-nocookie.com. It receives the dashboard
+origin and the video ID, with an optional start time. Some videos
+[disable embedded playback](https://developers.google.com/youtube/iframe_api_reference#onError)
+or require an account. Use **↗** to open those on YouTube.
+
 ## SoA Desktop for Mac
 
 Open **SoA Desktop**, then **+ → Web**. Choose ChatGPT, Claude or Gemini, or
@@ -125,8 +141,9 @@ site before sharing access to your dashboard. Closing a tab keeps the sign-in.
 The helper listens on loopback port 6091. The paired dashboard gets a short-lived,
 single-use ticket through the authenticated preview proxy. Browser control uses
 an inherited pipe. The agent monitor and its command API have no access to
-these tabs. The helper accepts the three chat providers and their sign-in
-hosts, and never proxies arbitrary external sites or changes framing policies.
+these tabs. The helper accepts the three chat providers, YouTube and their
+allowed sign-in or consent hosts. It never proxies arbitrary external sites
+or changes framing policies.
 A dropped connection has 90 seconds to rejoin its live page. A dashboard reload
 opens fresh pages. There is no database migration or daemon restart.
 
