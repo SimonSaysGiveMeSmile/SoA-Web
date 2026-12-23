@@ -12,7 +12,7 @@ import { QuotaAccountsView } from '/m/quotaAccountsView.js?v=usage-hover-2026110
  */
 
 import { t as tr } from '/assets/i18n.js?v=35';
-import { getSettings, saveSettings, onSettings } from '/assets/settings.js?v=yt-web-20261222';
+import { getSettings, saveSettings, onSettings } from '/assets/settings.js?v=browser-perf-20261222';
 import { AnimatedWorldView } from '/assets/animated-world-view.js?v=world-view-animated-20260928';
 import { perfStart, perfStop, perfSnapshot, perfVerdict } from '/assets/perf.js?v=2';
 import { Dictation, isEditable } from '/m/dictation.js?v=web-20261102';
@@ -120,7 +120,10 @@ let _sidebarHidden = false;
 // Widgets run only when actually visible: the tab is foregrounded AND the
 // sidebar is open. Collapsing the sidebar (the common full-screen terminal
 // state) otherwise leaves ~14 widgets polling /api/* against an invisible pane.
-function _widgetsActive() { return !document.hidden && !_sidebarHidden; }
+function _widgetsActive() {
+    const fullscreen = document.fullscreenElement || document.webkitFullscreenElement;
+    return !document.hidden && !_sidebarHidden && !fullscreen?.classList.contains('bw-player');
+}
 function _applyWidgetActivity() {
     const active = _widgetsActive();
     for (const w of _liveWidgets) {
@@ -131,6 +134,9 @@ function _bindWidgetVisibility() {
     if (_visBound) return;
     _visBound = true;
     document.addEventListener('visibilitychange', _applyWidgetActivity);
+    // Fullscreen video covers the sidebar without hiding the dashboard tab.
+    document.addEventListener('fullscreenchange', _applyWidgetActivity);
+    document.addEventListener('webkitfullscreenchange', _applyWidgetActivity);
 }
 
 // Called by the shell when the sidebar collapses/expands so widgets pause while
@@ -1816,7 +1822,7 @@ class NetStatWidget extends Widget {
                 onclick: async () => {
                     if (mine) return;
                     try {
-                        const wp = await import('/assets/previewPanel.js?v=yt-web-20261222');
+                        const wp = await import('/assets/previewPanel.js?v=browser-perf-20261222');
                         wp.openPreviewModal(window.__SOA_WEB__._shell, String(p.port));
                     } catch (_) {}
                 },

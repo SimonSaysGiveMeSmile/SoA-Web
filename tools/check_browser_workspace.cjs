@@ -91,6 +91,7 @@ sockets.on('connection', socket => {
         const data = JSON.parse(raw);
         events.push(data);
         if (data.type === 'start') {
+            if (data.frameAck) socket.send(JSON.stringify({ frameAck: true }));
             socket.send(JSON.stringify({ host: new URL(data.url).hostname }));
             socket.send(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64'));
         }
@@ -104,7 +105,7 @@ sockets.on('connection', socket => {
     let browser, page;
     try {
         browser = await chromium.launch({ headless: true, executablePath: process.env.SOA_BROWSER_EXECUTABLE || undefined });
-        page = await browser.newPage({ viewport: { width: 1440, height: 950 } });
+        page = await browser.newPage({ viewport: { width: 1440, height: 950 }, deviceScaleFactor: 2 });
         page.setDefaultTimeout(20000);
         const errors = [];
         page.on('pageerror', error => errors.push(error.message));
@@ -142,17 +143,32 @@ sockets.on('connection', socket => {
         const screen = page.locator('.bw-chat:not([hidden]) .bw-chat-screen[src]');
         await screen.waitFor();
         assert.equal(events[0].url, 'https://chatgpt.com/');
+        assert.equal(events[0].dpr, 2);
+        assert.equal(events[0].frameAck, true);
         assert.equal(await page.evaluate(() => opens), 0);
         assert.equal(await page.locator('.bw-page:not([hidden]) iframe').count(), 0);
         await screen.click();
+        const size = await screen.evaluate(img => {
+            const r = img.getBoundingClientRect();
+            for (let i = 0; i < 4; i++) img.dispatchEvent(new WheelEvent('wheel', {
+                clientX: r.left + 120, clientY: r.top + 80, deltaX: .5, deltaY: 4, cancelable: true,
+            }));
+            return [img.clientWidth, img.clientHeight];
+        });
+        assert.deepEqual([events[0].width, events[0].height], size);
         await page.keyboard.type('draft');
         await page.keyboard.insertText('美');
         await page.getByRole('button', { name: 'SoA-Codex', exact: true }).click();
         await select('ChatGPT');
         await page.waitForTimeout(180);
         assert.equal(events.filter(e => e.type === 'start').length, 1);
+        assert.ok(events.some(e => e.type === 'frame' && e.seen === 1));
         assert.ok(events.some(e => e.type === 'pause'));
         assert.equal(events.at(-1).type, 'view');
+        assert.equal(events.at(-1).dpr, 2);
+        const wheels = events.filter(e => e.action === 'mouseWheel');
+        assert.deepEqual(wheels.map(e => [e.x, e.y, e.dx, e.dy]), [[120, 80, 2, 16]]);
+        assert.ok(events.indexOf(wheels[0]) < events.findIndex(e => e.type === 'key'));
         assert.equal(events.filter(e => e.type === 'key' && !e.up).map(e => e.key).join(''), 'draft');
         assert.ok(events.some(e => e.type === 'text' && e.text === '美'));
         assert.doesNotMatch(JSON.stringify(events), /qa-pair|qa-unlock/);

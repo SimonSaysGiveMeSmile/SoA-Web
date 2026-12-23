@@ -104,3 +104,42 @@ test('a new socket receives a fresh frame even when the old socket is still open
     assert.equal(seen.length, 1);
     assert.ok(!seen[0].closed);
 });
+
+test('a slow Web viewer skips stale pictures, keeps the last one and never queues keyboard input behind them', { timeout: 5000 }, async t => {
+    const { connect, seen } = await fixture(t);
+    const { ws, start } = await connect();
+    const frames = [];
+    const messages = [];
+    ws.on('message', (data, binary) => {
+        if (binary) frames.push(data[0]);
+        else messages.push(JSON.parse(data));
+    });
+    const nextText = () => new Promise(resolve => {
+        function receive(data, binary) {
+            if (!binary) { ws.off('message', receive); resolve(JSON.parse(data)); }
+        }
+        ws.on('message', receive);
+    });
+    const send = data => ws.send(JSON.stringify(data));
+    start({ frameAck: true });
+    assert.deepEqual(await nextText(), { frameAck: true });
+    if (messages.length < 2) await nextText();
+    const page = seen[0];
+    for (let i = 1; i <= 60; i++) page.notify(Buffer.from([i]));
+    send({ type: 'frame', seen: 99 }); // cannot acknowledge unsent data
+    send({ type: 'key' });
+    assert.deepEqual(await nextText(), { host: 'key' });
+    assert.deepEqual(frames, [1, 2]);
+    send({ type: 'frame', seen: 2 });
+    assert.equal((await once(ws, 'message'))[0][0], 60);
+    page.notify(Buffer.from([61]));
+    page.notify(Buffer.from([62]));
+    send({ type: 'pause' });
+    send({ type: 'view', width: 940, height: 600 });
+    assert.deepEqual(await nextText(), { host: 'chatgpt.com' });
+    page.notify(Buffer.from([63]));
+    send({ type: 'frame', seen: 4 });
+    send({ type: 'key' });
+    await nextText();
+    assert.deepEqual(frames, [1, 2, 60, 61, 63]);
+});
