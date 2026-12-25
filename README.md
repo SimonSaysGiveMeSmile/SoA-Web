@@ -22,6 +22,13 @@ Derived from [SoA-Prod](https://github.com/SimonSaysGiveMeSmile) (the desktop So
 - **Token-usage panel.** Per-session and per-project spend for Claude Code and Codex, with budget alerts and throttling.
 - **Auth.** Shared password with signed HttpOnly cookies, or delegate to an upstream proxy; the server refuses to start unauthenticated on a public interface.
 
+## Sign in to Web tabs
+
+In **+ → Web**, a Google sign-in prompt offers **Open Chrome** when the
+dashboard is connected locally on the Mac. Finish signing in there and
+choose **Use in SoA** to return to your tab.
+[How sign-in works on local and remote connections](docs/browser-workspace.md#sign-in-from-the-browser-dashboard-on-the-mac).
+
 ## SoA Desktop for Mac
 
 The optional [native Mac app](docs/browser-workspace.md#soa-desktop-for-mac) opens

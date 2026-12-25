@@ -24,7 +24,8 @@ to your CLI or Chat view. Use **+ → Web** again for another page.
   when a connection falls behind. The page layout and click positions stay fixed.
   Streamed sites use their reduced-motion setting where available. This leaves
   your regular browser settings and the YouTube player unchanged.
-- Sign in on the provider's page. If you see **Bad Request**, choose
+- For Google, follow the [Chrome sign-in prompt](#sign-in-from-the-browser-dashboard-on-the-mac).
+  If you see **Bad Request**, choose
   **Start again** on a sign-in page or **Home** on the chat site. This opens
   the provider's homepage in the same tab and keeps the profile. Unsent
   text in that tab is lost. Switching tabs leaves drafts intact.
@@ -114,11 +115,13 @@ Google [may reject sign-in in embedded or software-controlled browsers](https://
 When the dashboard connects to the Mac over localhost, the optional sign-in
 helper lets you sign in directly in Chrome.
 
-1. If the provider blocks in-tab login, choose **Chrome sign-in → Open Chrome**.
-   The separate window only opens when you ask for it.
+1. When a streamed ChatGPT, Claude, Gemini or YouTube tab reaches Google
+   sign-in, select **Open Chrome**. You can also choose **Chrome sign-in**
+   from the toolbar before starting. **Stay in tab** dismisses the prompt
+   for this visit. Nothing opens automatically.
 2. Sign in on the provider's site in the separate Chrome window. Complete any
    verification there. You can keep using Chrome until you are ready to switch.
-3. When you see your chat, save any drafts. Return to the dashboard and choose
+3. Once signed in, save any drafts. Return to the dashboard and choose
    **Use in SoA**. This quits just the dedicated Chrome instance and reopens
    the provider in the same Web tab. **Discard sign-in** closes the new
    instance and discards its temporary profile, keeping the original tab.
@@ -134,7 +137,10 @@ The sign-in helper listens on 127.0.0.1:6092. It accepts only trusted local
 dashboard requests, rejects forwarded requests and opens fixed provider
 homepages. It cannot launch arbitrary URLs or select an existing profile.
 An unclaimed profile expires 30 minutes after its Chrome instance exits.
-The Mac sign-in control is unavailable over a remote or VM connection.
+YouTube browsing uses its own profile. Embedded videos still use the separate
+privacy-enhanced player. On remote and VM connections, the prompt opens the
+provider on your current device. That separate session stays on the device.
+The Mac sign-in helper is only available over a local connection.
 
 ## Private chat browser
 

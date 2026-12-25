@@ -13,6 +13,7 @@ const SITES = new Map([
     ['chatgpt.com', 'https://chatgpt.com/'],
     ['claude.ai', 'https://claude.ai/'],
     ['gemini.google.com', 'https://gemini.google.com/app'],
+    ['www.youtube.com', 'https://www.youtube.com/'],
 ]);
 const FORWARDED = ['cf-connecting-ip', 'x-forwarded-for', 'x-forwarded-host', 'x-real-ip', 'forwarded', 'tailscale-user-login'];
 
@@ -43,7 +44,8 @@ function createLoginService({ root, origins, open = launch, requestQuit = quit, 
         const profile = randomBytes(32).toString('hex');
         // Same per-dashboard mapping as chatService. The profile key is withheld
         // until the user chooses to switch and the native process has exited.
-        const dir = path.join(root, createHash('sha256').update(origin + '/' + profile).digest('hex'));
+        const suffix = site === 'www.youtube.com' ? '/youtube' : '';
+        const dir = path.join(root, createHash('sha256').update(origin + '/' + profile + suffix).digest('hex'));
         fs.mkdirSync(root, { recursive: true, mode: 0o700 });
         fs.mkdirSync(dir, { mode: 0o700 });
         const job = { id, origin, site, profile, dir };

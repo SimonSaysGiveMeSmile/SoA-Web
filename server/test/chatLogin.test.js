@@ -85,3 +85,17 @@ test('a stuck, cancelled or crashed browser never hands out a profile', async t 
     children[1].emit('close', 1);
     assert.deepEqual(await call('use', { site: 'gemini.google.com' }), { status: 410 });
 });
+
+test('YouTube handoff targets only its isolated streaming profile', async t => {
+    const { call, root, origin, children } = await setup(t);
+    const site = 'www.youtube.com';
+    assert.equal((await call('start', { site: 'accounts.google.com' })).status, 400);
+    assert.equal((await call('start', { site: site + '/watch?v=anything' })).status, 400);
+    assert.equal((await call('start', { site })).status, 200);
+    assert.equal(children[0].site, site);
+    assert.equal((await call('use', { site: 'chatgpt.com' })).status, 404);
+    const result = await call('use', { site });
+    assert.equal(result.status, 200);
+    const key = createHash('sha256').update(origin + '/' + result.profile + '/youtube').digest('hex');
+    assert.equal(children[0].dir, path.join(root, key));
+});
