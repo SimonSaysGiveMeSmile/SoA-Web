@@ -180,7 +180,9 @@ sockets.on('connection', socket => {
         const restart = page.getByRole('button', { name: 'Start again at ChatGPT' });
         await page.getByText('Start again', { exact: true }).waitFor({ timeout: 3500 });
         assert.equal(await page.locator('.bw-address').inputValue(), 'https://accounts.google.com/');
-        assert.ok(!await open.isVisible());
+        assert.ok(await open.isVisible(), 'Offer Chrome as soon as Google sign-in opens');
+        assert.ok(await page.locator('.bw-page:not([hidden]) .bw-chat-key').evaluate(el => el.inert));
+        assert.equal(await page.evaluate(() => opens), 0);
         assert.ok(await screen.isVisible());
         assert.equal(logins.length, 0);
         const originalTab = await page.evaluate(() => qa.selectedId);
@@ -208,7 +210,8 @@ sockets.on('connection', socket => {
         assert.equal(await page.evaluate(() => opens), 0);
         assert.equal(await page.locator('.bw-address').inputValue(), 'https://chatgpt.com/');
         assert.equal(logins.length, 0);
-        console.log('PASS: provider sign-in stays visible and Start again returns to a clean homepage in the same Web tab.');
+        assert.ok(!await open.isVisible());
+        console.log('PASS: Google sign-in offers Chrome and Start again returns to a clean homepage in the same Web tab.');
         await sign.click();
         await open.waitFor();
         await page.setViewportSize({ width: 390, height: 520 });
@@ -228,9 +231,27 @@ sockets.on('connection', socket => {
         await page.getByRole('button', { name: 'Discard sign-in' }).click();
         await use.waitFor({ state: 'hidden' });
         assert.equal(events.filter(e => e.type === 'start').length, 2);
-        await sign.click();
+        const navigate = host => [...sockets.clients].at(-1).send(JSON.stringify({ host }));
+        navigate('accounts.google.com.example.org');
+        await page.waitForFunction(() => document.querySelector('.bw-address').value === 'https://accounts.google.com.example.org/');
+        assert.ok(!await open.isVisible());
+        navigate('accounts.google.ca');
+        await open.waitFor();
+        await page.getByRole('button', { name: 'Stay in tab' }).click();
+        navigate('accounts.google.ca');
+        // A follow-up event on the same stream proves the duplicate was processed.
+        [...sockets.clients].at(-1).send(JSON.stringify({ notice: 'Still at Google' }));
+        await page.getByText('Still at Google', { exact: true }).waitFor();
+        assert.ok(!await open.isVisible());
+        navigate('chatgpt.com');
+        navigate('accounts.google.com');
+        await open.waitFor();
+        navigate('chatgpt.com');
+        await open.waitFor({ state: 'hidden' });
+        navigate('accounts.google.com');
         await open.click();
         await use.waitFor();
+        navigate('chatgpt.com');
         await page.getByRole('button', { name: 'SoA-Codex', exact: true }).click();
         await select('ChatGPT');
         await use.click();
@@ -259,11 +280,19 @@ sockets.on('connection', socket => {
         await screen.waitFor();
         const youtubePage = await page.evaluate(() => qa.selectedId);
         assert.equal(await address.inputValue(), 'https://www.youtube.com/');
-        assert.ok(!await sign.isVisible());
+        assert.ok(await sign.isVisible());
+        navigate('accounts.google.com');
+        await open.click();
+        await use.waitFor();
+        assert.equal(logins.at(-1).site, 'www.youtube.com');
+        await page.getByRole('button', { name: 'Discard sign-in' }).click();
+        await use.waitFor({ state: 'hidden' });
+        navigate('www.youtube.com');
         assert.equal(await page.locator('.bw-page:not([hidden]) iframe').count(), 0);
         for (const ws of sockets.clients) ws.send(JSON.stringify({ youtubeVideo: 'M7lc1UVf-VE' }));
         const player = page.locator('iframe.bw-player');
         await player.waitFor();
+        assert.ok(!await sign.isVisible());
         assert.equal(await player.count(), 1);
         assert.equal(await player.getAttribute('src'), 'https://www.youtube-nocookie.com/embed/M7lc1UVf-VE');
         assert.ok(await player.evaluate(f => f.hasAttribute('credentialless') && f.allowFullscreen &&
@@ -284,6 +313,34 @@ sockets.on('connection', socket => {
         await page.getByRole('button', { name: 'Close YouTube web tab' }).click();
         await select('Claude');
         console.log('PASS: YouTube browser, player, Back, terminal switch and direct video stay in one tab.');
+
+        const remote = await page.evaluate(async () => {
+            const { mountLogin } = await import('/assets/chatLogin.js');
+            const node = document.createElement('div');
+            node.innerHTML = '<textarea class="bw-chat-key"></textarea>';
+            const initial = window.open;
+            const calls = [], endpoints = [];
+            window.open = (...args) => calls.push(args);
+            try {
+                const login = mountLogin({
+                    node, title: 'Claude', site: 'claude.ai', signal: new AbortController().signal,
+                    endpoint(action) {
+                        endpoints.push(action);
+                        return 'https://remote.example/preview/6092/' + action + '?t=qa-pair';
+                    },
+                });
+                login.onHost('accounts.google.com');
+                const offer = node.querySelector('.bw-login');
+                const before = calls.length;
+                offer.querySelector('button').click();
+                return { local: login.available, visible: !offer.hidden, before, calls, endpoints };
+            } finally { window.open = initial; }
+        });
+        assert.deepEqual(remote, {
+            local: false, visible: true, before: 0,
+            calls: [['https://claude.ai/', '_blank', 'noopener,noreferrer']], endpoints: ['start'],
+        });
+        console.log('PASS: remote sign-in opens only the provider homepage on request and never calls the Mac helper.');
 
         await page.getByRole('textbox', { name: 'Web address' }).fill('javascript:alert(1)');
         await page.getByRole('button', { name: 'Go', exact: true }).click();

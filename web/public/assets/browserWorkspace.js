@@ -1,7 +1,7 @@
 /** Device-local web tabs. Only the strip is shared with terminal sessions. */
 import { maybeFocus } from '/m/focusPolicy.js?v=web-20261102';
-import { nativeBrowserAvailable, mountNativeBrowser } from '/assets/nativeBrowser.js?v=browser-perf-20261222';
-import { mountChat } from '/assets/chatView.js?v=browser-perf-20261222';
+import { nativeBrowserAvailable, mountNativeBrowser } from '/assets/nativeBrowser.js?v=google-signin-20261225';
+import { mountChat } from '/assets/chatView.js?v=google-signin-20261225';
 
 const LIMIT = 16;
 const YOUTUBE = 'https://www.youtube.com/';
@@ -357,7 +357,7 @@ export class BrowserWorkspace {
         this.forwardButton.hidden = !view?.native;
         this.forwardButton.disabled = !view?.state?.forward;
         this.dismissButton.hidden = !view?.state?.popup;
-        this.loginButton.hidden = !view?.chat?.login?.available;
+        this.loginButton.hidden = !!view?.player || !view?.chat?.login?.available;
         this.goButton.hidden = !!(view?.chat || view?.player) && this.current.draft == null;
         this.restartButton.hidden = !this.goButton.hidden;
         if (this.goButton.hidden) {
@@ -422,7 +422,7 @@ export class BrowserWorkspace {
             view.chat = mountChat({
                 node, title: info.title, url: savedTarget(page.target), signal: view.abort.signal,
                 endpoint: action => previewUrl('/preview/6091/' + action, this.cfg),
-                loginEndpoint: info.agent ? action => previewUrl('/preview/6092/' + action, this.cfg) : null,
+                loginEndpoint: action => previewUrl('/preview/6092/' + action, this.cfg),
                 onVideo: info.youtube ? id => {
                     if (typeof id !== 'string' || !VIDEO_ID.test(id) || this.selectedId !== page.id) return;
                     this.showPlayer(view, resolveTarget(YOUTUBE + 'watch?v=' + id));

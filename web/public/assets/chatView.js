@@ -1,4 +1,4 @@
-import { mountLogin } from '/assets/chatLogin.js?v=browser-perf-20261222';
+import { mountLogin } from '/assets/chatLogin.js?v=google-signin-20261225';
 
 // A top-level Chrome page on the paired computer, shown in the web tab.
 // The profile key belongs to this dashboard browser and backend. It never
@@ -90,6 +90,10 @@ export function mountChat({ node, title, url, endpoint, loginEndpoint, signal, o
         ws = null;
         loaded = false;
     }
+    function updateHost(hostname) {
+        login?.onHost(hostname);
+        onHost(hostname, url);
+    }
     function reopen(nextUrl) {
         // A reconnect reattaches the old Chrome page for 90 seconds. Use a
         // fresh page ID here to leave the failed redirect, retaining login.
@@ -97,7 +101,7 @@ export function mountChat({ node, title, url, endpoint, loginEndpoint, signal, o
         disconnect();
         tab = secret();
         url = nextUrl;
-        onHost(new URL(url).hostname, url);
+        updateHost(new URL(url).hostname);
         screen.removeAttribute('src');
         if (currentImage) URL.revokeObjectURL(currentImage);
         currentImage = null;
@@ -168,7 +172,7 @@ export function mountChat({ node, title, url, endpoint, loginEndpoint, signal, o
                 let m;
                 try { m = JSON.parse(event.data); } catch (_) { return; }
                 if (m.frameAck === true) frameAck = true;
-                if (m.host) onHost(m.host, url);
+                if (m.host) updateHost(m.host);
                 if (m.youtubeVideo && visible) onVideo?.(m.youtubeVideo);
                 if (m.notice) show(m.notice, false, true);
                 if (m.error) { disconnect(); show(m.error, true); }
