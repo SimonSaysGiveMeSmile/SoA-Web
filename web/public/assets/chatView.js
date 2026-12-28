@@ -1,4 +1,4 @@
-import { mountLogin } from '/assets/chatLogin.js?v=google-signin-20261225';
+import { mountLogin } from '/assets/chatLogin.js?v=web-titles-20261228';
 
 // A top-level Chrome page on the paired computer, shown in the web tab.
 // The profile key belongs to this dashboard browser and backend. It never
@@ -16,7 +16,7 @@ function profileKey(origin, site) {
     return id;
 }
 
-export function mountChat({ node, title, url, endpoint, loginEndpoint, signal, onHost, onVideo }) {
+export function mountChat({ node, title, url, endpoint, loginEndpoint, signal, onHost, onTitle, onVideo }) {
     let tab = secret();
     const origin = new URL(endpoint('ticket')).origin;
     const host = new URL(url).hostname;
@@ -102,6 +102,7 @@ export function mountChat({ node, title, url, endpoint, loginEndpoint, signal, o
         tab = secret();
         url = nextUrl;
         updateHost(new URL(url).hostname);
+        onTitle?.('');
         screen.removeAttribute('src');
         if (currentImage) URL.revokeObjectURL(currentImage);
         currentImage = null;
@@ -173,6 +174,7 @@ export function mountChat({ node, title, url, endpoint, loginEndpoint, signal, o
                 try { m = JSON.parse(event.data); } catch (_) { return; }
                 if (m.frameAck === true) frameAck = true;
                 if (m.host) updateHost(m.host);
+                if (typeof m.title === 'string') onTitle?.(m.title);
                 if (m.youtubeVideo && visible) onVideo?.(m.youtubeVideo);
                 if (m.notice) show(m.notice, false, true);
                 if (m.error) { disconnect(); show(m.error, true); }

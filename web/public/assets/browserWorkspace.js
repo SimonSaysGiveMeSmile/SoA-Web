@@ -1,7 +1,7 @@
 /** Device-local web tabs. Only the strip is shared with terminal sessions. */
 import { maybeFocus } from '/m/focusPolicy.js?v=web-20261102';
-import { nativeBrowserAvailable, mountNativeBrowser } from '/assets/nativeBrowser.js?v=google-signin-20261225';
-import { mountChat } from '/assets/chatView.js?v=google-signin-20261225';
+import { nativeBrowserAvailable, mountNativeBrowser } from '/assets/nativeBrowser.js?v=web-titles-20261228';
+import { mountChat } from '/assets/chatView.js?v=web-titles-20261228';
 
 const LIMIT = 16;
 const YOUTUBE = 'https://www.youtube.com/';
@@ -111,6 +111,24 @@ export function previewUrl(path, cfg = {}, origin = location.origin) {
     if (cfg._resolvedUnlock) url.searchParams.set('u', cfg._resolvedUnlock);
     return url.href;
 }
+function tabName(value, limit = 64) {
+    if (typeof value !== 'string') return '';
+    const clean = value.slice(0, 512).replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, ' ')
+        .replace(/\s+/g, ' ').trim();
+    return [...clean].slice(0, limit).join('').trim();
+}
+
+function chatName(raw, provider) {
+    const brand = provider === 'Gemini' ? '(?:Google )?Gemini' : provider;
+    const divider = '\\s+[-–—|·]\\s+';
+    const name = tabName(raw, 160).replace(new RegExp('^' + brand + divider + '|' + divider + brand + '$', 'ig'), '').trim();
+    return /^(?:new chat|new conversation|ChatGPT|Claude|(?:Google )?Gemini)$/i.test(name) ? '' : name;
+}
+
+function label(page) {
+    return page.customTitle || page.autoTitle || page.title;
+}
+
 function storageKey(cfg) {
     try { return 'soa_web_pages:v1:' + new URL(cfg._resolvedBackend || cfg.backend || location.origin).origin; }
     catch (_) { return 'soa_web_pages:v1:local'; }
@@ -135,7 +153,9 @@ export class BrowserWorkspace {
                     const info = resolveTarget(target);
                     if (this.cfg._sandbox && info.local) continue;
                     const id = /^web-[a-z\d-]{8,80}$/i.test(row.id) ? row.id : this.newId();
-                    if (!this.pages.some(page => page.target === target || page.id === id)) this.pages.push({ id, target, title: info.title });
+                    if (!this.pages.some(page => page.target === target || page.id === id)) {
+                        this.pages.push({ id, target, title: info.title, customTitle: tabName(row.customTitle) });
+                    }
                 } catch (_) { /* Skip malformed or obsolete bookmarks. */ }
             }
             this.active = this.pages[saved?.activeIndex || 0]?.id || null;
@@ -148,25 +168,97 @@ export class BrowserWorkspace {
         try {
             const pages = this.pages.filter(page => page.target);
             localStorage.setItem(this.key, JSON.stringify({
-                pages: pages.map(page => ({ id: page.id, target: savedTarget(page.target) })),
+                // Conversation titles are live page metadata, never bookmarks.
+                pages: pages.map(page => ({
+                    id: page.id, target: savedTarget(page.target), customTitle: page.customTitle || undefined,
+                })),
                 activeIndex: Math.max(0, pages.indexOf(this.current)),
             }));
         } catch (_) { /* Storage limits must not interrupt a live page. */ }
     }
     button(text, title, click) { return el('button', { class: 'bw-btn', type: 'button', text, title, 'aria-label': title, onclick: click }); }
+    finderItem(page) {
+        return { id: page.id, title: label(page), extra: ['Web', page.title, page.autoTitle].join(' '), web: page };
+    }
+    paintTitle(page, tab = document.querySelector('[data-web-id="' + page.id + '"]')) {
+        if (!tab) return;
+        // Patch just this label so a reply never rebuilds the terminal strip
+        // or moves keyboard focus away from an in-progress draft.
+        const name = label(page);
+        tab.title = (name === page.title ? name : page.title + ' · ' + name) + ' — Double-click to rename';
+        tab.querySelector('.tab-label').textContent = name;
+        tab.querySelector('.bw-select').setAttribute('aria-label', name);
+        tab.querySelector('.x').setAttribute('aria-label', 'Close ' + name + ' web tab');
+    }
+    rename(page) {
+        if (this.renameDialog?.open || !this.pages.includes(page)) return;
+        const input = el('input', { type: 'text', class: 'bw-address', maxlength: '64', autocomplete: 'off',
+            'aria-label': 'Tab name', placeholder: 'Automatic' });
+        input.value = label(page);
+        const finish = value => {
+            if (this.pages.includes(page)) {
+                page.customTitle = tabName(value);
+                this.paintTitle(page);
+                this.save();
+            }
+            dialog.close();
+        };
+        const form = el('form', { onsubmit: e => { e.preventDefault(); finish(input.value); } }, [
+            el('strong', { text: 'Rename web tab' }), input,
+            el('div', { class: 'bw-rename-actions' }, [
+                this.button('Automatic', 'Use automatic name', () => finish('')),
+                this.button('Cancel', 'Cancel', () => dialog.close()),
+                el('button', { class: 'bw-btn', type: 'submit', text: 'Save' }),
+            ]),
+        ]);
+        const dialog = this.renameDialog = el('dialog', { class: 'bw-rename', 'aria-label': 'Rename web tab',
+            onkeydown: e => e.stopPropagation(), onclose: () => {
+                if (this.renameDialog === dialog) this.renameDialog = null;
+                dialog.remove();
+            } }, [form]);
+        document.body.append(dialog);
+        dialog.showModal();
+        input.select();
+    }
     tabNodes() {
-        return this.pages.map(({ id, title }) => {
+        return this.pages.map(page => {
+            const { id } = page;
             const selected = this.selectedId === id;
-            const open = el('button', { type: 'button', class: 'bw-select', 'aria-label': title,
-                'aria-pressed': String(selected), onclick: () => this.select(id) }, [
+            const rename = e => {
+                if (e.target.closest('.x')) return;
+                e.preventDefault();
+                e.stopPropagation();
+                this.rename(page);
+            };
+            const open = el('button', { type: 'button', class: 'bw-select', 'aria-keyshortcuts': 'F2',
+                'aria-pressed': String(selected), onclick: () => { if (!selected) this.select(id); },
+                onkeydown: e => { if (e.key === 'F2') rename(e); } }, [
                 el('span', { class: 'bw-globe', 'aria-hidden': 'true' }),
-                el('span', { class: 'tab-main' }, [el('span', { class: 'tab-label', text: title })]),
+                el('span', { class: 'tab-main' }, [el('span', { class: 'tab-label', dir: 'auto' })]),
             ]);
-            const close = el('button', { type: 'button', class: 'x', text: '×',
-                'aria-label': `Close ${title} web tab`, onclick: () => this.close(id) });
-            return el('div', { class: 'tab bw-tab' + (selected ? ' active' : ''), 'data-web-id': id,
-                title: `Web · ${title}`, onclick: e => { if (e.target === e.currentTarget) this.select(id); },
+            // Match terminal long-press on touch screens without swallowing a swipe.
+            open.addEventListener('pointerdown', e => {
+                if (e.pointerType !== 'touch' || !e.isPrimary) return;
+                const cancel = () => { clearTimeout(timer); hold.abort(); };
+                const hold = new AbortController();
+                const timer = setTimeout(() => {
+                    cancel();
+                    if (open.isConnected) this.rename(page);
+                }, 550);
+                for (const event of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+                    open.addEventListener(event, cancel, { signal: hold.signal });
+                }
+                open.addEventListener('pointermove', move => {
+                    if (Math.hypot(move.clientX - e.clientX, move.clientY - e.clientY) > 8) cancel();
+                }, { signal: hold.signal });
+            });
+            const close = el('button', { type: 'button', class: 'x', text: '×', onclick: () => this.close(id) });
+            const tab = el('div', { class: 'tab bw-tab' + (selected ? ' active' : ''), 'data-web-id': id,
+                ondblclick: rename, oncontextmenu: rename,
+                onclick: e => { if (e.target === e.currentTarget && !selected) this.select(id); },
                 onauxclick: e => { if (e.button === 1) this.close(id); } }, [open, close]);
+            this.paintTitle(page, tab);
+            return tab;
         });
     }
     mount() {
@@ -307,6 +399,7 @@ export class BrowserWorkspace {
             delete page.windowName;
             page.target = info.target;
             page.title = info.title;
+            delete page.autoTitle;
             this.revision++;
         }
         this.select(page.id);
@@ -428,6 +521,15 @@ export class BrowserWorkspace {
                     this.showPlayer(view, resolveTarget(YOUTUBE + 'watch?v=' + id));
                     this.render();
                 } : null,
+                onTitle: title => {
+                    if (!info.agent || view.signingIn || view.abort.signal.aborted) return;
+                    const before = label(page);
+                    const next = chatName(title, info.title);
+                    if (next === page.autoTitle) return;
+                    page.autoTitle = next;
+                    if (label(page) !== before) this.paintTitle(page);
+                    if (this.app._tabMgr) this.app._renderTabManager();
+                },
                 onHost: (host, startUrl) => {
                     // Show the actual sign-in origin, never its OAuth path or tokens.
                     view.signingIn = !YOUTUBE_HOSTS.has(host) && !AGENT_SITES.some(site => site.hosts.includes(host));

@@ -5,7 +5,7 @@
 .bw-tab { flex: 0 0 auto; box-sizing: border-box; align-self: stretch; }
 #tabs .bw-tab button { appearance: none; border: none; padding: 0; color: inherit; background: transparent; box-shadow: none; cursor: pointer; }
 #tabs .bw-tab .x:hover { color: var(--soa-red); }
-.bw-select { display: inline-flex; align-items: center; gap: 7px; font: inherit; letter-spacing: inherit; }
+.bw-select { display: inline-flex; align-items: center; gap: 7px; font: inherit; letter-spacing: inherit; user-select: none; -webkit-touch-callout: none; }
 .bw-globe {
     width: 15px; height: 15px; border: 1.4px solid; border-radius: 50%; position: relative; box-sizing: border-box;
 }
@@ -78,3 +78,15 @@
 /* Native sites sit below the address bar, which stays in the trusted dashboard. */
 .bw-address[aria-busy="true"] { border-color: var(--soa-accent); }
 .bw-native { background: var(--soa-bg); }
+
+.bw-rename {
+    width: min(360px, calc(100vw - 28px)); box-sizing: border-box;
+    padding: 18px; color: var(--soa-fg); background: var(--soa-bg-panel);
+    border: 1px solid var(--soa-line); border-radius: 12px; font: 14px var(--font-display);
+}
+.bw-rename::backdrop { background: rgb(0 0 0 / .44); }
+.bw-rename form { display: grid; gap: 14px; grid-template-columns: minmax(0, 1fr); }
+.bw-rename .bw-address { width: 100%; box-sizing: border-box; padding: 10px; font-size: 14px; }
+.bw-rename-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.bw-rename-actions .bw-btn:first-child { margin-right: auto; }
+.bw-rename-actions .bw-btn[type=submit] { border-color: currentColor; color: var(--soa-accent); }

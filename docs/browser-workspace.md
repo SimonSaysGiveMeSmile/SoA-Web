@@ -7,6 +7,14 @@ to your CLI or Chat view. Use **+ → Web** again for another page.
 
 - The address field navigates the current tab. Opening a URL already on the
   strip selects the existing page. Switching tabs preserves page state and drafts.
+- In the web app, streamed ChatGPT, Claude and Gemini tabs follow the
+  conversation title when the site provides one. The tab finder can search
+  for that title, the provider or your own label.
+- Double-click, right-click or long-press a Web tab to rename it. You can also
+  press **F2** on a focused tab or choose **Rename** in the tab finder.
+  Select **Automatic** or save an empty name to resume following the page.
+  Custom names stay in this browser with saved tabs. Automatic titles stay
+  in memory and never change the conversation name at the provider.
 - In a paired dashboard **+ → Localhost** and port links open the connected
   computer’s local preview. The tab finder includes web pages. When the strip
   has focus, arrows and number keys select tabs in display order.

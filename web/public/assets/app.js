@@ -18,13 +18,13 @@
 
 import { Bridge, INPUT_KIND } from '/assets/bridge.js?v=19';
 import { AudioFX } from '/assets/audiofx.js?v=18';
-import { mountSidebar, setSidebarHidden } from '/assets/widgets.js?v=google-signin-20261225';
+import { mountSidebar, setSidebarHidden } from '/assets/widgets.js?v=web-titles-20261228';
 import { t as tr, getLang, setLang, applyStatic, LANGS } from '/assets/i18n.js?v=35';
-import { getSettings, onSettings, openSettingsModal, saveSettings, iso2ToFlagEmoji } from '/assets/settings.js?v=google-signin-20261225';
+import { getSettings, onSettings, openSettingsModal, saveSettings, iso2ToFlagEmoji } from '/assets/settings.js?v=web-titles-20261228';
 import { PERF, ptime, pstream, prender } from '/assets/perf.js?v=2';
 import { pickFolder } from '/assets/folderPicker.js?v=1';
 import { openNewTabChooser, paintThemeAction, wireMoreMenu } from '/assets/desktopControls.js?v=inline-web-20261220';
-import { workspace } from '/assets/browserWorkspace.js?v=google-signin-20261225';
+import { workspace } from '/assets/browserWorkspace.js?v=web-titles-20261228';
 import { mountContextPanel } from '/assets/contextPanel.js?v=artifacts-20261115';
 import { resolveTheme, xtermTheme, applyThemeAttr, onSystemThemeChange } from '/assets/theme.js?v=web-20261102';
 import { sessionMetadata, modelBadge } from '/m/sessionMetadata.js';
@@ -2993,7 +2993,7 @@ class Shell {
         const selected = web.selectedId ?? this.activeId;
         const shown = this._displayOrder().map(info).filter(t => tabMatches(q, t));
         for (const page of web.pages) {
-            const item = { id: page.id, title: page.title, extra: 'Web', web: true };
+            const item = web.finderItem(page);
             if (tabMatches(q, item)) shown.push(item);
         }
         const arch = this._archivedTabIds()
@@ -3019,7 +3019,10 @@ class Shell {
             const node = el('div', {
                 class: 'tabmgr-row' + (archived ? ' archived' : '') + (t.id === selected ? ' current' : ''),
                 'data-agent': t.web ? null : this._displayAgent(t.id),
-            }, t.web ? [open] : archived ? [
+            }, t.web ? [
+                open,
+                act('Rename', 'Rename web tab', () => { this._closeTabManager(false); web.rename(t.web); }),
+            ] : archived ? [
                 open,
                 act('Open', 'Restore this tab and switch to it', () => this._tabMgrPick(t.id, true)),
                 act('Restore', 'Put this tab back on the strip', () => { this._setTabArchived(t.id, false); m.input.focus(); }),
@@ -5648,7 +5651,7 @@ class Shell {
             title: `Open localhost:${p.port} (${p.process}) in the preview`,
             text: `:${p.port} — ${p.process}`,
             onclick: async () => {
-                try { const wp = await import('/assets/previewPanel.js?v=google-signin-20261225'); wp.openPreviewModal(this, String(p.port)); }
+                try { const wp = await import('/assets/previewPanel.js?v=web-titles-20261228'); wp.openPreviewModal(this, String(p.port)); }
                 catch (err) { console.warn('[monitor] preview open failed', err); }
             },
         })));
@@ -7515,7 +7518,7 @@ class Shell {
                 title: `Open localhost:${p.port} (${p.process}) in the preview`,
                 text: `:${p.port} — ${p.process}`,
                 onclick: async () => {
-                    try { const wp = await import('/assets/previewPanel.js?v=google-signin-20261225'); wp.openPreviewModal(this, String(p.port)); }
+                    try { const wp = await import('/assets/previewPanel.js?v=web-titles-20261228'); wp.openPreviewModal(this, String(p.port)); }
                     catch (err) { console.warn('[manager] preview open failed', err); }
                 } }))
             : [el('div', { class: 'mgrv-empty', text: 'No open localhost ports.' })];
@@ -8655,7 +8658,7 @@ async function _doBoot() {
     // naming only the top-level file. Without the guard that error killed
     // boot dead with no retry and no way to pair a backend.
     try {
-        await import('/assets/app-wc.js?v=google-signin-20261225');
+        await import('/assets/app-wc.js?v=web-titles-20261228');
     } catch (err) {
         console.error('[soa-web] sandbox module graph failed to load', err);
         // Name the actual failing resource(s) — the error string won't.
@@ -8966,7 +8969,7 @@ function renderMobileWelcome() {
         const v = document.querySelector('.mwel'); if (v) v.remove();
         if (boot) boot.classList.remove('hidden');
         const bs = $('#boot-status'); if (bs) bs.textContent = tr('boot.opening');
-        import('/assets/app-wc.js?v=google-signin-20261225').catch((err) => renderSandboxFailure(err));
+        import('/assets/app-wc.js?v=web-titles-20261228').catch((err) => renderSandboxFailure(err));
     });
 
     // Language switcher — flips the page and re-renders the welcome in place.

@@ -179,3 +179,25 @@ test('YouTube links use validated player IDs, preserve timestamps and discard tr
     }
     assert.throws(() => resolveTarget('https://user@youtube.com/watch?v=M7lc1UVf-VE'));
 });
+
+test('only explicit web names are saved, cleaned, and restored with each tab', () => {
+    const api1 = api(JSON.stringify({ pages: [
+        { target: 'https://chatgpt.com/c/example', customTitle: '  Plan\n\u202Eone ' },
+        { target: 'https://chatgpt.com/c/other', customTitle: { invalid: true } },
+        { target: '5173', customTitle: 'A'.repeat(500) },
+    ] }));
+    const workspace = new api1.BrowserWorkspace({});
+    const [one, two, local] = workspace.pages;
+    assert.equal(one.customTitle, 'Plan one');
+    assert.equal(local.customTitle.length, 64);
+    one.autoTitle = 'Private chat';
+    two.autoTitle = 'Second private chat';
+    assert.equal(workspace.finderItem(one).title, 'Plan one');
+    assert.match(workspace.finderItem(one).extra, /ChatGPT Private chat/);
+    assert.equal(workspace.finderItem(two).title, 'Second private chat');
+    workspace.save();
+    const saved = JSON.parse(api1.record().value);
+    assert.equal(saved.pages[0].customTitle, 'Plan one');
+    assert.equal('customTitle' in saved.pages[1], false);
+    assert.doesNotMatch(api1.record().value, /private chat/i);
+});

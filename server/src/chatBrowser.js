@@ -152,6 +152,27 @@ class ChromePipe extends EventEmitter {
     }
 }
 
+// Runs only in an isolated world on a provider's top-level page. Chrome's
+// target metadata misses title-only updates in single-page chat apps.
+function observeChatTitle() {
+    const start = () => {
+        if (!document.head || window.soaTitleObserver) return;
+        let last;
+        const report = () => {
+            const title = /^\/(?:api\/)?(?:auth|oauth)(?:\/|$)/i.test(location.pathname)
+                ? '' : document.title.slice(0, 512);
+            if (title === last) return;
+            last = title;
+            window.soaTabTitle(title);
+        };
+        window.soaTitleObserver = new MutationObserver(report);
+        window.soaTitleObserver.observe(document.head, { childList: true, subtree: true, characterData: true });
+        report();
+    };
+    if (document.head) start();
+    else document.addEventListener('DOMContentLoaded', start, { once: true });
+}
+
 class ChatPage {
     constructor(browser, url, notify) {
         this.browser = browser;
@@ -202,9 +223,41 @@ class ChatPage {
             await this.send('Page.navigateToHistoryEntry', { entryId: previous.id });
         } else if (fromVideo) this.navigate('https://www.youtube.com/');
     }
+    async watchTitle(url) {
+        const visit = this.visit = Symbol();
+        this.titleContext = null;
+        if (this.site === 'www.youtube.com' || chatSite(url) !== this.site ||
+            /^\/(?:api\/)?(?:auth|oauth)(?:\/|$)/i.test(new URL(url).pathname)) return;
+        try {
+            const { executionContextId } = await this.send('Page.createIsolatedWorld', {
+                frameId: this.main, worldName: 'soa-title',
+            });
+            if (this.closed || visit !== this.visit) return;
+            await this.send('Runtime.addBinding', { name: 'soaTabTitle', executionContextId });
+            if (this.closed || visit !== this.visit) return;
+            this.titleContext = executionContextId;
+            await this.send('Runtime.evaluate', {
+                contextId: executionContextId, expression: '(' + observeChatTitle.toString() + ')()',
+            });
+        } catch (_) { /* A redirect can remove the execution context mid-navigation. */ }
+    }
+    reportHost() {
+        const message = { host: this.host };
+        if (CHAT.get(this.host) === this.site && this.title !== undefined) message.title = this.title;
+        this.notify(message);
+    }
     async onEvent(method, p) {
         if (this.closed) return;
-        if (method === 'Page.screencastFrame') {
+        if (method === 'Runtime.bindingCalled') {
+            if (p.name !== 'soaTabTitle' || !this.titleContext || p.executionContextId !== this.titleContext ||
+                typeof p.payload !== 'string' || p.payload.length > 512) return;
+            const clean = p.payload.replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, ' ')
+                .replace(/\s+/g, ' ').trim();
+            const title = /https?:\/\/|^\S+\.\w+\/|[?&]\S+=/i.test(clean) ? '' : [...clean].slice(0, 160).join('');
+            if (this.title === title) return;
+            this.title = title;
+            this.notify({ title });
+        } else if (method === 'Page.screencastFrame') {
             if (this.casting && this.host) {
                 const image = Buffer.from(p.data, 'base64');
                 if (!this.lastImage?.equals(image)) {
@@ -242,7 +295,9 @@ class ChatPage {
             if (p.frame.url === 'about:blank' && !this.host) return;
             if (!name || !canVisit(this.site, p.frame.url)) return this.fail();
             this.host = name;
-            this.notify({ host: name });
+            this.title = undefined;
+            this.reportHost();
+            await this.watchTitle(p.frame.url);
         } else if (method === 'Page.windowOpen') {
             if (canVisit(this.site, p.url)) this.navigate(p.url);
             else this.notify({ notice: 'Use ↗ to open links outside this site.' });
@@ -325,7 +380,7 @@ class ChatPage {
         await this.send('Emulation.setFocusEmulationEnabled', { enabled: true });
         this.sharp = false;
         this.casting = true;
-        if (this.host) this.notify({ host: this.host });
+        if (this.host) this.reportHost();
         if (!this.started) {
             this.started = true;
             this.navigate(this.url);
