@@ -1,6 +1,17 @@
 {
   "notes": [
     {
+      "id": "2026-12-28-web-tab-titles",
+      "date": "2026-12-28",
+      "kind": "feature",
+      "title": "Chat names in Web tabs",
+      "body": "ChatGPT, Claude and Gemini tabs follow the conversation title. Double-click or right-click a tab to name it yourself. Choose Automatic to follow the chat again.",
+      "where": "+ → Web",
+      "surfaces": [
+        "desktop"
+      ]
+    },
+    {
       "id": "2026-12-22-browser-performance",
       "date": "2026-12-22",
       "kind": "fix",

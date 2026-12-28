@@ -172,6 +172,57 @@ sockets.on('connection', socket => {
         assert.equal(events.filter(e => e.type === 'key' && !e.up).map(e => e.key).join(''), 'draft');
         assert.ok(events.some(e => e.type === 'text' && e.text === '美'));
         assert.doesNotMatch(JSON.stringify(events), /qa-pair|qa-unlock/);
+        const reportTitle = title => [...sockets.clients].at(-1).send(JSON.stringify({ title }));
+        const titleTab = name => page.locator('#tabs .bw-select').getByText(name, { exact: true });
+        const nameInput = page.getByRole('textbox', { name: 'Tab name' });
+        const resetName = page.getByRole('button', { name: 'Use automatic name' });
+        const initialTab = await page.evaluate(() => qa.selectedId);
+        await screen.click();
+        reportTitle('Budget for Montréal — ChatGPT');
+        await titleTab('Budget for Montréal').waitFor({ timeout: 3000 });
+        assert.ok(await page.locator('.bw-chat-key').evaluate(el => el === document.activeElement));
+        assert.ok(await page.getByRole('button', { name: 'Close Budget for Montréal web tab' }).isVisible());
+        await titleTab('Budget for Montréal').dblclick();
+        assert.equal(await nameInput.inputValue(), 'Budget for Montréal');
+        await nameInput.fill('  Project north  ');
+        await nameInput.press('Enter');
+        await titleTab('Project north').waitFor();
+        await page.getByRole('button', { name: 'SoA-Codex', exact: true }).click();
+        reportTitle('ChatGPT - Second chat');
+        await page.waitForFunction(() => qa.current.autoTitle === 'Second chat');
+        assert.equal(await page.evaluate(() => qa.selectedId), null);
+        await titleTab('Project north').click({ button: 'right' });
+        await nameInput.fill('Cancel me');
+        await nameInput.press('Escape');
+        await nameInput.waitFor({ state: 'hidden' });
+        assert.ok(await titleTab('Project north').isVisible());
+        await titleTab('Project north').press('F2');
+        await resetName.click();
+        await select('Second chat');
+        assert.equal(await page.evaluate(() => qa.selectedId), initialTab);
+        assert.equal(events.filter(e => e.type === 'start').length, 1);
+        assert.ok(!(await page.evaluate(() => JSON.stringify(localStorage))).includes('Second chat'));
+        const longTitle = 'Quarterly plan and team updates '.repeat(4).trim();
+        reportTitle(longTitle + ' - ChatGPT');
+        await titleTab(longTitle).waitFor();
+        assert.ok(await titleTab(longTitle).evaluate(el => el.scrollWidth > el.clientWidth));
+        await titleTab(longTitle).dispatchEvent('pointerdown', { pointerType: 'touch', isPrimary: true });
+        await nameInput.waitFor({ timeout: 3000 });
+        assert.equal(await nameInput.inputValue(), longTitle);
+        await page.setViewportSize({ width: 340, height: 500 });
+        const renameBox = page.getByRole('dialog', { name: 'Rename web tab' });
+        for (const ui of ['tron', 'liquid', 'brutalist', 'classic', 'dos', 'macos27', 'windows11', 'neumorphism', 'minimal']) {
+            await page.evaluate(ui => { document.documentElement.dataset.ui = ui; }, ui);
+            assert.ok(await renameBox.evaluate(el => el.scrollWidth <= el.clientWidth && el.offsetWidth <= innerWidth),
+                'Rename fits on mobile in ' + ui);
+        }
+        await page.screenshot({ path: path.join(output, 'rename.png') });
+        await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+        await page.setViewportSize({ width: 1440, height: 950 });
+        reportTitle('New chat');
+        await titleTab('ChatGPT').waitFor();
+        console.log('PASS: chat titles change in place, manual names win, F2 and reset work on background tabs.');
+
         const sign = page.getByRole('button', { name: 'Chrome sign-in on this Mac' });
         const open = page.getByRole('button', { name: 'Open Chrome', exact: true });
         const use = page.getByRole('button', { name: 'Use in SoA', exact: true });
@@ -376,8 +427,19 @@ sockets.on('connection', socket => {
         await page.screenshot({ path: path.join(output, 'narrow-light-macos.png') });
         console.log('PASS: keyboard isolation, URL validation, credential-free bookmarks, shared strip, full tab layout and overflow menu.');
 
+        await titleTab('Claude').dblclick();
+        await nameInput.waitFor({ timeout: 2500 });
+        await nameInput.fill('Design notes');
+        await page.getByRole('button', { name: 'Save', exact: true }).click();
+        assert.ok(await titleTab('Design notes').isVisible());
         await page.reload();
         await page.waitForFunction(() => !!window.qa);
+        await titleTab('Design notes').click({ button: 'right' });
+        assert.equal(await nameInput.inputValue(), 'Design notes');
+        await nameInput.fill(' ');
+        await nameInput.press('Enter');
+        await titleTab('Claude').waitFor();
+        console.log('PASS: manual names survive page reload and clearing restores automatic names.');
         assert.equal(await page.locator('.bw-frame').count(), 0);
         assert.ok(await page.locator('#terms').isVisible());
         await select(':5174');

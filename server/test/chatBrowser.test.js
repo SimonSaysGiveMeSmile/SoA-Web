@@ -146,3 +146,72 @@ test('identical frames are acknowledged but only sent once, including a fresh fr
     assert.equal(calls('Page.screencastFrameAck').length, 4);
     page.close();
 });
+
+test('chat names come from the current top-level provider context and replay on resume', async () => {
+    const { EventEmitter } = require('node:events');
+    const worlds = [];
+    const browser = Object.assign(new EventEmitter(), {
+        async send(method, params) {
+            if (method === 'Target.createTarget') return { targetId: 'ours' };
+            if (method === 'Target.attachToTarget') return { sessionId: 'session' };
+            if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main' } } };
+            if (method === 'Page.createIsolatedWorld') return { executionContextId: worlds.push(params) };
+            return {};
+        },
+    });
+    const events = [];
+    const url = 'https://chatgpt.com/c/test';
+    const page = new ChatPage(browser, url, event => events.push(event));
+    const view = { width: 1100, height: 800 };
+    await page.setView(view);
+    const navigate = url => page.onEvent('Page.frameNavigated', { frame: { id: 'main', url } });
+    const update = (payload, executionContextId = 1, name = 'soaTabTitle') =>
+        page.onEvent('Runtime.bindingCalled', { name, payload, executionContextId });
+    const titles = () => events.filter(m => 'title' in m).map(m => m.title);
+    await page.onEvent('Page.frameNavigated', { frame: { id: 'child', parentId: 'main', url } });
+    await navigate('https://accounts.google.com/');
+    await navigate('https://chatgpt.com/api/auth/callback/google?code=secret');
+    await update('Sign in');
+    assert.deepEqual(worlds, []);
+    await navigate(url);
+    assert.deepEqual(worlds, [{ frameId: 'main', worldName: 'soa-title' }]);
+    await update('Other frame', 42);
+    await update('Wrong binding', 1, 'other');
+    await update('A'.repeat(9000));
+    assert.deepEqual(titles(), []);
+    await update('ChatGPT');
+    await update('Build  plan\nfor \u202EFriday');
+    await update('Build plan for Friday');
+    assert.deepEqual(titles(), ['ChatGPT', 'Build plan for Friday']);
+    await page.setView(null);
+    await update('Final title');
+    events.length = 0;
+    await page.setView(view);
+    assert.deepEqual(titles(), ['Final title']);
+    await update('https://chatgpt.com/c/test?token=secret');
+    await update('Callback?code=secret&state=private');
+    assert.doesNotMatch(JSON.stringify(events), /secret|private/);
+    await update('A'.repeat(400));
+    assert.equal(titles().at(-1).length, 160);
+    await navigate('https://accounts.google.com/');
+    events.length = 0;
+    await update('Old chat');
+    assert.deepEqual(titles(), []);
+    await navigate(url);
+    await update('Old context');
+    await update('New chat', 2);
+    assert.deepEqual(titles(), ['New chat']);
+    page.close();
+    await update('Closed', 2);
+    assert.deepEqual(titles(), ['New chat']);
+});
+
+test('unsupported title observers leave the stream usable', async () => {
+    const { page } = stream();
+    const events = [];
+    page.notify = event => events.push(event);
+    page.send = async () => { throw new Error('unsupported'); };
+    await page.onEvent('Page.frameNavigated', { frame: { id: 'main', url: 'https://chatgpt.com/' } });
+    assert.deepEqual(events, [{ host: 'chatgpt.com' }]);
+    assert.ok(!page.closed);
+});
