@@ -76,6 +76,7 @@ html, body {
 }
 
 .hidden { display: none !important; }
+html.soa-ios-standalone, html.soa-ios-standalone body { height: 100lvh; }
 
 /* ── Boot screen ──────────────────────────────────────────────────────── */
 .boot {

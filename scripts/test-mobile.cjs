@@ -1,0 +1,122 @@
+// npm run test:mobile after npx playwright install chromium webkit.
+// Use an isolated loopback companion and fake PTY. Never attach a user's shell.
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const { once } = require('node:events');
+const express = require('express');
+const { WebSocketServer } = require('ws');
+const { webkit, chromium, devices } = require('playwright');
+
+async function fixture(t) {
+    const app = express();
+    const requests = [], writes = [];
+    app.get('/api/ping', (_, res) => res.json({ ok: true, tokenRequired: false, passwordRequired: false }));
+    app.get('/api/agent-history', (req, res) => {
+        requests.push(req.query);
+        const sessionId = req.query.session;
+        if (!sessionId) return res.json({ ok: true, agent: 'codex', chooseConversation: true,
+            conversations: ['one', 'two'].map(id => ({ id, updatedAt: 1000 })) });
+        const older = req.query.before != null;
+        res.json({ ok: true, agent: 'codex', sessionId, hasMore: !older, nextBefore: older ? null : 1000,
+            messages: Array.from({ length: 25 }, (_, i) => ({ role: 'assistant', text: sessionId + ' message ' + (i + (older ? 1 : 26)) })) });
+    });
+    app.use('/api', (_, res) => res.json({ ok: true, items: [], sessions: [], replies: [], tabs: [] }));
+    app.use(express.static(path.join(__dirname, '../web/public')));
+    const server = app.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const ws = new WebSocketServer({ server });
+    t.after(() => {
+        for (const c of ws.clients) c.terminate();
+        ws.close();
+        server.close();
+        server.closeAllConnections();
+    });
+    ws.on('connection', c => {
+        const tabs = ['Codex', 'Shell'].map((title, i) => ({ id: i + 1, title, cols: 47, rows: 24 }));
+        c.send(JSON.stringify({ t: 'hello', v: 1, d: { tabs, activeId: 1, replay: [
+            { id: 1, data: 'OpenAI Codex\x1b[24;1H› Type a message' },
+            { id: 2, data: Array.from({ length: 145 }, (_, i) => 'Shell row ' + i).join('\r\n') },
+        ] } }));
+        c.on('message', raw => {
+            const { t, d } = JSON.parse(raw);
+            if (t === 'input' && d.kind === 'term-keys') writes.push(d.text);
+        });
+    });
+    return { url: 'http://127.0.0.1:' + server.address().port + '/m/', requests, writes };
+}
+
+async function pull(page) {
+    await page.locator('#term').evaluate(el => {
+        el.scrollTop = 0;
+        for (const type of ['touchstart', 'touchend']) {
+            const start = type === 'touchstart';
+            const pt = { clientX: 120, clientY: start ? 120 : 450 };
+            const event = new Event(type, { bubbles: true });
+            Object.defineProperties(event, { touches: { value: start ? [pt] : [] }, changedTouches: { value: [pt] } });
+            el.dispatchEvent(event);
+        }
+        el.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 }));
+    });
+}
+
+for (const device of ['Pixel 7', 'iPhone 15']) test(device + ' types once and scrolls through terminal output', async t => {
+    const { url, requests, writes } = await fixture(t);
+    const ios = device === 'iPhone 15';
+    const browser = ios ? await webkit.launch() : await chromium.launch({ executablePath: process.env.SOA_BROWSER_EXECUTABLE });
+    t.after(() => browser.close());
+    const page = await browser.newPage({ ...devices[device], serviceWorkers: 'block' });
+    page.setDefaultTimeout(8000);
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    await page.goto(url, { waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(() => document.querySelector('#term').textContent.includes('Type a message'));
+    assert.equal(await page.evaluate(() => document.documentElement.classList.contains('soa-ios')), ios);
+    assert(await page.evaluate(() => Math.abs(document.querySelector('#app').getBoundingClientRect().bottom - visualViewport.height) < 2));
+    const field = page.locator('.kbd-hidden-input');
+    await field.focus();
+    await page.keyboard.type('hello hello');
+    await page.keyboard.press('Enter');
+    if (ios) {
+        await field.evaluate(el => {
+            for (const data of ['OK', 'OK, I', 'OK, I got some', 'OK, I got some UI']) {
+                el.value += data;
+                el.dispatchEvent(new InputEvent('input', { data, inputType: 'insertText', bubbles: true }));
+            }
+        });
+        await page.keyboard.press('Enter');
+    }
+    await field.blur();
+    await pull(page);
+    if (ios) {
+        const chooser = page.locator('#term-history-choice select');
+        await chooser.waitFor();
+        assert.equal(requests.length, 1);
+        assert.equal(await field.evaluate(el => document.activeElement === el), false);
+        await chooser.selectOption('two');
+        await page.waitForSelector('#term-history > div:nth-child(25)');
+        await pull(page);
+        await page.waitForSelector('#term-history > div:nth-child(50)');
+        assert.deepEqual(requests.map(q => [q.session, q.before]), [[undefined, undefined], ['two', undefined], ['two', '1000']]);
+        assert.match(await page.locator('#term-history > div').first().textContent(), /two message 1$/);
+    } else assert.equal(requests.length, 0);
+
+    await page.evaluate(() => window._app._switchTabLocal(2));
+    await page.waitForFunction(() => document.querySelector('#term').textContent.includes('Shell row 144'));
+    assert.equal(await page.locator('#term-history').count(), 0);
+    const term = page.locator('#term');
+    await term.evaluate(el => { el.scrollTop = 88; });
+    await page.waitForSelector('#term-jump.visible');
+    if (ios) {
+        const before = await term.textContent();
+        await page.evaluate(() => new Promise(resolve => {
+            window._app._getTabState(2).term.write('\r\n' + 'output continues\r\n'.repeat(500) + 'last live line',
+                () => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+        }));
+        assert.equal((await term.textContent()) === before, true, 'output moved while reading');
+        await page.locator('#term-jump').click();
+        await page.waitForFunction(() => document.querySelector('#term').textContent.includes('last live line'));
+    }
+    assert.equal(writes.join(''), ios ? 'hello hello\rOK, I got some UI\r' : 'hello hello\r');
+    assert.deepEqual(errors, []);
+});

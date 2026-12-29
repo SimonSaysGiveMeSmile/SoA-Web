@@ -28,11 +28,15 @@ import { workspace } from '/assets/browserWorkspace.js?v=multi-chat-20261228';
 import { mountContextPanel } from '/assets/contextPanel.js?v=codex-scroll-20261228';
 import { resolveTheme, xtermTheme, applyThemeAttr, onSystemThemeChange } from '/assets/theme.js?v=web-20261102';
 import { sessionMetadata, modelBadge } from '/m/sessionMetadata.js';
+import { isIOS } from '/m/layoutPrefs.js?v=bcast-kind-20261112';
+import { bindIOSInput } from '/m/iosTerminal.js?v=ios-terminal-20261229';
 import { maybeFocus, onAutoFocusChange, isEditable as isTextField } from '/m/focusPolicy.js?v=web-20261102';
 import { attachDesktopFailover, findWorkingDoor, doorsSupported } from '/assets/doors.js?v=web-20261102';
 import { loadRecord as loadTabOrg, saveRecord as saveTabOrg, reconcile as reconcileTabOrg, isArchived, archivedIds, setArchived, archivedAt, markUsed, lastUsed, sortIds, matches as tabMatches, ago as agoText, SORT_MODES, SORT_LABELS, SORT_HINTS } from '/m/tabOrganizer.js?v=tab-organizer-20261105';
 
 const CFG = (window.__SOA_WEB__ = window.__SOA_WEB__ || {});
+const IOS = isIOS();
+if (IOS && navigator.standalone) document.documentElement.classList.add('soa-ios-standalone');
 
 // Open the Mac control page. Inside a Home Screen app on iOS, window.open
 // hands the page to an in-app browser sheet that keeps its own bars and has
@@ -558,6 +562,12 @@ class TabRuntime {
         const rect = this.container.getBoundingClientRect();
         if (rect.width < 2 || rect.height < 2) return false;
         this.term.open(this.container);
+        if (IOS) {
+            const textarea = this.term.element.querySelector('.xterm-helper-textarea');
+            if (textarea) bindIOSInput(textarea, text => {
+                if (!this.term.options.disableStdin) this._onData?.(text);
+            });
+        }
         this._opened = true;
         this._bandsOn = true;
         // Repaint the transcript bands whenever the grid or the viewport moves.
@@ -719,10 +729,11 @@ class TabRuntime {
     // never touch the event, and a short drag stays a tap.
     _attachTouchScroll() {
         const c = this.container;
-        let lastY = null, startY = 0, moved = false, wheelAcc = 0;
+        let lastY = null, startY = 0, startX = 0, moved = false, wheelAcc = 0;
         c.addEventListener('touchstart', (e) => {
             if (this._reader || e.touches.length !== 1) { lastY = null; return; }
             lastY = startY = e.touches[0].clientY;
+            startX = e.touches[0].clientX;
             moved = false; wheelAcc = 0;
         }, { passive: true, capture: true });
         c.addEventListener('touchmove', (e) => {
@@ -739,6 +750,15 @@ class TabRuntime {
             const dy = lastY - y;
             lastY = y;
             if (!dy) return;
+            // iOS can reach the start of a fixed Codex screen with no
+            // scrollback at all. Continue the drag into the wheel reader.
+            if (IOS && (this._reader || (y - startY >= 32 &&
+                y - startY > Math.abs(e.touches[0].clientX - startX))) &&
+                this._scrollHistory(this._reader ? dy : startY - y)) {
+                if (e.cancelable) e.preventDefault();
+                e.stopPropagation();
+                return;
+            }
             this._readIntent(dy);
             if (!captured) return;
             let buf = 'normal';
