@@ -25,7 +25,7 @@ import { PERF, ptime, pstream, prender } from '/assets/perf.js?v=2';
 import { pickFolder } from '/assets/folderPicker.js?v=1';
 import { openNewTabChooser, paintThemeAction, wireMoreMenu } from '/assets/desktopControls.js?v=inline-web-20261220';
 import { workspace } from '/assets/browserWorkspace.js?v=multi-chat-20261228';
-import { mountContextPanel } from '/assets/contextPanel.js?v=terminal-read-20261228';
+import { mountContextPanel } from '/assets/contextPanel.js?v=codex-scroll-20261228';
 import { resolveTheme, xtermTheme, applyThemeAttr, onSystemThemeChange } from '/assets/theme.js?v=web-20261102';
 import { sessionMetadata, modelBadge } from '/m/sessionMetadata.js';
 import { maybeFocus, onAutoFocusChange, isEditable as isTextField } from '/m/focusPolicy.js?v=web-20261102';
@@ -610,7 +610,13 @@ class TabRuntime {
         // Capture intent before xterm handles it. Its render can precede the
         // DOM scroll event, especially for Shift+PageUp and trackpad flicks.
         this.container.addEventListener('wheel', (e) => {
-            if (!e.deltaY || e.ctrlKey || e.__soaSynthetic) return;
+            if (!e.deltaY || e.ctrlKey || e.metaKey || e.__soaSynthetic) return;
+            const unit = e.deltaMode === 1 ? (this._cellHeight() || 18) : e.deltaMode === 2 ? vp?.clientHeight || 1 : 1;
+            if (this._scrollHistory(e.deltaY * unit)) {
+                if (e.cancelable) e.preventDefault();
+                e.stopPropagation();
+                return;
+            }
             this._readIntent(e.deltaY);
             // With live mouse tracking xterm sends SGR wheel reports to the
             // prompt. Keep normal-buffer Codex scrolling local, while leaving
@@ -619,12 +625,16 @@ class TabRuntime {
                 || !this._mouseOn()) return;
             if (e.cancelable) e.preventDefault();
             e.stopPropagation();
-            const unit = e.deltaMode === 1 ? (this._cellHeight() || 18) : e.deltaMode === 2 ? vp.clientHeight : 1;
             this._scrollPixels(e.deltaY * unit);
         }, { passive: false, capture: true });
         this.container.addEventListener('keydown', e => {
-            if (e.shiftKey && e.key === 'PageUp') this._readIntent(-1);
-            else if (this._follow) this._historyBtn.hidden = true;
+            if (this._reader) return;
+            if (e.shiftKey && e.key === 'PageUp' && !e.ctrlKey && !e.altKey && !e.metaKey) {
+                if (this._scrollHistory(-this.container.clientHeight)) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                } else this._readIntent(-1);
+            } else if (this._follow) this._historyBtn.hidden = true;
         }, true);
         this._attachTouchScroll();
         this._attachTouchFocusGuard();
@@ -637,6 +647,33 @@ class TabRuntime {
     _mouseOn() {
         const mode = this.term.modes?.mouseTrackingMode;
         return !!mode && mode !== 'none';
+    }
+
+    // A Codex redraw can fill a screen with cursor moves and never push a
+    // single line into xterm history. At the top, continue directly into
+    // the saved conversation. Never replay transcript text into the PTY.
+    _scrollHistory(dy) {
+        if (this._reader) {
+            this._reader.scroll(dy);
+            return true;
+        }
+        if (this._agent !== 'codex' || !this.onReadback) return false;
+        const buf = this.term.buffer.active;
+        // Codex also runs in the alternate buffer. Without a mouse request
+        // xterm converts wheel motion there into repeated prompt arrow keys.
+        // Consume downward momentum even after the reader has just closed.
+        if (buf.type === 'alternate') {
+            if (this._mouseOn()) return false;
+            if (dy > 0) return true;
+        }
+        if (dy >= 0 || buf.viewportY > 0) return false;
+        this._reader = this.onReadback(dy);
+        return !!this._reader;
+    }
+
+    _closeReadback() {
+        this._reader?.dispose();
+        this._reader = null;
     }
 
     _readIntent(dy) {
@@ -684,7 +721,7 @@ class TabRuntime {
         const c = this.container;
         let lastY = null, startY = 0, moved = false, wheelAcc = 0;
         c.addEventListener('touchstart', (e) => {
-            if (e.touches.length !== 1) { lastY = null; return; }
+            if (this._reader || e.touches.length !== 1) { lastY = null; return; }
             lastY = startY = e.touches[0].clientY;
             moved = false; wheelAcc = 0;
         }, { passive: true, capture: true });
@@ -999,12 +1036,14 @@ class TabRuntime {
     setAgent(agent) {
         const next = agent === 'codex' || agent === 'claude' ? agent : null;
         if (next === this._agent) return;
+        this._closeReadback();
         this._agent = next;
         if (this._historyBtn) this._historyBtn.hidden = this._follow || next !== 'codex';
         if (next === 'codex') this.write(TabRuntime.MOUSE_RESET);
     }
 
     resetReplay(data = '') {
+        this._closeReadback();
         if (this._replayTimer) clearTimeout(this._replayTimer);
         this._replayTimer = null;
         if (this._wRaf) cancelAnimationFrame(this._wRaf);
@@ -1531,10 +1570,12 @@ class TabRuntime {
 
     // Showing a terminal again is not a request to leave history.
     followOnShow() {
-        if (this._follow) this.scrollToBottom();
+        if (this._reader) this._reader.show?.();
+        else if (this._follow) this.scrollToBottom();
     }
 
     scrollToBottom() {
+        this._closeReadback();
         if (!this._opened) return;
         this._follow = true;
         if (this._liveBtn) this._liveBtn.hidden = true;
@@ -1546,7 +1587,10 @@ class TabRuntime {
         try { this.term.write('', () => this._followTail()); } catch (_) {}
     }
 
-    focus() { if (this._opened) this.term.focus(); }
+    focus() {
+        if (this._reader) this._reader.focus();
+        else if (this._opened) this.term.focus();
+    }
 
     applySettings(s) {
         try { this.term.options.fontSize = s.termFontSize; } catch (_) {}
@@ -1555,6 +1599,7 @@ class TabRuntime {
     }
 
     dispose() {
+        this._closeReadback();
         if (this._replayTimer) clearTimeout(this._replayTimer);
         if (this._wRaf) cancelAnimationFrame(this._wRaf);
         if (this._wTimer) clearTimeout(this._wTimer);
@@ -2614,6 +2659,10 @@ class Shell {
         }
         const rt = new TabRuntime(id, title);
         rt.onHistory = () => this.contextPanel?.openConversation(id);
+        rt.onReadback = delta => this.contextPanel?.openConversation(id, {
+            host: rt.container, delta,
+            live: () => { rt.scrollToBottom(); this._focusTerm(rt); },
+        });
         this.termsEl.appendChild(rt.container);
         rt.attach(
             data => { this.bridge.input(INPUT_KIND.TERM_KEYS, { id, text: data }); this._orgTouch(id); },

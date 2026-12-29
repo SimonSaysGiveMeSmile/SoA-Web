@@ -1,6 +1,15 @@
 {
   "notes": [
     {
+      "id": "2026-12-28-inline-codex-scrollback",
+      "date": "2026-12-28",
+      "kind": "fix",
+      "title": "Scroll through Codex messages",
+      "body": "Scroll up to read earlier messages right in your terminal tab. Scroll back down, press Escape or choose ↓ Live to return to the prompt.",
+      "where": "Codex terminal",
+      "surfaces": ["desktop"]
+    },
+    {
       "id": "2026-12-28-codex-terminal-reading",
       "date": "2026-12-28",
       "kind": "fix",
