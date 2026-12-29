@@ -972,7 +972,7 @@ button:active { background: var(--accent-bg-hover); }
 /* Terminal */
 #term {
     margin: 0;
-    padding: 12px 14px calc(12px + env(safe-area-inset-bottom));
+    padding: 12px 14px calc(12px + var(--term-inset, env(safe-area-inset-bottom)));
     height: 100%;
     overflow-y: auto;
     overflow-x: auto;
@@ -998,12 +998,67 @@ button:active { background: var(--accent-bg-hover); }
    gets the system Open / Copy Link / Share menu. */
 #term { -webkit-user-select: text; user-select: text; -webkit-touch-callout: default; }
 
+/* With a translucent status bar WebKit can subtract the top safe area
+   from 100% and 100dvh even though the page starts at y=0. Size the root
+   first so the visual viewport includes the entire Home Screen window. */
+html.soa-ios-standalone, html.soa-ios-standalone body { height: 100lvh; }
+
+/* A small remote grid can be much shorter than a portrait screen. Keep
+   its prompt next to the field without changing the shared PTY dimensions. */
+html.soa-ios #term { display: flex; flex-direction: column; }
+html.soa-ios #term > div { flex: none; }
+html.soa-ios #term > div:first-child { margin-block-start: auto; }
+#term-history {
+    position: sticky;
+    left: 0;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    font-size: max(1em, 14px);
+    line-height: 1.5;
+    border-bottom: 1px solid var(--line);
+    margin-bottom: 12px;
+    padding-bottom: 4px;
+}
+#term-history > div { margin-bottom: 16px; }
+#term-history strong {
+    display: block;
+    margin-bottom: 4px;
+    font-size: 0.9em;
+    opacity: 0.74;
+}
+#term-history-choice {
+    position: absolute;
+    inset: 8px 10px auto;
+    display: flex;
+    gap: 6px;
+    padding: 4px;
+    background: var(--bg);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+}
+#term-history-choice select {
+    min-width: 0;
+    flex: 1;
+    font: inherit;
+    font-size: 16px;
+    background: var(--bg-alt);
+    color: var(--fg);
+    border: 0;
+}
+#term-history-choice button { width: 44px; height: 44px; font-size: 20px; }
+
+/* Only the control touching the Home indicator needs its inset. When the
+   software keyboard is open iOS already reserves that space. */
+html.soa-ios #app:has(> #kbd:not(.hidden)) { --term-inset: 0px; }
+html.soa-ios #app.soft-keyboard { --bottom-inset: 0px; --term-inset: 0px; }
+html.soa-ios #kbd.hardware { padding-bottom: var(--bottom-inset, env(safe-area-inset-bottom)); }
+
 /* "Jump to latest" pill — floats bottom-center of the terminal only while the
    user has scrolled up. Tapping snaps back to the live tail. */
 .term-jump {
     position: absolute;
     left: 50%;
-    bottom: calc(env(safe-area-inset-bottom, 0px) + 14px);
+    bottom: calc(var(--term-inset, env(safe-area-inset-bottom, 0px)) + 14px);
     transform: translateX(-50%) translateY(8px);
     z-index: 40;
     display: none;
@@ -1227,7 +1282,7 @@ button:active { background: var(--accent-bg-hover); }
 .kbd-mods {
     display: flex;
     gap: 5px;
-    padding: 8px 8px calc(8px + env(safe-area-inset-bottom));
+    padding: 8px 8px calc(8px + var(--bottom-inset, env(safe-area-inset-bottom)));
 }
 .k {
     text-align: center;
@@ -2719,7 +2774,7 @@ button:active { background: var(--accent-bg-hover); }
 
 /* the signature: terminal = dark slate card on the porcelain ground */
 [data-theme="minimal"] #terminal-view {
-    padding: 10px 12px calc(10px + env(safe-area-inset-bottom));
+    padding: 10px 12px calc(10px + var(--term-inset, env(safe-area-inset-bottom)));
 }
 [data-theme="minimal"] #term {
     background: #14171d;
@@ -2735,7 +2790,7 @@ button:active { background: var(--accent-bg-hover); }
 [data-theme="minimal"] #app.focus-mode #term {
     border-radius: 0;
     box-shadow: none;
-    padding: 12px 14px calc(12px + env(safe-area-inset-bottom));
+    padding: 12px 14px calc(12px + var(--term-inset, env(safe-area-inset-bottom)));
 }
 
 /* teal "you" bubbles read better with warm white than porcelain-inherit */

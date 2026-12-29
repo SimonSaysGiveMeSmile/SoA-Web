@@ -1,6 +1,15 @@
 {
   "notes": [
     {
+      "id": "2026-12-29-ios-terminal",
+      "date": "2026-12-29",
+      "kind": "fix",
+      "title": "Read and type in the iPhone terminal",
+      "body": "Pull down at the top of a Codex tab to read earlier messages. Tap ↓ Latest to return to the prompt. The phone layout keeps the input visible above the keyboard and handles dictation corrections without repeating whole phrases.",
+      "where_phone": "Terminal",
+      "surfaces": ["phone"]
+    },
+    {
       "id": "2026-12-28-inline-codex-scrollback",
       "date": "2026-12-28",
       "kind": "fix",

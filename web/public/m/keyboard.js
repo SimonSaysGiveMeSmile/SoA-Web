@@ -8,6 +8,7 @@
  * the newline hotkey and clears the preview.
  */
 
+import { IOSDictation, terminalEdit, withoutLastCharacter } from './iosTerminal.js';
 import { setHardwareKeyboardHint } from './focusPolicy.js';
 
 const MOD_KEYS = [
@@ -130,9 +131,11 @@ class KeyboardMode {
 export const keyboardMode = new KeyboardMode();
 
 export class VirtualKeyboard {
-    constructor(rootEl, { onInput }) {
+    constructor(rootEl, { onInput, ios = false }) {
         this.root = rootEl;
         this.onInput = onInput;
+        this.ios = ios;
+        if (ios) this._dictation = new IOSDictation();
         this.ctrl = false;
         this._lastValue = '';
 
@@ -186,10 +189,32 @@ export class VirtualKeyboard {
             if (e.detail === 0) toggleMode(); // keyboard / assistive activation
         });
 
-        this.input.addEventListener('input', () => this._onInputEvent());
+        if (this.ios) {
+            // A marked range belongs to the IME until WebKit commits it.
+            // In particular, dictation can replace the whole phrase many times.
+            this.input.addEventListener('compositionstart', () => {
+                this._dictation?.reset();
+                this._composing = true;
+            });
+            this.input.addEventListener('compositionend', () => this._commitComposition());
+            this.input.addEventListener('blur', () => {
+                this._dictation?.reset();
+                this._commitComposition();
+            });
+        }
+        this.input.addEventListener('input', e => {
+            if (this.ios && (e.isComposing || (this._composing && e.inputType === 'insertCompositionText'))) {
+                this._composing = true;
+                return;
+            }
+            // Some keyboards commit with an unmarked input alone.
+            this._composing = false;
+            this._onInputEvent(e);
+        });
 
         this.input.addEventListener('keydown', (e) => {
             if (e.key === 'Enter') {
+                if (this.ios && (e.isComposing || e.keyCode === 229 || this._composing)) return;
                 e.preventDefault();
                 this._flushPendingAndClear();
                 // Send a carriage return through the term-keys path (the same
@@ -217,23 +242,27 @@ export class VirtualKeyboard {
         this.root.appendChild(strip);
     }
 
-    _onInputEvent() {
-        const cur = this.input.value;
+    _commitComposition() {
+        if (!this._composing) return;
+        this._composing = false;
+        this._onInputEvent();
+    }
+
+    _onInputEvent(event) {
+        let cur = this.input.value;
         const prev = this._lastValue;
         if (cur === prev) return;
 
-        // Find common prefix
-        let i = 0;
-        const minLen = Math.min(cur.length, prev.length);
-        while (i < minLen && cur.charCodeAt(i) === prev.charCodeAt(i)) i++;
-
-        const toDelete = prev.length - i;
-        const toInsert = cur.slice(i);
-
-        // Delete backwards first
-        for (let n = 0; n < toDelete; n++) {
-            this.onInput('term-keys', { text: '\x7f' });
+        // The phone field usually contains the corrected text already.
+        // Repair only a literal append of another cumulative hypothesis.
+        const last = this._dictation?.replacement(event);
+        if (last && prev.endsWith(last) && cur === prev + event.data) {
+            cur = prev.slice(0, -last.length) + event.data;
+            this.input.value = cur;
         }
+        const { erase, insert: toInsert } = terminalEdit(prev, cur);
+        if (erase && this.ios) this.onInput('term-keys', { text: '\x7f'.repeat(erase) });
+        else for (let n = 0; n < erase; n++) this.onInput('term-keys', { text: '\x7f' });
         // Then insert new text (handling ctrl-prefix for single chars)
         if (toInsert) {
             if (this.ctrl && toInsert.length === 1) {
@@ -253,11 +282,15 @@ export class VirtualKeyboard {
     }
 
     _flushPendingAndClear() {
+        this._commitComposition();
+        this._dictation?.reset();
         this.input.value = '';
         this._lastValue = '';
     }
 
     _handleMod(m, el) {
+        this._commitComposition();
+        this._dictation?.reset();
         el.classList.add('pressed');
         setTimeout(() => el.classList.remove('pressed'), 80);
         switch (m.kind) {
@@ -279,7 +312,7 @@ export class VirtualKeyboard {
             case 'special':
                 // Handle local backspace — trim the preview too
                 if (m.text === '\x7f' && this._lastValue.length > 0) {
-                    this._lastValue = this._lastValue.slice(0, -1);
+                    this._lastValue = withoutLastCharacter(this._lastValue);
                     this.input.value = this._lastValue;
                 }
                 this.onInput('term-keys', { text: m.text });

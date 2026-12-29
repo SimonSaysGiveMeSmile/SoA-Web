@@ -86,6 +86,7 @@ function harness({ width = 1000, height = 500, cell = { width: 10, height: 20 },
     }
 
     const context = {
+        IOS: false,
         Terminal,
         FitAddon: { FitAddon: class {} },
         WebLinksAddon: { WebLinksAddon: class {} },
@@ -733,4 +734,21 @@ test('terminal client: a repaint that never closes still cannot defer output twi
     assert.equal(rt._carried, 0, 'the second flush always goes out whole');
     assert.equal(rt.term.writes.join(''), '\x1b[?25lA\x1b[?25h\x1b[?25lstreaming and streaming ');
     assert.equal(rt._wq.length, 0);
+});
+
+test('iOS drag pulls up fixed-screen Codex history and leaves horizontal pans alone', () => {
+    const { context, rt, viewport } = readingTab();
+    context.IOS = true;
+    rt.term.modes.mouseTrackingMode = 'none';
+    rt.term._buf.baseY = rt.term._buf.viewportY = viewport.scrollTop = 0;
+    const moves = [];
+    rt.onReadback = dy => { moves.push(dy); return { scroll: n => moves.push(n) }; };
+    const drag = (x, y) => ({ touches: [{ clientY: y, clientX: x }], stopPropagation() {} });
+    rt.container.emit('touchstart', drag(20, 10));
+    rt.container.emit('touchmove', drag(130, 45));
+    assert.deepEqual(moves, []);
+    rt.container.emit('touchstart', drag(20, 10));
+    rt.container.emit('touchmove', drag(20, 54));
+    rt.container.emit('touchmove', drag(20, 60));
+    assert.deepEqual(moves, [-44, -6]);
 });

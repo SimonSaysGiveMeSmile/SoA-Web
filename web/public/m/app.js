@@ -16,6 +16,7 @@
 import { BridgeSocket, SocketState, Diagnosis, getLogBuffer, pushLog } from './socket.js';
 import { DoorFailover, preferredDoor } from './doors.js';
 import { TermBuffer } from './terminal.js';
+import { TermHistory, pullDistance } from './termHistory.js';
 import { classifyAgent, cssStatus } from './agentDetect.js';
 import { modelBadge, sessionMetadata } from './sessionMetadata.js';
 import { VirtualKeyboard } from './keyboard.js';
@@ -30,7 +31,7 @@ import { openArtifactsSheet } from './artifacts.js';
 import { ChatAttachments } from './chat-attachments.js';
 import { shrinkPhoto, photoBlocker, shortTitle } from './camera.js';
 import { MobileFullscreen } from './fullscreen.js';
-import { mountCompanionLayout } from './layoutPrefs.js';
+import { isIOS, mountCompanionLayout } from './layoutPrefs.js';
 import { SessionHistory, openHistory } from './session-history.js';
 import { SavedLinks, describeLink } from './saved-links.js';
 import { loadRecord, saveRecord, reconcile, isArchived, archivedIds, setArchived, archivedAt, markUsed, lastUsed, sortIds, matches, ago as agoText, SORT_MODES, SORT_LABELS, SORT_HINTS } from './tabOrganizer.js';
@@ -759,6 +760,9 @@ class App {
         this._wireMeet();
         this._wireTabSheet();
         this._wireOverflow();
+        this._ios = isIOS();
+        document.documentElement.classList.toggle('soa-ios', this._ios);
+        document.documentElement.classList.toggle('soa-ios-standalone', this._ios && navigator.standalone === true);
         this._wireIdleHide();
         this.fullscreen = new MobileFullscreen();
         // Layout (phone / full dashboard) and, on iOS Safari, hiding its bars
@@ -1593,7 +1597,9 @@ class App {
         document.addEventListener('visibilitychange', () => { if (document.hidden) this._sizeClaim.release(); });
 
         this.kbd = new VirtualKeyboard(this.kbdEl, {
+            ios: this._ios,
             onInput: (kind, payload) => {
+                if (this._ios && (this._userScrolledUp || this._termHistory?.tab != null)) this._returnToLive();
                 sounds.play('key');
                 if (kind === 'term-keys' || kind === 'hotkey') {
                     payload.id = this._activeTabId;
@@ -1643,8 +1649,15 @@ class App {
             }
         });
 
+        if (this._ios) this._termHistory = new TermHistory({
+            host: this.termEl,
+            request: (path, signal) => this._api(path, null, { signal }),
+            notify: text => this._toast(text),
+        });
         this.termEl.addEventListener('scroll', () => {
             this._userScrolledUp = !this._isAtBottom();
+            if (this._ios && !this._userScrolledUp && !this._termTouch &&
+                (this._paintHeld || this._termHistory.node)) this._returnToLive();
             this._updateTermJump();
         }, { passive: true });
         // Paints are held while a finger is down on a scrolled-up terminal (see
@@ -1656,6 +1669,11 @@ class App {
         // still receives it while detached.
         const touchDown = (e) => {
             this._termTouch = true;
+            this._ignoreTouchClick = false;
+            const p = e.touches[0];
+            this._pullStart = this._termHistory && e.touches.length === 1 ? {
+                x: p.clientX, y: p.clientY, top: Math.max(0, this.termEl.scrollTop), tab: this._activeTabId,
+            } : null;
             const t = e.target;
             if (t && t !== this.termEl) {
                 t.addEventListener('touchend', touchUp, { once: true, passive: true });
@@ -1666,6 +1684,21 @@ class App {
             if (e && e.touches && e.touches.length) return;   // another finger still down
             if (!this._termTouch) return;                       // already released
             this._termTouch = false;
+            const start = this._pullStart;
+            this._pullStart = null;
+            if (this._ios) {
+                this._userScrolledUp = !this._isAtBottom();
+                const end = e.changedTouches?.[0];
+                // With a short grid WebKit can synthesize a click even
+                // after a drag. A new tap resets this on touchstart.
+                this._ignoreTouchClick = !start || !end || e.type === 'touchcancel' ||
+                    Math.hypot(end.clientX - start.x, end.clientY - start.y) > 10;
+                if (e.type === 'touchend' && start?.tab === this._activeTabId && !this._termSelected()) {
+                    const distance = pullDistance(start, end, this.termEl.scrollTop);
+                    if (distance) this._termHistory.earlier(start.tab, distance);
+                }
+                if (this._termHistory.node && !this._userScrolledUp) this._returnToLive();
+            }
             if (this._paintHeld && !this._termSelected()) {
                 this._paintHeld = false;
                 this._renderActive();
@@ -1678,14 +1711,7 @@ class App {
         // "Jump to latest" pill: when the user has scrolled up in the terminal
         // and new output is streaming below, tap to snap back to the live tail.
         if (this.termJump) {
-            this.termJump.addEventListener('click', () => {
-                // Also a way out of any paint hold, whatever caused it.
-                this._termTouch = false;
-                if (this._paintHeld && !this._termSelected()) { this._paintHeld = false; this._renderActive(); }
-                this._userScrolledUp = false;
-                this._scrollTermBottom();
-                this._updateTermJump();
-            });
+            this.termJump.addEventListener('click', () => this._returnToLive());
         }
 
         this.socket.connect();
@@ -1812,6 +1838,7 @@ class App {
     }
 
     _softReload() {
+        this._termHistory?.clear();
         this._closeSettings();
         try { this.socket && this.socket.close(); } catch (_) {}
         // Reset local render state so the next snapshot rebuilds from scratch
@@ -2307,6 +2334,9 @@ class App {
     /* ── Auto-hide chrome ── */
 
     _wireIdleHide() {
+        // Shrinking the grid on the first touch steals a drag in WebKit. The
+        // timer also hid the focused compose field during dictation pauses.
+        if (this._ios) return;
         const app = document.getElementById('app');
         const resetIdle = () => this._showChrome();
         for (const evt of ['pointerdown', 'pointermove', 'keydown', 'touchstart']) {
@@ -2661,6 +2691,9 @@ class App {
             const appEl = document.getElementById('app');
             const fit = () => {
                 const vv = window.visualViewport;
+                // A docked keyboard already protects the Home indicator.
+                const keyboard = this._ios && document.documentElement.clientHeight - vv.height > 96;
+                appEl.classList.toggle('soft-keyboard', keyboard);
                 appEl.style.height = vv.height + 'px';
                 // Matching the visual viewport's HEIGHT alone is not enough on
                 // iOS: raising the keyboard also scrolls the layout viewport, so
@@ -2708,6 +2741,12 @@ class App {
         // is the ONLY place that raises the keyboard. Switching views (incl. from
         // the dashboard) never engages it on its own.
         this.termEl.addEventListener('click', (e) => {
+            if (this._ios && this._ignoreTouchClick && e.detail > 0) {
+                this._ignoreTouchClick = false;
+                e.preventDefault();
+                return;
+            }
+            if (e.target.closest?.('#term-history')) return;
             // A link opens in the browser; the anchor's own default does it —
             // except a localhost address, which on this device means the
             // phone. Those go through the daemon's port proxy to the Mac.
@@ -2745,6 +2784,7 @@ class App {
     }
 
     _showView(target) {
+        if (target !== 'terminal-view' && this._termHistory?.tab != null) this._returnToLive();
         if (target !== 'chat-view') this._voiceChat?.cancel();
         // Premium-feature gate: the DASH/FLEET and MEET views are manager-only.
         // On a free/unlicensed install (`capabilities.manager` false) navigating
@@ -5306,6 +5346,15 @@ class App {
         if (this._hasReceivedSnapshot && newActiveTab !== this._activeTab) {
             sounds.play('tabSwitch');
         }
+        // _switchTabLocal sets _activeTabId before applying a snapshot.
+        // Compare with the tab we last displayed, including plain shells.
+        if (this._ios && (!this._hasReceivedSnapshot || this._displayedTab !== activeId)) {
+            this._displayedTab = activeId;
+            this._termHistory?.clear();
+            this._userScrolledUp = this._paintHeld = this._termTouch = false;
+            this._pullStart = null;
+            this._updateTermJump();
+        }
         this._hasReceivedSnapshot = true;
         if (this._activeTabId !== activeId && this.chatInput) {
             // Persist the outgoing tab's draft now: a debounced save still
@@ -6030,6 +6079,7 @@ class App {
     }
 
     _resync() {
+        this._termHistory?.clear();
         for (const ts of this._tabStates.values()) ts.term.dispose();
         this._tabStates.clear();
         this._hasReceivedSnapshot = false;
@@ -6176,9 +6226,13 @@ class App {
         this._flushScheduled = false;
         if (this._activeTabId == null || this._currentView !== 'terminal-view' || document.hidden) return;
         if (this._termSelected()) { this._paintHeld = true; return; }
-        // A finger is on a terminal the user has scrolled up to read: replacing
-        // rows under it steals the drag. Hold, and catch up on touchend.
-        if (this._termTouch && this._userScrolledUp) { this._paintHeld = true; return; }
+        // Hold the iOS reading position even when new output rolls the oldest
+        // rows out of the grid. The parser stays live until we catch up.
+        if (this._ios ? this._termTouch || this._userScrolledUp || this._termHistory?.node
+            : this._termTouch && this._userScrolledUp) {
+            this._paintHeld = true;
+            return;
+        }
         const ts = this._getTabState(this._activeTabId);
         const stayBottom = !this._userScrolledUp;
         const el = this.termEl;
@@ -6229,12 +6283,22 @@ class App {
         this._termRows = rows;
     }
 
+    _returnToLive() {
+        this._termHistory?.clear();
+        this._termTouch = false;
+        this._userScrolledUp = false;
+        if (this._paintHeld && !this._termSelected()) { this._paintHeld = false; this._renderActive(); }
+        this._scrollTermBottom();
+        this._updateTermJump();
+    }
+
     _scrollTermBottom() {
         // One pending scroll is enough: every caller wants the same end state.
         if (this._scrollBottomPending) return;
         this._scrollBottomPending = true;
         requestAnimationFrame(() => {
             this._scrollBottomPending = false;
+            if (this._ios && (this._termTouch || this._userScrolledUp || this._termHistory?.node)) return;
             this.termEl.scrollTop = this.termEl.scrollHeight;
         });
     }
