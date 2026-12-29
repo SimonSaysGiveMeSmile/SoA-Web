@@ -40,7 +40,7 @@ function harness(mode = 'tabs') {
     const shell = Object.create(context.Shell.prototype);
     const runtime = id => ({ id, title: 'Tab ' + id, _opened: true, container: new Element('div'),
         setAgent(agent) { this.agent = agent; },
-        detachRenderer() {}, fitNow() {}, attachRenderer() {}, flushPendingReplay() {}, scrollToBottom() {}, focus() {} });
+        detachRenderer() {}, fitNow() {}, attachRenderer() {}, flushPendingReplay() {}, followOnShow() {}, focus() {} });
     Object.assign(shell, {
         tabs: new Map([[1, runtime(1)], [2, runtime(2)]]), activeId: 1, viewMode: mode,
         _agentModel: new Map(), _agentKind: new Map(), _agentEffort: new Map(),

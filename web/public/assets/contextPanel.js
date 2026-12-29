@@ -290,7 +290,7 @@ class ContextCanvas {
             this._queueList,
             this._effortSelect,
             this._queueInput,
-            el('button', { class: 'ctx-link', text: 'Full conversation', onclick: () => this._openConversation() }),
+            el('button', { class: 'ctx-link', text: 'Full conversation', onclick: () => this.openConversation() }),
         ]);
 
         this._stepsBand = el('div', { class: 'ctx-band ctx-band-steps' }, [
@@ -1282,24 +1282,38 @@ class ContextCanvas {
         ])));
     }
 
-    async _openConversation() {
-        const id = this.getTabId();
+    async openConversation(id = this.getTabId()) {
         if (id == null) return;
-        document.getElementById('soa-conversation')?.remove();
+        document.getElementById('soa-conversation')?.close();
         const dialog = el('dialog', { id: 'soa-conversation', 'aria-label': 'Full conversation' });
-        Object.assign(dialog.style, { width: 'min(900px, 92vw)', maxHeight: '90vh', padding: '20px', borderRadius: '14px', border: '1px solid var(--soa-line, #555)', color: 'var(--soa-fg, #eee)', background: 'var(--soa-bg-panel, #202226)' });
-        const list = el('div', { class: 'devhist-list' });
+        const list = el('div', { class: 'devhist-list', tabindex: '0', role: 'region', 'aria-label': 'Messages' });
         const status = el('p', { class: 'devhist-sub', role: 'status', text: 'Loading…' });
         const close = el('button', { class: 'devhist-back', text: 'Close', onclick: () => dialog.close() });
         const older = el('button', { class: 'devhist-copy', text: 'Earlier messages' });
+        const refresh = el('button', { class: 'devhist-copy', text: 'Refresh', onclick: () => load(true) });
+        const controller = new AbortController();
         let cursor = null, thread = null, selectedThread = null;
         const load = async (reset = false) => {
-            older.disabled = true;
+            older.disabled = refresh.disabled = true;
+            if (!list.childElementCount) status.textContent = 'Loading…';
             try {
-                const url = api(this.backend, `/api/agent-history?tab=${id}${!reset && cursor != null ? '&before=' + cursor : ''}${selectedThread ? '&session=' + encodeURIComponent(selectedThread) : ''}`);
-                const response = await fetch(url, { credentials: 'include', cache: 'no-store' });
-                const data = await response.json();
-                if (!response.ok || !data.ok) throw new Error(data.error || 'Conversation unavailable');
+                let before = reset ? null : cursor, data;
+                // Tool-only pages are common on long runs. Cross a bounded
+                // number per click without mixing two threads in the same tab.
+                for (let page = 0; page < 6; page++) {
+                    const url = api(this.backend, `/api/agent-history?tab=${id}${before != null ? '&before=' + before : ''}${selectedThread ? '&session=' + encodeURIComponent(selectedThread) : ''}`);
+                    const response = await fetch(url, { credentials: 'include', cache: 'no-store', signal: controller.signal });
+                    data = await response.json();
+                    if (!response.ok || !data.ok) throw new Error(data.error || 'Conversation unavailable');
+                    if (thread && thread !== data.sessionId) throw new Error('This tab switched conversations. Close and reopen history.');
+                    if (data.chooseConversation) break;
+                    thread = data.sessionId;
+                    if (data.messages.length || !data.hasMore) break;
+                    // Older daemons return the same byte cursor when their
+                    // entire 4 MiB scan falls inside one oversized JSON line.
+                    if (before != null && before === data.nextBefore) data.nextBefore = Math.max(0, before - 4 * 1024 * 1024);
+                    before = data.nextBefore;
+                }
                 if (data.chooseConversation) {
                     status.textContent = 'Choose a saved conversation'; older.hidden = true;
                     const select = el('select', { 'aria-label': 'Saved conversation' }, [el('option', { value: '', text: 'Select conversation…' }),
@@ -1307,8 +1321,6 @@ class ContextCanvas {
                     select.addEventListener('change', () => { if (select.value) { selectedThread = select.value; load(true); } });
                     list.replaceChildren(select); return;
                 }
-                if (thread && thread !== data.sessionId) throw new Error('This tab switched conversations. Close and reopen history.');
-                thread = data.sessionId;
                 const fragment = document.createDocumentFragment();
                 for (const message of data.messages) {
                     fragment.append(el('article', { class: 'devhist-item' }, [
@@ -1316,16 +1328,22 @@ class ContextCanvas {
                         el('pre', { class: 'devhist-text', text: message.text }),
                     ]));
                 }
+                // Anchor a real message, including when the status or header
+                // changes height and the browser's scroll anchoring is off.
+                const anchor = !reset && list.firstElementChild;
+                const previous = anchor && anchor.getBoundingClientRect().top;
                 if (reset) list.replaceChildren(fragment); else list.prepend(fragment);
                 cursor = data.nextBefore; older.hidden = !data.hasMore;
-                status.textContent = data.hasMore ? '' : 'Beginning of conversation';
+                status.textContent = data.hasMore ? (data.messages.length ? '' : 'More history available') : 'Beginning of conversation';
+                if (anchor) list.scrollTop += anchor.getBoundingClientRect().top - previous;
+                else list.scrollTop = list.scrollHeight;
+                list.focus({ preventScroll: true });
             } catch (error) { status.textContent = error.message; }
-            finally { older.disabled = false; }
+            finally { older.disabled = refresh.disabled = false; }
         };
         older.addEventListener('click', () => load());
-        const refresh = el('button', { class: 'devhist-copy', text: 'Refresh', onclick: () => load(true) });
-        dialog.append(el('header', { class: 'devhist-head' }, [el('h2', { text: 'Conversation' }), close]), status, older, refresh, list);
-        dialog.addEventListener('close', () => dialog.remove(), { once: true });
+        dialog.append(el('header', { class: 'devhist-head' }, [el('h2', { text: 'Conversation' }), older, refresh, close]), status, list);
+        dialog.addEventListener('close', () => { controller.abort(); dialog.remove(); }, { once: true });
         document.body.append(dialog); dialog.showModal();
         await load(true);
     }

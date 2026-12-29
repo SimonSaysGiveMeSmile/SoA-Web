@@ -942,10 +942,13 @@ html[data-load="high"] .set-row { transition: none !important; }
    status bar and inside the grid's own right edge, floats (so it can never
    change the terminal's height, and therefore can never cause a SIGWINCH), and
    is the single click back to the live screen. */
-.terms .term-live {
+.terms .term-reading {
   position: absolute; right: 14px; bottom: 34px; z-index: 6;
-  padding: 4px 10px;
-  font-family: var(--font-mono); font-size: 11px; line-height: 1;
+  display: flex; gap: 6px;
+}
+.terms .term-reading button {
+  padding: 7px 12px;
+  font-family: var(--font-mono); font-size: 12px; line-height: 1;
   letter-spacing: 0.04em;
   color: var(--soa-bg); background: var(--soa-accent);
   border: 0; border-radius: 999px;
@@ -954,10 +957,14 @@ html[data-load="high"] .set-row { transition: none !important; }
   opacity: 0.92;
   animation: term-live-in 140ms ease-out;
 }
-.terms .term-live:hover { opacity: 1; }
-.terms .term-live[hidden] { display: none; }
+.terms .term-reading .term-history {
+  color: var(--soa-fg); background: var(--soa-bg-panel); border: 1px solid var(--soa-line);
+}
+.terms .term-reading button:hover { opacity: 1; }
+.terms .term-reading button[hidden] { display: none; }
+@media (pointer: coarse) { .terms .term-reading button { min-height: 40px; } }
 @keyframes term-live-in { from { opacity: 0; transform: translateY(4px); } }
-@media (prefers-reduced-motion: reduce) { .terms .term-live { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .terms .term-reading button { animation: none; } }
 .terms .xterm-screen { width: 100% !important; }
 .terms .term-empty {
   display: grid; place-items: center; height: 100%;
@@ -2049,6 +2056,38 @@ html[data-theme="light"] .wiz-pair-err, html[data-theme="dim"] .wiz-pair-err { c
     border: 1px solid var(--soa-line-soft); border-radius: 4px; user-select: text;
 }
 .devhist-clear { display: block; margin: 22px auto 0; color: var(--soa-red, #e06c62); border-color: rgba(224, 108, 98, 0.4); }
+
+/* One scroll surface for the entire conversation, including long replies. */
+#soa-conversation[open] {
+    display: flex; flex-direction: column; width: min(840px, 94vw); height: min(800px, 90dvh);
+    margin: auto; padding: 0; overflow: hidden; color: var(--soa-fg); background: var(--soa-bg-panel);
+    border: 1px solid var(--soa-line); border-radius: 14px;
+}
+#soa-conversation::backdrop { background: rgba(0, 0, 0, .46); }
+#soa-conversation .devhist-head {
+    flex-wrap: wrap; margin: 0; padding: 12px 16px; gap: 8px; border-bottom: 1px solid var(--soa-line);
+}
+#soa-conversation .devhist-head h2 { margin-right: auto; }
+#soa-conversation button { margin: 0; font-size: 12px; letter-spacing: normal; min-height: 34px; }
+#soa-conversation .devhist-sub { margin: 0; text-align: center; padding: 5px 12px; color: var(--soa-fg); }
+#soa-conversation .devhist-sub:empty { display: none; }
+#soa-conversation .devhist-list {
+    display: block; flex: 1; margin: 0; padding: 0 clamp(16px, 4vw, 36px);
+    overflow-y: auto; overscroll-behavior: contain; overflow-anchor: none; outline-offset: -3px;
+}
+#soa-conversation .devhist-item { border: 0; border-radius: 0; padding: 20px 0; }
+#soa-conversation .devhist-item + .devhist-item { border-top: 1px solid var(--soa-line); }
+#soa-conversation .devhist-title { margin: 0 0 7px; color: var(--soa-accent); }
+#soa-conversation .devhist-text {
+    max-height: none; overflow: visible; overflow-wrap: anywhere; padding: 0; border: 0;
+    background: transparent; font: 15px/1.6 var(--font-mono); letter-spacing: normal;
+}
+#soa-conversation select { max-width: 100%; margin: 16px 0; }
+@media (max-width: 560px) {
+    #soa-conversation .devhist-head h2 { width: 100%; }
+    #soa-conversation .devhist-head { padding: 10px; gap: 6px; }
+    #soa-conversation button { min-height: 40px; padding-inline: 8px; }
+}
 
 /* A tablet on the companion welcome chooses where the pairing lands. */
 .mwel-openas { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font-family: var(--font-mono); font-size: 11px; letter-spacing: 0.06em; }

@@ -1,6 +1,15 @@
 {
   "notes": [
     {
+      "id": "2026-12-28-codex-terminal-reading",
+      "date": "2026-12-28",
+      "kind": "fix",
+      "title": "Keep your place in Codex",
+      "body": "Scroll up or press Shift+Page Up. Your place stays put as output arrives and when you switch tabs. Choose History to read earlier messages or ↓ live to follow along again.",
+      "where": "Codex terminal",
+      "surfaces": ["desktop"]
+    },
+    {
       "id": "2026-12-28-multiple-chat-tabs",
       "date": "2026-12-28",
       "kind": "fix",
