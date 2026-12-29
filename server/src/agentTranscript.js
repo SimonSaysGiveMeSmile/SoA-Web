@@ -58,6 +58,10 @@ async function readPage(file, agent, { before, limit = 40, budget = 4 * 1024 * 1
             carry = data.subarray(0, Math.max(0, last));
             if (carry.length > budget) break;
         }
+        // A single tool result can span several scan budgets. No complete
+        // record means no cursor was set. Advance past the scanned bytes;
+        // the incomplete JSON prefix on the next page will be ignored.
+        if (nextBefore === end && pos < end) nextBefore = pos;
         const hasMore = nextBefore > 0 && !(pos === 0 && messages.length < limit);
         return { messages: messages.reverse(), nextBefore: hasMore ? nextBefore : null, hasMore };
     } finally { await handle.close(); }

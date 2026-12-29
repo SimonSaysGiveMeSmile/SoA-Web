@@ -183,6 +183,24 @@ test('native delivery cancels if the terminal changes after a bare thread match'
     } finally { matcher.resolve = original; }
 });
 
+test('Codex history advances across a single tool record larger than the scan budget', async () => {
+    const file = path.join(tmp, 'oversized.jsonl');
+    const row = text => JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'user', content: text } });
+    const budget = 128 * 1024;
+    const tool = JSON.stringify({ type: 'response_item', payload: { type: 'function_call_output', output: 'x'.repeat(3 * budget) } });
+    fs.writeFileSync(file, [row('earlier Montréal'), tool, row('latest'), ''].join('\n'));
+    let before;
+    const found = [];
+    for (let i = 0; i < 8; i++) {
+        const page = await readPage(file, 'codex', { before, budget });
+        found.unshift(...page.messages.map(m => m.text));
+        if (!page.hasMore) break;
+        assert.ok(page.nextBefore < (before ?? Infinity), 'every cursor moves towards older messages');
+        before = page.nextBefore;
+    }
+    assert.deepEqual(found, ['earlier Montréal', 'latest']);
+});
+
 for (const agent of ['codex', 'claude']) test(`${agent} durable history paginates UTF-8 without duplicates or internal reasoning`, async () => {
     const file = path.join(tmp, agent + '.jsonl'); const records = [];
     for (let i = 0; i < 135; i++) {

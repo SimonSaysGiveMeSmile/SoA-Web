@@ -69,6 +69,7 @@ function harness({ width = 1000, height = 500, cell = { width: 10, height: 20 },
         // xterm's own viewport bookkeeping, reduced to the two numbers this
         // file reasons about: where the buffer ends and where you are looking.
         get buffer() { return { active: this._buf }; }
+        scrollLines(n) { this._buf.viewportY = Math.max(0, Math.min(this._buf.baseY, this._buf.viewportY + n)); }
         scrollToBottom() { this._buf.viewportY = this._buf.baseY; this.scrollToBottomCount++; }
         onData() {}
         onResize(listener) { this.resizeListener = listener; }
@@ -555,6 +556,87 @@ test('terminal client: a wheel upward stops the follow before the scroll event l
     rt.fitNow();
     rt.container.emit('wheel', { deltaY: -120 });
     assert.equal(rt._follow, false, 'under load the scroll event can be several frames late');
+});
+
+function readingTab() {
+    const h = harness({ scrollable: true });
+    const { rt, viewport } = h;
+    rt.fitNow();
+    rt.setAgent('codex');
+    rt.term.modes = { mouseTrackingMode: 'any' };
+    Object.assign(rt.term._buf, { type: 'normal', baseY: 25, viewportY: 25 });
+    viewport.scrollTop = 500;
+    return h;
+}
+
+test('terminal client: a mouse-reporting Codex prompt scrolls locally in pixels, lines and pages', () => {
+    for (const [deltaMode, deltaY, top] of [[0, -50, 450], [1, -2, 460], [2, -1, 0]]) {
+        const { rt, viewport } = readingTab();
+        let stopped = false, cancelled = false;
+        rt.container.emit('wheel', { deltaMode, deltaY, cancelable: true,
+            preventDefault() { cancelled = true; }, stopPropagation() { stopped = true; } });
+        assert.equal(viewport.scrollTop, top);
+        assert.ok(stopped && cancelled, 'no PTY mouse report or second native scroll');
+        assert.equal(rt._follow, false);
+        assert.equal(rt._historyBtn.hidden, false);
+    }
+});
+
+test('terminal client: leave native scrolling, zoom, other agents and alternate-screen mouse input alone', () => {
+    for (const variant of ['native', 'zoom', 'claude', 'alternate', 'synthetic']) {
+        const { rt, viewport } = readingTab();
+        if (variant === 'native') rt.term.modes.mouseTrackingMode = 'none';
+        if (variant === 'claude') rt.setAgent('claude');
+        if (variant === 'alternate') rt.term._buf.type = 'alternate';
+        rt.container.emit('wheel', { deltaY: -60, ctrlKey: variant === 'zoom', __soaSynthetic: variant === 'synthetic',
+            preventDefault: assert.fail, stopPropagation: assert.fail });
+        assert.equal(viewport.scrollTop, 500);
+        assert.equal(rt._follow, !['native', 'claude'].includes(variant));
+    }
+});
+
+test('terminal client: first drag past the tap threshold scrolls and pauses follow immediately', () => {
+    const { rt, viewport } = readingTab();
+    const at = clientY => ({ touches: [{ clientY }] });
+    rt.container.emit('touchstart', at(100));
+    rt.container.emit('touchmove', at(103));
+    assert.equal(viewport.scrollTop, 500);
+    assert.equal(rt._follow, true);
+    rt.container.emit('touchmove', at(170));
+    assert.equal(viewport.scrollTop, 430);
+    assert.equal(rt.term._buf.viewportY, 22, 'row changes before a deferred viewport sync can overwrite the drag');
+    assert.equal(rt._follow, false);
+});
+
+test('terminal client: a delayed Live callback cannot undo a new reading gesture or tab return', () => {
+    const h = readingTab();
+    const { rt } = h;
+    let parsed;
+    rt.term.write = (_, callback) => { if (callback) parsed = callback; };
+    rt.scrollToBottom();
+    rt.container.emit('keydown', { key: 'PageUp', shiftKey: true });
+    rt.term._buf.viewportY = 4;
+    parsed();
+    h.drain();
+    rt.followOnShow();
+    rt.term.render();
+    assert.equal(rt.term._buf.viewportY, 4);
+    assert.equal(rt._liveBtn.hidden, false);
+    rt.scrollToBottom();
+    assert.equal(rt.term._buf.viewportY, 25);
+    assert.equal(rt._historyBtn.hidden, true);
+});
+
+test('terminal client: Codex offers saved messages when the terminal has no older rows', () => {
+    const { rt, viewport } = readingTab();
+    rt.term._buf.baseY = rt.term._buf.viewportY = 0;
+    viewport.scrollHeight = viewport.clientHeight;
+    viewport.scrollTop = 0;
+    rt.container.emit('wheel', { deltaY: -45, preventDefault() {}, stopPropagation() {} });
+    assert.equal(rt._historyBtn.hidden, false);
+    assert.equal(rt._liveBtn.hidden, true, 'already at the tail');
+    rt.setAgent('claude');
+    assert.equal(rt._historyBtn.hidden, true);
 });
 
 test('terminal client: a repaint that never closes still cannot defer output twice', () => {

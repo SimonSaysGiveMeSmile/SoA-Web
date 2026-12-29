@@ -25,7 +25,7 @@ import { PERF, ptime, pstream, prender } from '/assets/perf.js?v=2';
 import { pickFolder } from '/assets/folderPicker.js?v=1';
 import { openNewTabChooser, paintThemeAction, wireMoreMenu } from '/assets/desktopControls.js?v=inline-web-20261220';
 import { workspace } from '/assets/browserWorkspace.js?v=multi-chat-20261228';
-import { mountContextPanel } from '/assets/contextPanel.js?v=artifacts-20261115';
+import { mountContextPanel } from '/assets/contextPanel.js?v=terminal-read-20261228';
 import { resolveTheme, xtermTheme, applyThemeAttr, onSystemThemeChange } from '/assets/theme.js?v=web-20261102';
 import { sessionMetadata, modelBadge } from '/m/sessionMetadata.js';
 import { maybeFocus, onAutoFocusChange, isEditable as isTextField } from '/m/focusPolicy.js?v=web-20261102';
@@ -600,30 +600,67 @@ class TabRuntime {
             onclick: () => { this.scrollToBottom(); maybeFocus(this); },
         }, tr('term.live'));
         this._liveBtn.hidden = true;
-        this.container.appendChild(this._liveBtn);
-        // A wheel or a drag upward is an intention, and it is knowable one event
-        // before the scroll position proves it. Under load the scroll event can
-        // arrive several frames late — long enough for a repaint to have yanked
-        // the viewport back down and fought the gesture. Read the intention.
-        // The alternate screen has no scrollback to be "away" in, and a
-        // synthetic wheel is one _attachTouchScroll sent for the program, so
-        // neither is an intention to stop following.
-        const altScreen = () => { try { return this.term.buffer.active.type === 'alternate'; } catch (_) { return false; } };
+        this._historyBtn = el('button', {
+            type: 'button', class: 'term-history', text: 'History',
+            title: 'Read the saved Codex conversation', 'aria-haspopup': 'dialog',
+            onclick: () => this.onHistory?.(),
+        });
+        this._historyBtn.hidden = true;
+        this.container.appendChild(el('div', { class: 'term-reading' }, [this._historyBtn, this._liveBtn]));
+        // Capture intent before xterm handles it. Its render can precede the
+        // DOM scroll event, especially for Shift+PageUp and trackpad flicks.
         this.container.addEventListener('wheel', (e) => {
-            if (e.deltaY < 0 && !e.__soaSynthetic && !altScreen()) this.setFollow(false);
-        }, { passive: true });
-        this.container.addEventListener('touchstart', () => { this._touchY = null; }, { passive: true });
-        this.container.addEventListener('touchmove', (e) => {
-            const y = e.touches && e.touches[0] && e.touches[0].clientY;
-            if (y != null && this._touchY != null && y > this._touchY && !altScreen()) this.setFollow(false);
-            this._touchY = y;
-        }, { passive: true });
+            if (!e.deltaY || e.ctrlKey || e.__soaSynthetic) return;
+            this._readIntent(e.deltaY);
+            // With live mouse tracking xterm sends SGR wheel reports to the
+            // prompt. Keep normal-buffer Codex scrolling local, while leaving
+            // full-screen programs, clicks and other CLIs in control.
+            if (this._agent !== 'codex' || !vp || this.term.buffer.active.type === 'alternate'
+                || !this._mouseOn()) return;
+            if (e.cancelable) e.preventDefault();
+            e.stopPropagation();
+            const unit = e.deltaMode === 1 ? (this._cellHeight() || 18) : e.deltaMode === 2 ? vp.clientHeight : 1;
+            this._scrollPixels(e.deltaY * unit);
+        }, { passive: false, capture: true });
+        this.container.addEventListener('keydown', e => {
+            if (e.shiftKey && e.key === 'PageUp') this._readIntent(-1);
+            else if (this._follow) this._historyBtn.hidden = true;
+        }, true);
         this._attachTouchScroll();
         this._attachTouchFocusGuard();
         if (this._onData) this.term.onData(d => this._onData && this._onData(d));
         if (this._onResize) this.term.onResize(({ cols, rows }) => this._onResize && this._onResize(cols, rows));
         if (this._onTitle) this.term.onTitleChange(t => this._onTitle && this._onTitle(t));
         return true;
+    }
+
+    _mouseOn() {
+        const mode = this.term.modes?.mouseTrackingMode;
+        return !!mode && mode !== 'none';
+    }
+
+    _readIntent(dy) {
+        const buf = this.term.buffer.active;
+        if (buf.type === 'alternate') return;
+        // A short or reconnected Codex screen can have no rows above it.
+        // Still offer the conversation without pretending we left the tail.
+        if (this._agent === 'codex' && !buf.baseY) {
+            this._historyBtn.hidden = dy >= 0;
+        } else if (dy < 0) this.setFollow(false);
+    }
+
+    // For gestures we handle ourselves, commit the row synchronously. A
+    // pending xterm redraw can otherwise restore the old scrollTop before
+    // the browser dispatches 'scroll'. The DOM keeps the sub-row remainder.
+    _scrollPixels(dy) {
+        const vp = this._vp;
+        if (!vp) return;
+        vp.scrollTop += dy;
+        const h = this._cellHeight();
+        if (!h) return;
+        const buf = this.term.buffer.active;
+        const row = Math.max(0, Math.min(buf.baseY, Math.round(vp.scrollTop / h)));
+        if (row !== buf.viewportY) this.term.scrollLines(row - buf.viewportY);
     }
 
     // ── Touch scrolling while the program owns the mouse ────────────────
@@ -646,32 +683,31 @@ class TabRuntime {
     _attachTouchScroll() {
         const c = this.container;
         let lastY = null, startY = 0, moved = false, wheelAcc = 0;
-        const mouseOn = () => {
-            try { return this.term.modes.mouseTrackingMode !== 'none'; } catch (_) { return false; }
-        };
         c.addEventListener('touchstart', (e) => {
             if (e.touches.length !== 1) { lastY = null; return; }
             lastY = startY = e.touches[0].clientY;
             moved = false; wheelAcc = 0;
         }, { passive: true, capture: true });
         c.addEventListener('touchmove', (e) => {
-            if (lastY == null || e.touches.length !== 1 || !mouseOn()) return;
+            if (lastY == null || e.touches.length !== 1) return;
+            const captured = this._mouseOn();
             // Cancel EVERY move, slop included: iOS hands the gesture to its own
             // pan on the first uncancelled touchmove and ignores preventDefault
             // after that, so the page would drift under the terminal. The slop
             // only decides when the scroll starts, so a tap is still a tap.
-            if (e.cancelable) e.preventDefault();
+            if (captured && e.cancelable) e.preventDefault();
             const y = e.touches[0].clientY;
             if (!moved && Math.abs(y - startY) < 8) return;
-            if (!moved) lastY = y;
             moved = true;
             const dy = lastY - y;
             lastY = y;
             if (!dy) return;
+            this._readIntent(dy);
+            if (!captured) return;
             let buf = 'normal';
             try { buf = this.term.buffer.active.type; } catch (_) {}
             if (buf === 'normal') {
-                if (this._vp) this._vp.scrollTop += dy;
+                this._scrollPixels(dy);
                 return;
             }
             const cellH = this._cellHeight() || 18;
@@ -750,6 +786,7 @@ class TabRuntime {
         if (this._follow === on) return;
         this._follow = on;
         if (this._liveBtn) this._liveBtn.hidden = on;
+        if (this._historyBtn) this._historyBtn.hidden = on || this._agent !== 'codex';
         if (on) this._followTail(true);
     }
 
@@ -759,10 +796,11 @@ class TabRuntime {
     // its own scrollHeight, and an exact comparison reads that as "scrolled up".
     _noteFollow() {
         const vp = this._vp;
-        if (!vp) return;
+        if (!vp || !vp.clientHeight) return;
         const cellH = this._cellHeight() || 18;
         const gap = vp.scrollHeight - vp.scrollTop - vp.clientHeight;
-        this.setFollow(gap <= cellH * 0.75);
+        // Once a gesture has begun, let small trackpad deltas accumulate.
+        this.setFollow(gap <= (this._follow ? cellH * 0.75 : 1));
     }
 
     _followTail(force) {
@@ -962,6 +1000,7 @@ class TabRuntime {
         const next = agent === 'codex' || agent === 'claude' ? agent : null;
         if (next === this._agent) return;
         this._agent = next;
+        if (this._historyBtn) this._historyBtn.hidden = this._follow || next !== 'codex';
         if (next === 'codex') this.write(TabRuntime.MOUSE_RESET);
     }
 
@@ -1267,7 +1306,7 @@ class TabRuntime {
             const from = buf.viewportY;
             if (dir < 0) {
                 for (let i = from - 1; i >= 0; i--) {
-                    if (this._bandFor(buf, i) === 'user') { this.term.scrollToLine(i); return true; }
+                    if (this._bandFor(buf, i) === 'user') { this.setFollow(i >= buf.baseY); this.term.scrollToLine(i); return true; }
                 }
                 // Nothing above: stay where you are. Snapping to the top of the
                 // buffer because a scan came up empty is a worse answer than
@@ -1275,7 +1314,7 @@ class TabRuntime {
             } else {
                 const last = buf.length - 1;
                 for (let i = from + 1; i <= last; i++) {
-                    if (this._bandFor(buf, i) === 'user') { this.term.scrollToLine(i); return true; }
+                    if (this._bandFor(buf, i) === 'user') { this.setFollow(i >= buf.baseY); this.term.scrollToLine(i); return true; }
                 }
                 this.scrollToBottom();          // past the last turn: back to live output
             }
@@ -1490,30 +1529,21 @@ class TabRuntime {
     }
 
 
-    // Pin the viewport to the bottom of the buffer. Used when activating a
-    // tab so the user lands on the newest output regardless of where xterm
-    // left the scroll position. xterm's own auto-scroll-on-write only kicks
-    // in when the cursor row is already in view, so a tab that was hidden
-    // while data streamed in can have the viewport stranded mid-scrollback.
-    // We also schedule a second scroll in the next frame because term.write()
-    // is async — bytes queued during flushPendingReplay() or fitNow()'s
-    // reflow don't land in the buffer until the parser drains on a later
-    // microtask, and a scrollToBottom() before that drain snaps back once
-    // the new lines appear. term.write accepts a callback, so we use it
-    // when available to scroll exactly after the flush settles.
+    // Showing a terminal again is not a request to leave history.
+    followOnShow() {
+        if (this._follow) this.scrollToBottom();
+    }
+
     scrollToBottom() {
         if (!this._opened) return;
         this._follow = true;
         if (this._liveBtn) this._liveBtn.hidden = true;
+        if (this._historyBtn) this._historyBtn.hidden = true;
         try { this.term.scrollToBottom(); } catch (_) {}
-        // xterm uses setTimeout(0) internally to flush the write buffer;
-        // two rAFs is enough to let the reflow + any queued writes land.
-        requestAnimationFrame(() => requestAnimationFrame(() => {
-            try { this.term.scrollToBottom(); } catch (_) {}
-        }));
-        // Also flush any queued writes explicitly so we can scroll the
-        // moment the parser settles rather than waiting two frames.
-        try { this.term.write('', () => { try { this.term.scrollToBottom(); } catch (_) {} }); } catch (_) {}
+        // Reflow and queued writes can finish later. Honour any reading
+        // gesture that started in the meantime in both callbacks.
+        requestAnimationFrame(() => requestAnimationFrame(() => this._followTail()));
+        try { this.term.write('', () => this._followTail()); } catch (_) {}
     }
 
     focus() { if (this._opened) this.term.focus(); }
@@ -2583,6 +2613,7 @@ class Shell {
             return existing;
         }
         const rt = new TabRuntime(id, title);
+        rt.onHistory = () => this.contextPanel?.openConversation(id);
         this.termsEl.appendChild(rt.container);
         rt.attach(
             data => { this.bridge.input(INPUT_KIND.TERM_KEYS, { id, text: data }); this._orgTouch(id); },
@@ -2684,7 +2715,7 @@ class Shell {
                 rt.attachRenderer();
                 this._paintRendererStatus();
                 rt.flushPendingReplay();
-                rt.scrollToBottom();
+                rt.followOnShow();
                 this._focusTerm(rt);
                 // flushPendingReplay paints the grid without going through
                 // _onTermData, so seed the dirty flag to re-scan ctx%/status on
@@ -5495,7 +5526,7 @@ class Shell {
             if (rt) {
                 rt.container.classList.add('active');
                 rt.fitNow();
-                rt.scrollToBottom();
+                rt.followOnShow();
                 this._focusTerm(rt);
             }
         }
@@ -8402,7 +8433,7 @@ class Shell {
         requestAnimationFrame(() => {
             rt.fitNow();
             rt.flushPendingReplay();
-            rt.scrollToBottom();
+            rt.followOnShow();
             this._focusTerm(rt);
             this._pollDirty.add(id);   // re-scan ctx%/status after the flush paint
         });
@@ -8571,7 +8602,7 @@ async function bootServerMode({ backend, token }) {
     mountSidebar($('#sidebar'), { audio, backend, token });
     // One canvas for the page; it rebinds as the active tab's Claude session
     // changes instead of ever mounting a second one.
-    mountContextPanel($('#context'), {
+    shell.contextPanel = mountContextPanel($('#context'), {
         backend,
         // The Code view reaches the file service through the daemon's
         // /preview/ proxy with the same pairing token + unlock.
