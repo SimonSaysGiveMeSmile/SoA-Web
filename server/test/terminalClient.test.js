@@ -639,6 +639,86 @@ test('terminal client: Codex offers saved messages when the terminal has no olde
     assert.equal(rt._historyBtn.hidden, true);
 });
 
+test('Codex redraws with no scrollback consume the first wheel and keep momentum in the same reader', () => {
+    const { rt, viewport } = readingTab();
+    rt.term._buf.baseY = rt.term._buf.viewportY = viewport.scrollTop = 0;
+    viewport.scrollHeight = viewport.clientHeight;
+    rt.term.modes.mouseTrackingMode = 'none';
+    const deltas = [];
+    let opened = 0, closed = 0, prevented = 0, stopped = 0;
+    rt.onReadback = dy => {
+        opened++;
+        deltas.push(dy);
+        return { scroll: dy => deltas.push(dy), dispose: () => closed++ };
+    };
+    const wheel = (deltaY, extra = {}) => rt.container.emit('wheel', {
+        deltaY, cancelable: true, preventDefault() { prevented++; }, stopPropagation() { stopped++; }, ...extra,
+    });
+    wheel(100);
+    wheel(-100, { ctrlKey: true });
+    wheel(-100, { __soaSynthetic: true });
+    assert.equal(opened, 0);
+    wheel(-35);
+    wheel(-3, { deltaMode: 1 });
+    assert.deepEqual(deltas, [-35, -60]);
+    assert.equal(opened, 1);
+    assert.equal(prevented, 2);
+    assert.equal(stopped, 2);
+    rt.term.render();
+    rt.followOnShow();
+    assert.equal(closed, 0);
+    rt.scrollToBottom();
+    assert.equal(closed, 1);
+    assert.equal(rt._follow, true);
+});
+
+test('Codex alternate screen without mouse tracking consumes both wheel directions instead of sending arrow keys', () => {
+    const { rt } = readingTab();
+    Object.assign(rt.term._buf, { type: 'alternate', baseY: 0, viewportY: 0 });
+    rt.term.modes.mouseTrackingMode = 'none';
+    let opened = 0, prevented = 0, stopped = 0;
+    rt.onReadback = () => { opened++; return { dispose() {} }; };
+    const wheel = deltaY => rt.container.emit('wheel', { deltaY, cancelable: true,
+        preventDefault() { prevented++; }, stopPropagation() { stopped++; } });
+    wheel(-120);
+    assert.equal(opened, 1);
+    rt.scrollToBottom();
+    wheel(85);
+    assert.equal(prevented, 2);
+    assert.equal(stopped, 2);
+    assert.equal(opened, 1);
+    rt.setAgent('claude');
+    wheel(-120);
+    assert.equal(stopped, 2, 'Claude input was not intercepted');
+});
+
+test('only Codex can extend a normal terminal at its oldest row, including with Shift+PageUp', () => {
+    const { rt } = readingTab();
+    let opens = 0, disposed = 0;
+    rt.onReadback = () => { opens++; return { dispose: () => disposed++ }; };
+    const up = () => rt.container.emit('keydown', { key: 'PageUp', shiftKey: true,
+        preventDefault() {}, stopPropagation() {} });
+    up();
+    rt.term._buf.viewportY = 0;
+    rt.term._buf.type = 'alternate';
+    up();
+    rt.term._buf.type = 'normal';
+    rt.setAgent('claude');
+    up();
+    assert.equal(opens, 0);
+    rt.setAgent('codex');
+    up();
+    assert.equal(opens, 1);
+    rt.setAgent('claude');
+    assert.equal(disposed, 1);
+    rt.setAgent('codex');
+    up();
+    rt.resetReplay();
+    assert.equal(disposed, 2);
+    rt.dispose();
+    assert.equal(disposed, 2, 'no stale reader or duplicate cleanup after reconnect');
+});
+
 test('terminal client: a repaint that never closes still cannot defer output twice', () => {
     const { rt } = harness();
     rt.fitNow();
