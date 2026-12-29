@@ -125,10 +125,6 @@ function chatName(raw, provider) {
     return /^(?:new chat|new conversation|ChatGPT|Claude|(?:Google )?Gemini)$/i.test(name) ? '' : name;
 }
 
-function label(page) {
-    return page.customTitle || page.autoTitle || page.title;
-}
-
 function storageKey(cfg) {
     try { return 'soa_web_pages:v1:' + new URL(cfg._resolvedBackend || cfg.backend || location.origin).origin; }
     catch (_) { return 'soa_web_pages:v1:local'; }
@@ -152,16 +148,27 @@ export class BrowserWorkspace {
                     const target = savedTarget(row.target);
                     const info = resolveTarget(target);
                     if (this.cfg._sandbox && info.local) continue;
-                    const id = /^web-[a-z\d-]{8,80}$/i.test(row.id) ? row.id : this.newId();
-                    if (!this.pages.some(page => page.target === target || page.id === id)) {
-                        this.pages.push({ id, target, title: info.title, customTitle: tabName(row.customTitle) });
-                    }
+                    const id = typeof row.id === 'string' && /^web-[a-z\d-]{8,80}$/i.test(row.id) ? row.id : null;
+                    // Legacy bookmarks without a tab ID cannot distinguish two copies.
+                    if (this.pages.some(page => page.id === id) || this.reusablePage(info, !id)) continue;
+                    this.pages.push({ id: id || this.newId(), target, title: info.title, customTitle: tabName(row.customTitle) });
                 } catch (_) { /* Skip malformed or obsolete bookmarks. */ }
             }
             this.active = this.pages[saved?.activeIndex || 0]?.id || null;
         } catch (_) {}
     }
     newId() { return 'web-' + (globalThis.crypto?.randomUUID?.() || Math.random().toString(36).slice(2)); }
+    reusablePage(info, legacy = false) {
+        // Chats share a launch URL even after navigating to different conversations.
+        if (info?.agent && !legacy) return;
+        return this.pages.find(page => page.target === (info?.target || ''));
+    }
+    label(page) {
+        if (page.customTitle || page.autoTitle) return page.customTitle || page.autoTitle;
+        if (!AGENT_SITES.some(site => site.title === page.title)) return page.title;
+        const index = this.pages.filter(p => p.title === page.title).indexOf(page);
+        return index > 0 ? page.title + ' ' + (index + 1) : page.title;
+    }
     get selectedId() { return this.visible ? this.active : null; }
     get current() { return this.pages.find(page => page.id === this.active); }
     save() {
@@ -178,13 +185,13 @@ export class BrowserWorkspace {
     }
     button(text, title, click) { return el('button', { class: 'bw-btn', type: 'button', text, title, 'aria-label': title, onclick: click }); }
     finderItem(page) {
-        return { id: page.id, title: label(page), extra: ['Web', page.title, page.autoTitle].join(' '), web: page };
+        return { id: page.id, title: this.label(page), extra: ['Web', page.title, page.autoTitle].join(' '), web: page };
     }
     paintTitle(page, tab = document.querySelector('[data-web-id="' + page.id + '"]')) {
         if (!tab) return;
         // Patch just this label so a reply never rebuilds the terminal strip
         // or moves keyboard focus away from an in-progress draft.
-        const name = label(page);
+        const name = this.label(page);
         tab.title = (name === page.title ? name : page.title + ' · ' + name) + ' — Double-click to rename';
         tab.querySelector('.tab-label').textContent = name;
         tab.querySelector('.bw-select').setAttribute('aria-label', name);
@@ -194,7 +201,7 @@ export class BrowserWorkspace {
         if (this.renameDialog?.open || !this.pages.includes(page)) return;
         const input = el('input', { type: 'text', class: 'bw-address', maxlength: '64', autocomplete: 'off',
             'aria-label': 'Tab name', placeholder: 'Automatic' });
-        input.value = label(page);
+        input.value = this.label(page);
         const finish = value => {
             if (this.pages.includes(page)) {
                 page.customTitle = tabName(value);
@@ -341,7 +348,7 @@ export class BrowserWorkspace {
         try { if (raw) info = resolveTarget(raw); }
         catch (error) { this.show(); this.message(error.message); return; }
         const target = info?.target || '';
-        let page = this.pages.find(p => p.target === target);
+        let page = this.reusablePage(info);
         if (!page && this.pages.length >= LIMIT) {
             this.select(this.active || this.pages[0].id);
             this.message(`Close a web tab before adding another (${LIMIT} open).`);
@@ -383,7 +390,7 @@ export class BrowserWorkspace {
         if (info.local && this.cfg._sandbox) { this.message('Connect to a computer to preview a local port.'); return false; }
         const page = this.current;
         delete page.draft;
-        const existing = this.pages.find(p => p.target === info.target);
+        const existing = this.reusablePage(info);
         if (existing && existing !== page) {
             this.select(existing.id);
             if (!page.target) this.close(page.id);
@@ -523,11 +530,11 @@ export class BrowserWorkspace {
                 } : null,
                 onTitle: title => {
                     if (!info.agent || view.signingIn || view.abort.signal.aborted) return;
-                    const before = label(page);
+                    const before = this.label(page);
                     const next = chatName(title, info.title);
                     if (next === page.autoTitle) return;
                     page.autoTitle = next;
-                    if (label(page) !== before) this.paintTitle(page);
+                    if (this.label(page) !== before) this.paintTitle(page);
                     if (this.app._tabMgr) this.app._renderTabManager();
                 },
                 onHost: (host, startUrl) => {

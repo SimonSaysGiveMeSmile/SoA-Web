@@ -5,8 +5,11 @@ button stays visible even when the toolbar is collapsed. Each page has a globe
 and its own close button in the terminal tab strip. Select a terminal to return
 to your CLI or Chat view. Use **+ → Web** again for another page.
 
-- The address field navigates the current tab. Opening a URL already on the
-  strip selects the existing page. Switching tabs preserves page state and drafts.
+- Choose **+ → Web → ChatGPT** again to open a second chat. The same works
+  for Claude and Gemini. Each tab has its own conversation and draft. New tabs
+  share your sign-in and get a number until a chat title or custom name appears.
+- The address field navigates the current tab. For ordinary web pages and
+  local previews, opening the same address selects the existing tab.
 - In the web app, streamed ChatGPT, Claude and Gemini tabs follow the
   conversation title when the site provides one. The tab finder can search
   for that title, the provider or your own label.
@@ -21,8 +24,9 @@ to your CLI or Chat view. Use **+ → Web** again for another page.
 - Closing a web tab leaves terminal sessions and companion windows running.
   Web pages are local to this browser and sit after the terminal tabs. They
   stay out of terminal sorting, archiving, broadcasts, and server snapshots.
-- Up to 16 saved pages return on dashboard reload and load when selected.
-  Blank tabs and unsent drafts only last until you close the page or reload.
+- Up to 16 saved Web tabs return on dashboard reload, including chats with the
+  same starting address. They reopen the saved address when selected. Switching
+  tabs keeps your draft. Closing a tab or reloading the dashboard can discard it.
 - **ChatGPT**, **Claude** and **Gemini** stream from your paired computer
   in the web app. No SoA Desktop installation is needed. Switching to a
   terminal pauses the stream and keeps your draft. Closing the tab ends the page.
