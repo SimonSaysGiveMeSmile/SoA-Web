@@ -88,6 +88,54 @@ test('restored web pages are bounded, validated and scoped to each connected com
     assert.equal(new (api(JSON.stringify({ pages: rows })).BrowserWorkspace)({}).pages.length, 16);
 });
 
+test('a second chat opens and restores independently even with the same launch address', () => {
+    for (const target of ['https://chatgpt.com/', 'https://chatgpt.com/c/test', 'https://claude.ai/', 'https://gemini.google.com/']) {
+        const a = api();
+        const web = new a.BrowserWorkspace({ _syncTabsUI() {} });
+        web.select = id => { web.active = id; };
+        web.show(target);
+        const first = web.current;
+        first.customTitle = 'Planning';
+        web.show();
+        const blank = web.current;
+        web.navigate(target);
+        assert.equal(web.current, blank, target + ' should open in the new Web tab');
+        assert.notEqual(web.current.id, first.id);
+        web.current.customTitle = 'Review';
+        web.show(target);
+        assert.equal(web.pages.length, 3);
+        web.close(web.current.id);
+        web.save();
+        const saved = JSON.parse(a.record().value);
+        saved.pages.push({ ...saved.pages[0], target: 'https://chatgpt.com/c/duplicate-id' });
+        const restored = new (api(JSON.stringify(saved)).BrowserWorkspace)({});
+        assert.equal(restored.pages.length, 2);
+        assert.equal(restored.pages[0].customTitle, 'Planning');
+        assert.equal(restored.current.id, blank.id);
+        assert.equal(restored.current.customTitle, 'Review');
+    }
+});
+
+test('ordinary web addresses and previews still reuse tabs and chat tabs respect the workspace limit', () => {
+    const web = new (api().BrowserWorkspace)({ _syncTabsUI() {} });
+    web.select = id => { web.active = id; };
+    let message;
+    web.message = text => { message = text; };
+    for (const target of ['5173', 'https://example.com/', 'https://www.youtube.com/']) {
+        web.show(target);
+        const original = web.current;
+        web.show();
+        web.navigate(target);
+        assert.equal(web.current, original);
+        web.show(target);
+        assert.equal(web.current, original);
+    }
+    assert.equal(web.pages.length, 3);
+    for (let i = 0; i < 14; i++) web.show('https://chatgpt.com/');
+    assert.equal(web.pages.length, 16);
+    assert.match(message, /16 open/);
+});
+
 test('focusing a companion window preserves its current conversation and removes opener access', () => {
     const { BrowserWorkspace } = api();
     const workspace = new BrowserWorkspace({});

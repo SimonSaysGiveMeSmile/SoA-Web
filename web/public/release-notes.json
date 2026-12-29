@@ -1,6 +1,17 @@
 {
   "notes": [
     {
+      "id": "2026-12-28-multiple-chat-tabs",
+      "date": "2026-12-28",
+      "kind": "fix",
+      "title": "Open multiple chats with the same provider",
+      "body": "Choose ChatGPT, Claude or Gemini again to open another tab. Each tab keeps its own name and draft while you switch between conversations.",
+      "where": "+ → Web",
+      "surfaces": [
+        "desktop"
+      ]
+    },
+    {
       "id": "2026-12-28-web-tab-titles",
       "date": "2026-12-28",
       "kind": "feature",

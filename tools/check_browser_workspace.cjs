@@ -315,6 +315,34 @@ sockets.on('connection', socket => {
         assert.ok(seen.every(url => !url.href.includes(logins[2].id)));
         assert.ok(!(await page.evaluate(() => JSON.stringify(sessionStorage))).includes(logins[2].id));
         console.log('PASS: Chrome handoff requires an explicit choice, cancel keeps the page, and confirmation reopens only the chosen provider.');
+
+        const starts = () => events.filter(e => e.type === 'start');
+        const firstChat = starts().at(-1);
+        const firstId = await page.evaluate(() => qa.active);
+        reportTitle('Research - ChatGPT');
+        await titleTab('Research').waitFor();
+        await newWeb();
+        const secondId = await page.evaluate(() => qa.active);
+        await page.getByRole('button', { name: 'Open ChatGPT', exact: true }).click();
+        assert.equal(await page.evaluate(() => qa.active), secondId, 'a new ChatGPT tab must stay selected');
+        await titleTab('ChatGPT 2').waitFor();
+        await screen.waitFor();
+        const secondChat = starts().at(-1);
+        assert.equal(secondChat.profile, firstChat.profile);
+        assert.equal(secondChat.url, firstChat.url);
+        assert.notEqual(secondChat.tab, firstChat.tab);
+        reportTitle('Outline - ChatGPT');
+        await titleTab('Outline').waitFor();
+        const count = starts().length;
+        await select('Research');
+        assert.equal(await page.evaluate(() => qa.active), firstId);
+        await select('Outline');
+        await page.getByRole('button', { name: 'Close Research web tab' }).click();
+        assert.equal(await page.evaluate(() => qa.active), secondId);
+        assert.equal(await page.locator('.bw-chat').count(), 1);
+        assert.equal(starts().length, count);
+        console.log('PASS: repeated ChatGPT opens share sign-in, keep separate titles and close independently.');
+
         await page.getByRole('textbox', { name: 'Web address' }).fill('https://claude.ai/chat/qa-thread');
         await page.getByRole('button', { name: 'Go', exact: true }).click();
         await screen.waitFor();
@@ -448,6 +476,32 @@ sockets.on('connection', socket => {
         assert.equal(await page.locator('#tabs .bw-tab').count(), 2);
         await page.getByRole('button', { name: 'Close :5173 web tab', exact: true }).click();
         await page.getByRole('button', { name: 'Close :5174 web tab', exact: true }).click();
+
+        await newWeb();
+        await page.getByRole('button', { name: 'Open ChatGPT', exact: true }).click();
+        await screen.waitFor();
+        await newWeb();
+        await address.fill('chatgpt.com');
+        await address.press('Enter');
+        await screen.waitFor();
+        await titleTab('ChatGPT 2').dblclick();
+        await nameInput.fill('Writing');
+        await nameInput.press('Enter');
+        const savedIds = await page.evaluate(() => qa.pages.map(p => p.id));
+        assert.equal(savedIds.length, 2);
+        await page.reload();
+        await page.waitForFunction(() => !!window.qa);
+        assert.deepEqual(await page.evaluate(() => qa.pages.map(p => p.id)), savedIds);
+        assert.equal(await page.evaluate(() => qa.active), savedIds[1]);
+        await select('Writing');
+        await screen.waitFor();
+        await select('ChatGPT');
+        await screen.waitFor();
+        assert.equal(await page.locator('.bw-chat').count(), 2);
+        await page.getByRole('button', { name: 'Close Writing web tab' }).click();
+        await page.getByRole('button', { name: 'Close ChatGPT web tab' }).click();
+        console.log('PASS: two ChatGPT tabs with the same URL restore with their own IDs and names.');
+
         await page.evaluate(() => {
             window.nativeEvents = [];
             window.webkit = { messageHandlers: { soaBrowser: { postMessage: msg => nativeEvents.push(msg) } } };
