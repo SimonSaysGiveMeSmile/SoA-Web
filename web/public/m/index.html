@@ -2,9 +2,9 @@
 <html lang="en">
 <head>
     <script>
-        // Vercel removes /m/'s trailing slash. Keep the app under its own
-        // directory so relative assets and the offline worker share a scope.
-        if (location.pathname === '/m') location.replace('/m/index' + location.search + location.hash);
+        // The host redirects /m/, /m/index and /m/index.html to /m.
+        // Restore the asset directory in place before resolving relative URLs.
+        if (location.pathname === '/m') history.replaceState(history.state, '', '/m/' + location.search + location.hash);
         // Android only, before first paint: Chrome on Android redraws every
         // backdrop blur and infinite animation on the GPU each frame, which is
         // what makes the installed app feel sticky there while iOS stays at
