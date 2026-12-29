@@ -22,7 +22,17 @@ async function fixture(t) {
             messages: Array.from({ length: 25 }, (_, i) => ({ role: 'assistant', text: sessionId + ' message ' + (i + (older ? 1 : 26)) })) });
     });
     app.use('/api', (_, res) => res.json({ ok: true, items: [], sessions: [], replies: [], tabs: [] }));
-    app.use(express.static(path.join(__dirname, '../web/public')));
+    // Reproduce the hosted clean URL, including the installed app's start URL.
+    // Express static alone would redirect /m in the opposite direction.
+    const root = path.join(__dirname, '../web/public');
+    app.use((req, res, next) => {
+        if (['/m/', '/m/index.html', '/m/index'].includes(req.path)) {
+            return res.redirect(308, '/m' + req.url.slice(req.path.length));
+        }
+        if (req.path === '/m') return res.sendFile(path.join(root, 'm/index.html'));
+        next();
+    });
+    app.use(express.static(root));
     const server = app.listen(0, '127.0.0.1');
     await once(server, 'listening');
     const ws = new WebSocketServer({ server });
@@ -69,8 +79,13 @@ for (const device of ['Pixel 7', 'iPhone 15']) test(device + ' types once and sc
     page.setDefaultTimeout(8000);
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
-    await page.goto(url, { waitUntil: 'domcontentloaded' });
+    const documents = [];
+    page.on('response', r => { if (r.request().isNavigationRequest() && r.ok()) documents.push(r.url()); });
+    await page.goto(url + (ios ? 'index.html' : '') + '?from=test#fixture', { waitUntil: 'domcontentloaded' });
     await page.waitForFunction(() => document.querySelector('#term').textContent.includes('Type a message'));
+    assert.equal(documents.length, 1);
+    assert.equal(page.url(), url + '?from=test#fixture');
+    assert.equal(await page.locator('link[rel="manifest"]').evaluate(el => el.href), url + 'manifest.webmanifest');
     assert.equal(await page.evaluate(() => document.documentElement.classList.contains('soa-ios')), ios);
     assert(await page.evaluate(() => Math.abs(document.querySelector('#app').getBoundingClientRect().bottom - visualViewport.height) < 2));
     const field = page.locator('.kbd-hidden-input');
