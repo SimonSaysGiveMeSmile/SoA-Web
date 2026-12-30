@@ -16,6 +16,7 @@
 import { BridgeSocket, SocketState, Diagnosis, getLogBuffer, pushLog } from './socket.js';
 import { DoorFailover, preferredDoor } from './doors.js';
 import { TermBuffer } from './terminal.js';
+import { pdfAction } from './pdfPreview.js?v=pdf-1';
 import { TermHistory, pullDistance } from './termHistory.js';
 import { classifyAgent, cssStatus } from './agentDetect.js';
 import { modelBadge, sessionMetadata } from './sessionMetadata.js';
@@ -598,6 +599,10 @@ class App {
         this.statusText  = document.querySelector('#status .status-text');
         this.tabsEl      = document.getElementById('tabs');
         this.termEl      = document.getElementById('term');
+        this._pdfAction = pdfAction(this.termEl.parentElement,
+            () => !this._userScrolledUp && !this._termHistory?.node && this._tabStates.get(this._activeTabId)?.term.term,
+            () => this._apiUrl('/preview/6083/api/pdf'), true);
+        this.termEl.addEventListener('scroll', this._pdfAction.refresh, { passive: true });
         this.widgetsEl   = document.getElementById('widgets');
         this.tilesEl     = document.getElementById('tiles');
         this.kbdEl       = document.getElementById('kbd');
@@ -4900,7 +4905,7 @@ class App {
         if (this._codeLoading) return;
         this._codeLoading = true;
         try {
-            const mod = await import('/assets/codePanel.js?v=code-20261106b');
+            const mod = await import('/assets/codePanel.js?v=pdf-20261229');
             // The same origin + credentials as _apiUrl / _proxyUrl: the paired
             // Mac's http(s) origin, its token, and the unlock it issued. Passed
             // as functions so a reconnect through another door is picked up.
@@ -6238,6 +6243,7 @@ class App {
         const el = this.termEl;
         const prevTop = el.scrollTop;
         this._paintRows(el, ts.term.toHtml().split('\n'));
+        this._pdfAction.refresh();
         // scrollTop tops out at scrollHeight - clientHeight, so compare against
         // that, or every paint while following the tail would still write it.
         const top = stayBottom ? Math.max(0, el.scrollHeight - el.clientHeight) : prevTop;

@@ -62,7 +62,7 @@ function request(port, method, p, { body, headers = {}, host } = {}) {
             res.on('end', () => {
                 const text = Buffer.concat(chunks).toString('utf8');
                 let json = null; try { json = JSON.parse(text); } catch (_) {}
-                resolve({ status: res.statusCode, headers: res.headers, json });
+                resolve({ status: res.statusCode, headers: res.headers, json, bytes: Buffer.concat(chunks) });
             });
         });
         req.on('error', reject);
@@ -97,6 +97,41 @@ function setup(extraEnv = {}) {
     const env = { SOA_CODE_ROOTS: root, HOME: home, SOA_WEB_STATE_DIR: state, SOA_CODE_RG: 'off', ...extraEnv };
     return { tmp, root, home, state, outside, proj: path.join(root, 'proj'), env };
 }
+
+test('PDF-only helper serves binary PDFs under its roots, never the editor or other files', async t => {
+    const f = setup({ SOA_CODE_PDF_ONLY: '1' });
+    const { child, port } = await startService(f.env);
+    t.after(() => { child.kill(); fs.rmSync(f.tmp, { recursive: true, force: true }); });
+    const post = (file, headers) => request(port, 'POST', '/api/pdf', { body: { path: file }, headers });
+    const file = path.join(f.proj, 'Two pages.PDF');
+    const bytes = Buffer.from('%PDF-1.7\n%\xff\x00\xfe\n%%EOF', 'latin1');
+    fs.writeFileSync(file, bytes);
+    const h = await request(port, 'GET', '/api/health');
+    assert.equal(h.json.pdfOnly, true);
+    const r = await post(file, { 'content-type': 'text/plain;charset=utf-8' });
+    assert.equal(r.status, 200);
+    assert.equal(r.headers['content-type'], 'application/pdf');
+    assert.match(r.headers['cache-control'], /no-store/);
+    assert.equal(r.headers['x-content-type-options'], 'nosniff');
+    assert.deepEqual(r.bytes, bytes);
+    assert.equal((await post(file, { 'x-soa-code': '0' })).status, 403);
+    assert.equal((await post(file, { origin: 'https://unknown.invalid' })).status, 403);
+    for (const [verb, route] of [['GET', 'tree'], ['GET', 'file'], ['GET', 'grep'], ['POST', 'file'], ['PUT', 'file'], ['GET', 'pdf']]) {
+        assert.equal((await request(port, verb, '/api/' + route)).status, 403);
+    }
+    for (const dest of [path.join(f.outside, 'out.pdf'), path.join(f.proj, '.git', 'data.pdf'), path.join(f.state, 'secret.pdf'), path.join(f.proj, 'text.txt')]) {
+        fs.writeFileSync(dest, bytes);
+        const link = path.join(f.proj, path.basename(dest) + '.pdf');
+        fs.symlinkSync(dest, link);
+        assert.equal((await post(link)).status, 403);
+    }
+    assert.equal((await post('relative.pdf')).status, 400);
+    assert.equal((await post(path.join(f.proj, 'missing.pdf'))).status, 404);
+    fs.writeFileSync(file, 'not a PDF');
+    assert.equal((await post(file)).status, 415);
+    fs.truncateSync(file, 33 * 1024 * 1024);
+    assert.equal((await post(file)).status, 413);
+});
 
 let svc, fx;
 test.before(async () => {

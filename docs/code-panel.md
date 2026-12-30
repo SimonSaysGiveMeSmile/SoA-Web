@@ -30,6 +30,7 @@ restart.
 | Route | Purpose |
 | --- | --- |
 | `GET /api/health` | version and allowed roots |
+| `POST /api/pdf` | `{path}` returns PDF bytes with caching disabled (32 MiB max) |
 | `GET /api/tree?path=&hidden=` | one directory level |
 | `GET /api/file?path=` | UTF-8 text and sha1 (at most 2 MB, not binary) |
 | `POST /api/file` (also `PUT`) | `{path, content, baseSha, create?}`, atomic write |
@@ -37,6 +38,27 @@ restart.
 | `GET /api/find?root=&q=` | quick-open file-name search |
 | `GET /api/grep?root=&q=` | literal text search (ripgrep when installed) |
 | `GET /api/git?root=` | read-only git status letters |
+
+### PDF preview
+
+Choose **Preview PDF** below the visible Codex sidebar message or open a PDF
+from the Code explorer. SoA checks the path again on click, then loads a
+local copy of PDF.js and renders pages near the viewport. The terminal keeps
+running. Use **Esc** to close or the left and right arrows to change pages.
+Password-protected files require a separate viewer.
+
+The same helper can run in a read-only mode for PDFs. Use one helper per
+port. To restrict access to an existing project directory, run
+
+```sh
+SOA_CODE_PDF_ONLY=1 SOA_CODE_ROOTS="$HOME/Projects" node scripts/soa-code
+```
+
+This mode requires explicit roots and allows only health and PDF requests.
+The Code panel accepts an absolute host path or a file chosen on the device.
+Device files stay in the browser. Hidden paths are excluded in either mode.
+Run `npm run test:pdf` with Playwright Chromium and WebKit installed to check
+the desktop and phone interactions.
 
 ### Path policy
 

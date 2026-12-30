@@ -1,6 +1,15 @@
 {
   "notes": [
     {
+      "id": "2026-12-29-pdf-preview",
+      "date": "2026-12-29",
+      "kind": "fix",
+      "title": "Read PDFs inside SoA",
+      "body": "When Codex shows a PDF it can’t display, choose Preview PDF below the path. Scroll, zoom or jump between pages. Closing the preview returns you to the same terminal.",
+      "where_phone": "Terminal or Code",
+      "surfaces": ["desktop", "phone"]
+    },
+    {
       "id": "2026-12-29-ios-terminal",
       "date": "2026-12-29",
       "kind": "fix",
