@@ -102,7 +102,7 @@ class AutoPilot {
             if (!tab || tab.exited) continue;
 
             const status = this._agentStatus ? this._agentStatus(sched.tabId) : 'idle';
-            if (status === 'working' || status === 'attention') continue;
+            if (status === 'working' || status === 'attention' || status === 'error') continue;
 
             const manager = this._tabMgr._taskManager;
             if (manager) {

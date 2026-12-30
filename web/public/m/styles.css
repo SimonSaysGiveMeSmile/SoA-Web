@@ -287,6 +287,14 @@ button:active { background: var(--accent-bg-hover); }
 .tab { --tab-status: transparent; }
 .tab[data-status="running"]   { --tab-status: #00e676; }
 .tab[data-status="input"]     { --tab-status: #ff9800; }
+.tab[data-status="error"]     { --tab-status: #ff5252; }
+.m-tile[data-status="error"], .fleet-row[data-status="error"] { border-color: #ff5252; }
+.chat-status[data-state="error"] { color: #ff5252; }
+.chat-status[data-state="error"] .chat-status-dot,
+.m-tile[data-status="error"] .m-tile-dot,
+.fleet-row[data-status="error"] .fleet-dot,
+.meet-chip[data-status="error"] .meet-dot,
+.tabsheet-row[data-status="error"] .tabsheet-dot { background: #ff5252; }
 .tab[data-status="completed"] { --tab-status: #ff4444; }
 .tab[data-status="idle"]      { --tab-status: #4fa3e0; }
 .tab[data-status] {

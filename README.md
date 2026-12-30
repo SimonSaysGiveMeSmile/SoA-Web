@@ -175,9 +175,25 @@ SOA_WEB_PORT=7700 node scripts/manager-smoke.js
 
 On boot the server opens a [Cloudflare Quick Tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/do-more-with-tunnels/trycloudflare/) and prints the public URL. The sidebar's **MOBILE LINK** widget renders a QR for the same URL — scan it and the phone lands on the web UI. Requires `cloudflared` on `PATH`; falls back to `ngrok` or `localtunnel` if not. Disable with `SOA_WEB_AUTOPAIR=0`.
 
-> **Vercel deploys ship only the SPA.** The Node server (PTYs, WebSockets,
-> sessions) can't run on serverless. Point `SOA_WEB_BACKEND` at a tunneled
-> self-hosted backend instead — see below.
+> **Vercel hosts the SPA and the optional feedback function.** The Node server
+> for PTYs, WebSockets and sessions runs on your own computer.
+
+## Anonymous feedback
+
+Open **Settings → Feedback** in the web app. The form sends just the message
+to `info@s0a.app` through `https://www.s0a.app/api/feedback`. It omits cookies,
+the referrer, pairing credentials and session details. Hosting providers can
+still process connection metadata. Keep identifying information out of the text.
+
+To enable delivery, confirm the destination mailbox, verify the sender domain
+`s0a.app` in [Resend](https://resend.com/docs/dashboard/domains/introduction),
+and set a sending-only `SOA_FEEDBACK_RESEND_KEY` for the production Vercel
+project. Redeploy with the key in the server environment. Keep it out of the
+client configuration and the terminal daemon. The function uses the fixed
+sender `feedback@s0a.app`. Without a key the form offers **Copy message**.
+The function limits each warm instance to three submissions per network
+address and 30 total per ten-minute window. Use a Vercel firewall rate limit
+on POST `/api/feedback` for a limit across instances.
 
 ## Vercel + tunneled backend
 

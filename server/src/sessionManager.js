@@ -4,7 +4,7 @@
  * Always-on: it runs in the daemon, independent of any connected client, so the
  * fleet is watched even when no phone or desktop is open. For every tab it:
  *   - classifies agent status from the live PTY stream (working / attention /
- *     done / idle),
+ *     error / done / idle),
  *   - tracks context % (best-effort from the stream; refined by client reports),
  *   - derives management signals: needs-attention, stuck, idle, high-context,
  *   - broadcasts a MANAGER snapshot to the session's clients (dashboard summary).
@@ -454,35 +454,10 @@ const QUEUE_CAP = 10;
 // Control/meta commands are not work — never replay them.
 const NO_REPLAY_RE = /^(?:continue|\/(?:usage-credits|usage|cost|status|help|login|logout|exit|quit|clear|new|compact|effort|model|resume|config|doctor|bug|keymap|theme|mcp|hooks|memory|init|review)\b)/i;
 
-// ── Stream detectors (ported from web/public/m/agentDetect.js; keep in sync) ──
-const WORKING = [
-    /esc to interrupt/i,
-    /\(esc\s+to\s+cancel\)/i,
-    /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/,
-    /✳/,
-    /\b(?:Thinking|Pondering|Crafting|Running|Executing|Processing|Working|Reading|Writing|Editing|Searching|Fetching|Analyzing|Compiling|Installing|Building|Testing|Formatting|Linting|Deploying|Pushing|Pulling|Cloning|Downloading|Uploading|Generating|Updating|Checking|Scanning|Indexing|Resolving|Compacting|Streaming|Connecting|Loading|Preparing|Initializing|Starting|Applying|Committing|Merging|Rebasing|Diffing)\b[.…]/i,
-];
-// Attention = a genuine choice/permission prompt only. Kept NARROW so idle
-// input-box placeholders ("Try …") and prose mentioning approve/confirm don't
-// trip a false NEEDS-INPUT (mirrors the client detector in web/.../app.js).
-const ATTENTION = [
-    /❯\s*(?:Yes|No|Allow once|Allow always|Deny|Accept|Reject)\b/i,
-    /❯\s*\d+\.\s*(?:Yes|No|Allow|Deny|Accept|Reject)/i,
-    /─{10,}[\s\S]{0,200}☐/,
-    /☐\s+\S+[\s\S]{0,300}❯\s+\d+\./,
-    /Do you want to (?:proceed|continue|make this change|accept|create|run|overwrite|delete)/i,
-    /\(y\/n\)/i, /\[Y\/n\]/i, /\(Y\)es\s*\/\s*\(N\)o/i,
-    /Allow\s+(?:Read|Write|Edit|Bash|Execute|NotebookEdit|WebFetch|WebSearch|Agent|LSP|Monitor)\b/i,
-    /\bPermission\s+(?:required|needed)\b/i,
-    // Codex CLI approval modal ("Yes, proceed" / "No, and tell Codex what to do differently").
-    /tell Codex what to do/i,
-    /Would you like to (?:run|approve|allow)\b/i,
-];
-// done = agent finished its turn, idle at its input box, waiting for the user
-// (orange). Whitespace-flexible (\s*) so modern Claude Code's cursor-positioned
-// footer ("bypass permissions on" → "bypasspermissionson" after the strip) still
-// matches — otherwise a waiting agent reads as a plain idle shell. Keep in sync
-// with web/public/assets/app.js + web/public/m/agentDetect.js.
+const { classifyAgent, screenText } = require('../../web/public/m/agentSignals');
+
+// A positive input prompt is still required before automated delivery. A
+// completion marker or estimated state in the UI alone never authorizes input.
 const DONE = [/╭─+╮/, /│\s*>\s*│/, /╰─+╯/, /│\s*>\s*$/m, /bypass\s*permissions\s*on/i, /accept\s*edits\s*on/i, /plan\s*mode\s*on/i, /shift\s*\+?\s*tab\s*to\s*cycle/i, /⏵⏵/,
     // Codex CLI idle: its "› " composer prompt + "<model> <reasoning> · <cwd>" status line
     // (without these a parked Codex tab stays 'working' forever and reads as STUCK).
@@ -494,15 +469,6 @@ function strip(s) {
             .replace(/\x1b\][^\x07]*\x07/g, '')
             .replace(/\x1b[()][AB012]/g, '');
 }
-function classifyAgent(recent, current) {
-    const tail = strip(recent).slice(-600);
-    if (WORKING.some(p => p.test(tail)))   return 'working';
-    if (ATTENTION.some(p => p.test(tail))) return 'attention';
-    if (DONE.some(p => p.test(tail)))      return 'done';
-    if (SHELL_PROMPT.test(tail.slice(-200))) return (current && current !== 'idle') ? 'idle' : null;
-    return null;
-}
-
 // Live-work markers: a spinner / "esc to interrupt" that Claude renders ONLY
 // while a turn is actively running (unlike the input box + footer, which the
 // modern TUI draws persistently even mid-work).
@@ -910,6 +876,7 @@ function shouldPoke(m, opts = {}) {
     // Sitting at a permission dialog: submitToTab presses Enter, which would
     // ANSWER the dialog instead of starting a turn. Never poke into a prompt.
     if (m.status === 'attention') return { ok: false, why: 'attention' };
+    if (m.status === 'working' || m.status === 'error') return { ok: false, why: 'busy' };
     // Mid-turn. Wait for the input box rather than interleaving with live work.
     if (!m.looksDone) return { ok: false, why: 'busy' };
     if (m.lastPokeAt && (now - m.lastPokeAt) < pokeMs) return { ok: false, why: 'cooldown' };
@@ -1390,7 +1357,7 @@ class SessionManager {
                     ...row, id: e.id,
                     status: st.status, ctxPct: st.ctxPct, limited: !!st.limit,
                     lifecycle: this._lifecycleFor(row.cwd),
-                    looksDone: looksDone(st.recent),
+                    looksDone: !st.statusTimer && looksDone(st.recent),
                     lastPokeAt: seat.lastPokeAt,
                 }, { now, relayHops: r.relayHops | 0 });
                 if (!gate.ok) {
@@ -1522,6 +1489,7 @@ class SessionManager {
         const st = this._state(tabId);
         if (st.limit) return { ok: false, why: 'limited' };
         if (st.status === 'attention') return { ok: false, why: 'attention' };
+        if (st.statusTimer || st.status === 'working' || st.status === 'error') return { ok: false, why: 'busy' };
         // Ready means "there is a prompt waiting for a line". For an agent that
         // is Claude Code's input box; for a plain shell it is a shell prompt at
         // the tail, which looksDone() does not know about because it exists to
@@ -1786,14 +1754,8 @@ class SessionManager {
         return s;
     }
 
-    // Fed from the PTY stream for every tab (see index.js onData). This is the
-    // chokepoint where status transitions are detected → the natural place to
-    // emit edge-triggered manager events.
-    feed(id, data) {
-        const s = this._state(id);
-        s.lastOutputAt = Date.now();
-        s.recent = (s.recent + data).slice(-6000);
-        const next = classifyAgent(s.recent, s.status);
+    _applyAgentStatus(id, s, text) {
+        const next = classifyAgent(text, s.status);
         if (next && next !== s.status) {
             const prev = s.status;
             s.status = next; s.lastStatusAt = Date.now();
@@ -1807,6 +1769,37 @@ class SessionManager {
             if (next !== 'working') this._stuckEmitted.delete(id);
             this._emit(next, id, { from: prev, to: next, ctxPct: s.ctxPct });
         }
+    }
+
+    // The PTY has already fed TabHistory. Coalesce partial repaints and read
+    // that same terminal after xterm parses it, including for unvisited tabs.
+    // Plain streams still work on hosts without the optional history emulator.
+    _observeAgent(id, s, history) {
+        if (!history?.term || history.disposed) {
+            s.statusSource = 'stream';
+            this._applyAgentStatus(id, s, s.recent);
+            return;
+        }
+        if (s.statusTimer) return;
+        s.statusTimer = setTimeout(() => {
+            s.statusTimer = null;
+            if (this.tabs.get(id) !== s || history.disposed) return;
+            if (history.parsing) return this._observeAgent(id, s, history);
+            s.statusSource = 'screen';
+            this._applyAgentStatus(id, s, screenText(history.term));
+        }, 120);
+        s.statusTimer.unref();
+    }
+
+    // Fed from the PTY stream for every tab (see index.js onData). This is the
+    // chokepoint where status transitions are detected → the natural place to
+    // emit edge-triggered manager events.
+    feed(id, data) {
+        const s = this._state(id);
+        s.lastOutputAt = Date.now();
+        s.recent = (s.recent + data).slice(-6000);
+        const tab = this.session.tabMgr?.get(id);
+        this._observeAgent(id, s, tab?.history);
         const prevPct = s.ctxPct;
         const pct = extractCtxPct(s.recent);
         if (pct != null) s.ctxPct = pct;
@@ -1820,7 +1813,6 @@ class SessionManager {
         const plain = strip(s.recent).slice(-1500);
         // Which agent is painting this tab (Claude Code vs Codex CLI). Sticky:
         // the last known agent still names the right relaunch after it exits.
-        const tab = this.session.tabMgr && this.session.tabMgr.get(id);
         if (s.agent == null && tab && tab.agent) s.agent = tab.agent;
         const kind = detectAgentKind(plain);
         // The painted guess may label the row, but it never rewrites a tab whose
@@ -2002,7 +1994,11 @@ class SessionManager {
         if (Number.isFinite(pct)) this._state(id).ctxPct = Math.min(100, Math.max(0, Math.round(pct)));
     }
 
-    forget(id) { this.tabs.delete(id); this._stuckEmitted.delete(id); }
+    forget(id) {
+        clearTimeout(this.tabs.get(id)?.statusTimer);
+        this.tabs.delete(id);
+        this._stuckEmitted.delete(id);
+    }
 
     // Stop background timers + release parked waiters when the owning session is
     // destroyed (GC'd past idle TTL). Without this the 15s _schedTimer keeps
@@ -2066,6 +2062,7 @@ class SessionManager {
                 // point in time can reopen each tab's OWN thread.
                 sessionId: (tab && tab.sessionId) || null,
                 status: s.status,
+                statusSource: s.statusTimer ? null : s.statusSource,
                 ctxPct: s.ctxPct,
                 attention: s.status === 'attention',
                 idle: s.status === 'idle' || s.status === 'done',
@@ -2084,6 +2081,7 @@ class SessionManager {
         const counts = {
             total: sessions.length,
             working: sessions.filter(x => x.status === 'working').length,
+            error: sessions.filter(x => x.status === 'error').length,
             attention: sessions.filter(x => x.attention).length,
             stuck: sessions.filter(x => x.stuck).length,
             idle: sessions.filter(x => x.idle).length,
@@ -2204,7 +2202,7 @@ function mount(app, requireAuthed, sessions) {
         res.json({
             ok: true,
             sessions: (snap.sessions || []).map(t => ({
-                id: t.id, status: t.status, ctxPct: t.ctxPct,
+                id: t.id, status: t.status, ctxPct: t.ctxPct, statusSource: t.statusSource,
                 agent: t.agent, model: t.model, effort: t.effort, lifecycle: t.lifecycle,
                 modelSource: t.modelSource, modelObservedAt: t.modelObservedAt,
                 attention: t.attention, stuck: t.stuck, limited: t.limited,

@@ -90,7 +90,7 @@ function mkMan(tabs = []) {
 }
 
 // ── classifyAgent ───────────────────────────────────────────────────────────
-test('classifyAgent: working beats everything', () => {
+test('classifyAgent: a working line takes priority over prose on that line', () => {
     assert.equal(classifyAgent('… esc to interrupt …', 'idle'), 'working');
     assert.equal(classifyAgent('Thinking… and Do you want to proceed?', 'idle'), 'working');
 });
@@ -197,6 +197,32 @@ test('feed: idle→working emits once; duplicate status does not re-emit', () =>
     const evs = man._eventsSince(0, null).events.filter((e) => e.id === 1);
     assert.equal(evs.length, 1);
     assert.equal(evs[0].kind, 'working');
+});
+test('feed: classify a parsed repaint, block queue delivery during a choice and forget pending timers', async t => {
+    const tab = mkTab(1);
+    const history = tab.history = new (require('../src/tabHistory').TabHistory)({ cols: 22, rows: 12, lines: 100 });
+    const man = mkMan([tab]);
+    t.after(() => { man.forget(1); history.dispose(); });
+    const send = data => { history.feed(data); man.feed(1, data); };
+    const state = man._state(1);
+    send('✳ Thinking… (esc to interrupt)\r\n');
+    send('› 1. Yes, proceed (y)\r\n2. No, and tell Codex what to do differently');
+    assert.equal(man.queueGate(1).why, 'busy');
+    assert.ok(await waitFor(() => state.status === 'attention'));
+    assert.equal(man.queueGate(1).why, 'attention');
+    send('\x1b[H\x1b[J■ Connection error: timed out\r\n› ');
+    assert.ok(await waitFor(() => state.status === 'error'));
+    assert.equal(man.queueGate(1).why, 'busy');
+    send('\x1b[H\x1b[J• Working (8s • esc to interrupt)\r\n› ');
+    assert.ok(await waitFor(() => state.status === 'working'));
+    send('\x1b[H\x1b[J› Type a message');
+    assert.ok(await waitFor(() => state.status === 'done'));
+    assert.deepEqual(man._eventsSince(0, null).events.map(x => x.kind), ['attention', 'error', 'working', 'done']);
+    assert.equal(man.snapshot().sessions[0].statusSource, 'screen');
+    send('\x1b[H\x1b[J❯ 1. Yes');
+    man.forget(1);
+    assert.ok(!man.tabs.has(1));
+    assert.deepEqual(tab._writes, []);
 });
 test('feed: highContext fires once on the upward crossing only', () => {
     const man = mkMan([mkTab(1)]);

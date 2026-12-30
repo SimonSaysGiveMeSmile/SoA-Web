@@ -12,7 +12,7 @@ import { QuotaAccountsView } from '/m/quotaAccountsView.js?v=usage-hover-2026110
  */
 
 import { t as tr } from '/assets/i18n.js?v=35';
-import { getSettings, saveSettings, onSettings } from '/assets/settings.js?v=multi-chat-20261228';
+import { getSettings, saveSettings, onSettings } from '/assets/settings.js?v=feedback-status-20261230';
 import { AnimatedWorldView } from '/assets/animated-world-view.js?v=world-view-animated-20260928';
 import { perfStart, perfStop, perfSnapshot, perfVerdict } from '/assets/perf.js?v=2';
 import { Dictation, isEditable } from '/m/dictation.js?v=web-20261102';

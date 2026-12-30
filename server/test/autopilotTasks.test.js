@@ -16,6 +16,19 @@ function fixture(agent) {
     pilot._agentStatus = () => 'done';
     return { pilot, manager, writes, calls };
 }
+test('scheduled messages wait while a tab is busy, asking for input, or reporting an error', () => {
+    const f = fixture('codex');
+    f.pilot.addSchedule({ tabId: 1, message: 'Review my resume', intervalMs: 10000 });
+    for (const status of ['working', 'attention', 'error']) {
+        f.pilot._agentStatus = () => status;
+        f.pilot._tick();
+    }
+    assert.deepEqual(f.calls, []);
+    assert.deepEqual(f.writes, []);
+    f.pilot._agentStatus = () => 'done';
+    f.pilot._tick();
+    assert.equal(f.calls.length, 1);
+});
 for (const agent of ['codex', 'claude']) test(`${agent} repeating tasks use the shared effort queue, once`, () => {
     const f = fixture(agent);
     const timer = f.pilot.addSchedule({ tabId: 1, message: 'Review my resume', effort: 'max', intervalMs: 10000 });

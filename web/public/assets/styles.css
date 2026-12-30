@@ -1256,6 +1256,27 @@ body.nocursor, body.nocursor * { cursor: none !important; }
 .settings-content { min-width: 0; }
 .settings-pane { display: none; }
 .settings-pane--active { display: block; }
+.soa-settings[data-settings-tab="feedback"] > .settings-status,
+.soa-settings[data-settings-tab="feedback"] > .settings-actions > .soa-modal-copy,
+.feedback-actions button[hidden] { display: none !important; }
+.feedback-heading, .feedback-actions {
+    display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+}
+.feedback-heading { justify-content: space-between; margin: 4px 0 8px; }
+.feedback-heading label { font: 600 14px var(--font-display, sans-serif); color: var(--soa-fg); }
+.feedback-count, .feedback-privacy, .feedback-status {
+    font-size: 12px; line-height: 1.5; color: var(--soa-fg); letter-spacing: normal;
+}
+.feedback-count { font-variant-numeric: tabular-nums; opacity: .75; }
+.feedback-pane textarea.profile-input {
+    display: block; box-sizing: border-box; width: 100%; min-height: 104px; height: auto;
+    resize: vertical; padding: 10px; line-height: 1.5; font-size: 14px; letter-spacing: normal;
+}
+.feedback-privacy { margin: 8px 0 14px; opacity: .85; }
+.feedback-actions .soa-modal-copy { min-height: 36px; }
+.feedback-actions .soa-modal-copy:disabled { cursor: default; opacity: .5; }
+.feedback-status:not(:empty) { margin-top: 10px; }
+.feedback-status[data-error] { color: var(--soa-warn, var(--soa-fg)); }
 /* ── Settings rows ──────────────────────────────────────────────────────
    These used to be a three-column table headed KEY / DESCRIPTION / VALUE —
    which is a config file rendered in HTML, not a settings screen. You read a
@@ -3693,6 +3714,7 @@ html[data-theme="light"] .wiz-pair-err, html[data-theme="dim"] .wiz-pair-err { c
 }
 .chat-status[data-state="working"] .chat-status-dot { background: var(--soa-accent); animation: chat-pulse 1.1s ease-in-out infinite; }
 .chat-status[data-state="input"] .chat-status-dot { background: #f1b24a; }
+.chat-status[data-state="error"] .chat-status-dot { background: var(--soa-red); }
 .chat-status[data-state="completed"] .chat-status-dot { background: var(--soa-accent); }
 @keyframes chat-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.3; } }
 

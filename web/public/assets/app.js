@@ -18,9 +18,9 @@
 
 import { Bridge, INPUT_KIND } from '/assets/bridge.js?v=19';
 import { AudioFX } from '/assets/audiofx.js?v=18';
-import { mountSidebar, setSidebarHidden } from '/assets/widgets.js?v=multi-chat-20261228';
+import { mountSidebar, setSidebarHidden } from '/assets/widgets.js?v=feedback-status-20261230';
 import { t as tr, getLang, setLang, applyStatic, LANGS } from '/assets/i18n.js?v=35';
-import { getSettings, onSettings, openSettingsModal, saveSettings, iso2ToFlagEmoji } from '/assets/settings.js?v=multi-chat-20261228';
+import { getSettings, onSettings, openSettingsModal, saveSettings, iso2ToFlagEmoji } from '/assets/settings.js?v=feedback-status-20261230';
 import { PERF, ptime, pstream, prender } from '/assets/perf.js?v=2';
 import { pickFolder } from '/assets/folderPicker.js?v=1';
 import { openNewTabChooser, paintThemeAction, wireMoreMenu } from '/assets/desktopControls.js?v=inline-web-20261220';
@@ -28,6 +28,7 @@ import { workspace } from '/assets/browserWorkspace.js?v=multi-chat-20261228';
 import { mountContextPanel } from '/assets/contextPanel.js?v=pdf-20261229';
 import { pdfAction } from '/m/pdfPreview.js?v=pdf-1';
 import { resolveTheme, xtermTheme, applyThemeAttr, onSystemThemeChange } from '/assets/theme.js?v=web-20261102';
+import { agentSignal, screenText, displayFleet } from '/m/agentDetect.js?v=status-20261230';
 import { sessionMetadata, modelBadge } from '/m/sessionMetadata.js';
 import { isIOS } from '/m/layoutPrefs.js?v=bcast-kind-20261112';
 import { bindIOSInput } from '/m/iosTerminal.js?v=ios-terminal-20261229';
@@ -1711,7 +1712,7 @@ class Shell {
         this.sidebarEl = $('#sidebar');
         this._lastStdoutCue = new Map(); // tabId → performance.now() of last stdout cue
         this._prevConnState = null;
-        this._agentStatus = new Map(); // tabId → 'working'|'done'|'attention'|'idle'
+        this._agentStatus = new Map(); // tabId → 'working'|'done'|'attention'|'error'|'idle'
         this._agentBuf = new Map();    // tabId → detector state (see _pollAgentStatus)
         this._ctxPct = new Map();      // tabId → 0-100 context usage %
         this._agentGroup = new Map();  // tabId → group name (from the manager snapshot)
@@ -2421,6 +2422,7 @@ class Shell {
                 this._ensureTab(t.id, t.title);
                 if (t.cols && t.rows) this.tabs.get(t.id).adoptGrid(t.cols, t.rows);
                 this.tabs.get(t.id).resetReplay();
+                this._resetAgentMonitor(t.id);
                 if (t.mem != null) this._tabMem.set(t.id, t.mem);
                 if (t.cwd) this._tabCwd.set(t.id, t.cwd);
             }
@@ -2474,11 +2476,6 @@ class Shell {
             // on first load — force a detection pass on all stream buffers
             // (the throttle would have skipped most tabs during replay).
             setTimeout(() => {
-                if (this._streamBuf) {
-                    for (const [tid] of this._streamBuf) {
-                        this._detectAgentFromStream(tid, '', true);
-                    }
-                }
                 this._pollAgentStatus();
                 // Authoritative seed for every tab (incl. ones never opened).
                 this._pullServerStatus();
@@ -2502,6 +2499,7 @@ class Shell {
         const rt = this.tabs.get(id);
         if (!rt) return;
         rt.resetReplay(data);
+        this._resetAgentMonitor(id);
         this._detectAgentFromStream(id, data);
         this._pollDirty.add(id);
         if (id === this.activeId) rt.flushPendingReplay();
@@ -2708,10 +2706,7 @@ class Shell {
         this.order = this.order.filter(x => x !== id);
         // Drop per-tab detector state so a reused id starts fresh and any
         // pending status transition timer doesn't fire against a dead tab.
-        const det = this._agentBuf.get(id);
-        if (det && det.pending) clearTimeout(det.pending);
-        this._agentBuf.delete(id);
-        this._agentStatus.delete(id);
+        this._resetAgentMonitor(id);
         this._agentModel.delete(id);
         this._agentKind.delete(id);
         this._agentEffort.delete(id);
@@ -3365,9 +3360,9 @@ class Shell {
     // line; otherwise the detector's activity label. Capped for the strip.
     _tabPreview(id) {
         const s = this._agentBuf && this._agentBuf.get(id);
-        if (this._agentStatus.get(id) === 'working' && s && s.statusLine) {
-            return s.statusLine.slice(0, 64);
-        }
+        const status = this._agentStatus.get(id);
+        if (status === 'working' && s?.statusLine) return s.statusLine.slice(0, 64);
+        if (status === 'attention' || status === 'error') return this._statusLabel(status);
         const line = this._lastMeaningfulLine(id);
         if (line) return line.slice(0, 64);
         if (s && s.activity) return s.activity.slice(0, 64);
@@ -3382,6 +3377,7 @@ class Shell {
         const skip = (t) =>
             !t ||
             /^[\s│┃─━╭╮╰╯┄┈·•>]+$/.test(t) ||          // box frame / bare prompt marks
+            /^(?:⏵⏵|[›❯]$|[─━]+$)/.test(t) ||
             /^\?\s+for\s+shortcuts/i.test(t) ||         // Claude Code footer hint
             /^│\s*>/.test(t);                            // Claude Code input prompt row
         const rt = this.tabs.get(id);
@@ -3632,7 +3628,7 @@ class Shell {
             const rt = this.tabs.get(id);
             if (!rt) continue;
             this._pollDirty.delete(id);
-            if (rt._opened) {
+            if (rt._opened && this._isLiveTab(id)) {
                 try {
                     const pct = this._extractCtxPct(rt);
                     if (pct !== null && pct !== this._ctxPct.get(id)) {
@@ -3694,203 +3690,110 @@ class Shell {
 
     _clampPct(n) { return Math.min(100, Math.max(0, Math.round(n))); }
 
-    // Stream-based agent detection. Runs on every TERM_DATA chunk — checks the
-    // raw bytes for Claude Code TUI signals. This is the primary detector;
-    // the buffer-based poll is a fallback for initial load / missed chunks.
-    //
-    // We keep a small sliding window of recent data per tab (last ~2KB) so we
-    // can detect multi-chunk patterns (e.g. the boxed prompt arrives across
-    // two frames). The window is reset when a state transition is confirmed.
+    _resetAgentMonitor(id) {
+        clearTimeout(this._agentBuf.get(id)?.pending);
+        clearTimeout(this._streamBuf?.get(id)?.timer);
+        clearTimeout(this._streamBuf?.get(id)?.paintTimer);
+        clearTimeout(this._statusTimers?.get(id));
+        this._statusTimers?.delete(id);
+        this._agentBuf.delete(id);
+        this._streamBuf?.delete(id);
+        this._agentStatus.delete(id);
+    }
+
+    // Only the on-screen terminal parses bytes live. A tab you previously
+    // visited may still have an open xterm frozen on an old approval dialog.
     _detectAgentFromStream(id, data, forceNow) {
         if (!this._streamBuf) this._streamBuf = new Map();
         let sb = this._streamBuf.get(id);
-        if (!sb) { sb = { recent: '', lastDetect: 0 }; this._streamBuf.set(id, sb); }
-
-        sb.recent += data;
-        if (sb.recent.length > 2048) sb.recent = sb.recent.slice(-1500);
-
-        // Throttle: at most one detection per 200ms for the tab you're looking
-        // at; back-tabs run far less often (~700ms) since their status only
-        // feeds the strip colour, and the periodic full-sweep poll backstops
-        // them. With ~18 sessions this is the bulk of the saved regex work.
+        if (!sb) {
+            sb = { recent: '', lastDetect: 0 };
+            this._streamBuf.set(id, sb);
+        }
+        if (data) {
+            sb.recent = (sb.recent + data).slice(-6000);
+            sb.lastOutput = Date.now();
+            sb.dirty = true;
+        }
+        if (!sb.dirty) return;
         const now = performance.now();
-        const minGap = (id === this.activeId) ? 200 : 700;
-        if (!forceNow && now - sb.lastDetect < minGap) return;
+        const wait = (id === this.activeId ? 200 : 700) - (now - sb.lastDetect);
+        if (!forceNow && wait > 0) {
+            // Always include the final update, even while the poll is paused.
+            if (!sb.timer) sb.timer = setTimeout(() => this._detectAgentFromStream(id, '', true), wait);
+            return;
+        }
+        clearTimeout(sb.timer);
+        sb.timer = null;
+        sb.dirty = false;
         sb.lastDetect = now;
-        // Moved below the throttle: a badge showing the effort level does not
-        // need to be re-derived from a 2 KB window on every chunk of every tab.
         this._detectEffort(id, sb.recent);
-
-        // Strip ANSI escape sequences for pattern matching
-        const clean = sb.recent.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '')
-                               .replace(/\x1b\][^\x07]*\x07/g, '')
-                               .replace(/\x1b[()][AB012]/g, '')
-                               .replace(/\x1b\x5b[0-9;]*[mGHJKfsu]/g, '');
-
-        let next = null;
-        let activity = '';
-
-        // Working signals — these appear in the stream while Claude is active
-        const workingSignals = [
-            /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/,
-            /esc to interrupt/i,
-            /\(esc\s+to\s+cancel\)/i,
-            /✳/,
-        ];
-        const workingVerbs = /\b(Thinking|Pondering|Crafting|Running|Executing|Processing|Working|Reading|Writing|Editing|Searching|Fetching|Analyzing|Planning|Compiling|Installing|Building|Testing|Formatting|Linting|Deploying|Pushing|Pulling|Generating|Updating|Checking|Scanning|Resolving|Compacting|Streaming|Connecting|Waiting|Loading|Preparing|Initializing|Starting|Applying|Committing|Merging|Rebasing|Diffing)\b[.…]/i;
-
-        // Check last 500 chars for working signals (recent activity)
-        const tail = clean.slice(-500);
-
-        // Error signals win over everything — an API/connection failure (model
-        // switch, internet drop, provider outage) must be unmistakably RED, per
-        // the status-color rule (red = stuck/broken, not merely awaiting input).
-        // Auto-clears once real output resumes and the error scrolls out.
-        const errorPatterns = [
-            /API Error\b/i,
-            /Unable to connect to API/i,
-            /\bECONNREFUSED\b/,
-            /\bConnection\s*Refused\b/i,
-            /\bConnection error\b/i,
-            /\bfetch failed\b/i,
-            /\boverloaded_error\b/i,
-        ];
-        if (errorPatterns.some(p => p.test(tail))) {
-            next = 'error';
-            activity = 'API error';
+        if (this.tabs.get(id)?._opened && this._isLiveTab(id)) {
+            // xterm.write is asynchronous. Read a settled frame even when the
+            // page is hidden or the bulk status poll is paused during input.
+            if (!sb.paintTimer) sb.paintTimer = setTimeout(() => {
+                sb.paintTimer = null;
+                if (this._isLiveTab(id)) this._pollAgentStatusForTab(id);
+                else this._observeAgent(id, sb.recent);
+            }, 90);
+            return;
         }
+        this._observeAgent(id, sb.recent);
+    }
 
-        if (!next && workingSignals.some(p => p.test(tail))) {
-            next = 'working';
-            const vm = tail.match(workingVerbs);
-            activity = vm ? vm[1] + '...' : 'Working...';
-        } else if (!next && workingVerbs.test(tail)) {
-            next = 'working';
-            const vm = tail.match(workingVerbs);
-            activity = vm ? vm[1] + '...' : 'Working...';
-        }
-
-        // Attention signals — permission prompts, interactive questions
-        if (!next) {
-            // Attention = the agent genuinely needs a decision: an explicit
-            // choice/permission prompt. Deliberately NARROW — idle input-box
-            // placeholders ("Try …", "Type something", "Chat about this") and
-            // prose that merely mentions approve/confirm are NOT attention; they
-            // fall through to done/idle. (Old over-broad /\bApprove\b/, the
-            // placeholder strings, and /press .* to confirm/ caused false reds.)
-            const attentionPatterns = [
-                /❯\s*(?:Yes|No|Allow once|Allow always|Deny|Accept|Reject)\b/i,
-                /❯\s*\d+\.\s*(?:Yes|No|Allow|Deny|Accept|Reject)/i,
-                /─{10,}[\s\S]{0,200}☐/,
-                /☐\s+\S+[\s\S]{0,300}❯\s+\d+\./,
-                /Do you want to (?:proceed|continue|make this change|accept|create|run|overwrite|delete)/i,
-                /\(y\/n\)/i,
-                /\[Y\/n\]/i,
-                /\(Y\)es\s*\/\s*\(N\)o/i,
-                /Allow\s+(?:Read|Write|Edit|Bash|Execute|NotebookEdit|WebFetch|WebSearch|Agent|LSP|Monitor)\b/i,
-                /\bPermission\s+(?:required|needed)\b/i,
-                // Codex CLI approval modal ("No, and tell Codex what to do differently").
-                /tell Codex what to do/i,
-                /Would you like to (?:run|approve|allow)\b/i,
-            ];
-            if (attentionPatterns.some(p => p.test(tail))) {
-                next = 'attention';
-                activity = 'Needs input';
-            }
-        }
-
-        // Done signals — a Claude agent finished its turn and is idle at its
-        // input box, waiting for YOU (orange). Covers the legacy boxed prompt AND
-        // modern Claude Code, whose footer ("bypass permissions on" / "shift+tab
-        // to cycle" / mode line) is rendered with cursor-positioning codes that
-        // the ANSI strip collapses to NO spaces ("bypasspermissionson") — so we
-        // match whitespace-flexibly (\s*). Without this, a finished agent misses
-        // every done signal, the bare ❯ matches the shell-prompt rule below, and
-        // it wrongly reads as a plain idle shell (BLUE instead of orange).
-        if (!next) {
-            const donePatterns = [
-                /╭─+╮/,
-                /│\s*>\s*│/,
-                /╰─+╯/,
-                /│\s*>\s*$/m,
-                /bypass\s*permissions\s*on/i,
-                /accept\s*edits\s*on/i,
-                /plan\s*mode\s*on/i,
-                /shift\s*\+?\s*tab\s*to\s*cycle/i,
-                /⏵⏵/,
-                // Codex CLI idle: "› " composer prompt + "<model> <reasoning> · <cwd>" status line.
-                /(?:^|\n)\s*›\s/m,
-                /\b(?:gpt-[\w.-]+|o[134](?:-[\w-]+)?|codex[\w.-]*)\s+(?:minimal|low|medium|high|xhigh)\s*·/i,
-            ];
-            if (donePatterns.some(p => p.test(tail))) {
-                next = 'done';
-                activity = 'Awaiting next prompt';
-            }
-        }
-
-        // Shell prompt detection — transition to idle when we see a prompt
-        if (!next) {
-            const shellPrompt = /(?:^|\n)[^\n]{0,80}?(?:[➜❯▶►»](?:\s|$)|[a-zA-Z0-9._-]+@[a-zA-Z0-9._-]+[^\n]*[\$#%]\s*$)/m;
-            const lastLines = tail.slice(-200);
-            if (shellPrompt.test(lastLines)) {
-                const current = this._agentStatus.get(id);
-                if (current && current !== 'idle') {
-                    next = 'idle';
-                    activity = '';
-                }
-            }
-        }
-
-        if (!next) return;
-
-        // Debug logging
-        if (id === this.activeId && window.__SOA_DEBUG_AGENT) {
-            console.log(`[stream-detect] tab=${id} next=${next} activity="${activity}" tail=`, JSON.stringify(tail.slice(-200)));
-        }
-
-        // Apply the detected status
-        const current = this._agentStatus.get(id) || 'idle';
-        if (next === current) return;
-
-        // Update activity info
+    _observeAgent(id, text) {
+        const signal = agentSignal(text);
         let s = this._agentBuf.get(id);
         if (!s) {
-            s = { buf: '', status: 'idle', pending: null, pendingStatus: null, lastChange: 0, activity: '', lastLine: '', statusLine: '', actionLine: '' };
+            s = { lastChange: 0 };
             this._agentBuf.set(id, s);
         }
-        if (activity) s.activity = activity;
+        const next = signal?.status;
+        if (s.pendingStatus && s.pendingStatus !== next) {
+            clearTimeout(s.pending);
+            s.pending = s.pendingStatus = null;
+        }
+        if (!next) return;
+        s.hasSignal = true;
+        const action = next === 'working' && text.split('\n').reverse().find(l => /^\s*⏺\s+/.test(l));
+        s.actionLine = action ? action.replace(/^\s*⏺\s+/, '').slice(0, 80) : '';
+        s.statusLine = next === 'working' ? signal.line.slice(0, 80) : '';
+        s.activity = this._statusLabel(next);
+        if (!this._agentStatus.has(id)) return this._setStatus(id, next);
+        if (this._agentStatus.get(id) === next || s.pendingStatus === next) return;
 
-        // Working and attention are urgent — apply with minimal delay
-        // Done needs a short debounce to avoid flicker from partial renders
-        const delay = (next === 'working' || next === 'attention' || next === 'error') ? 50 : 300;
-
-        if (s.pendingStatus === next) return;
-        if (s.pending) clearTimeout(s.pending);
         s.pendingStatus = next;
+        const delay = next === 'done' || next === 'idle' ? 350 : 80;
         s.pending = setTimeout(() => {
-            s.pending = null;
-            s.pendingStatus = null;
+            s.pending = s.pendingStatus = null;
+            if (this._agentBuf.get(id) !== s) return;
+            // A new paint may have arrived inside the debounce window.
+            const rt = this.tabs.get(id);
+            if (!rt) return;
+            if (rt._opened && this._isLiveTab(id)) {
+                if (agentSignal(screenText(rt.term))?.status !== next) return;
+            } else {
+                const sb = this._streamBuf?.get(id);
+                if (sb?.dirty && agentSignal(sb.recent)?.status !== next) {
+                    this._detectAgentFromStream(id, '', true);
+                    return;
+                }
+            }
             this._setStatus(id, next);
-            // Reset stream buffer on confirmed transition to avoid re-detecting
-            // stale patterns
-            sb.recent = '';
         }, delay);
     }
 
-    // Read the last N visible lines from the terminal buffer to detect agent
-    // state. This is a fallback/confirmation for the stream-based detector —
-    // it catches states on initial load and corrects drift.
-    _pollAgentStatus() {
-        for (const [id, rt] of this.tabs) {
-            if (rt._opened) {
-                this._pollAgentStatusForTab(id);
-            } else {
-                // For tabs without an open xterm (tiles mode), re-run stream
-                // detection on the accumulated buffer as a fallback.
-                this._detectAgentFromStream(id, '', true);
-            }
-        }
+    _pollAgentStatusForTab(id) {
+        const rt = this.tabs.get(id);
+        if (!rt) return;
+        if (rt._opened && this._isLiveTab(id)) this._observeAgent(id, screenText(rt.term));
+        else this._detectAgentFromStream(id, '', true);
     }
+
+    _pollAgentStatus() {
+        for (const id of this.tabs.keys()) this._pollAgentStatusForTab(id);
+    }
+
 
     // Pull the server supervisor's view — status + ctx% for EVERY tab, derived
     // from each PTY stream server-side — and apply it locally. This is what
@@ -3908,14 +3811,16 @@ class Shell {
     // daemon that was merely restarting) picks it straight back up.
     async _pullServerStatus() {
         if (this._statusBackoffUntil && Date.now() < this._statusBackoffUntil) return;
+        const requestedAt = Date.now();
         let j;
         try {
             // The free per-tab reading first; /api/manager only as the fallback
             // for a daemon that predates it. Every field this function reads is
             // in both payloads, so which one answered does not matter here.
-            const url = this._statusUrl || '/api/fleet/status';
-            const r = await fetch(url, { credentials: 'same-origin', cache: 'no-store' });
-            if (r.status === 404 && url !== '/api/manager') {
+            const path = this._statusUrl || '/api/fleet/status';
+            const url = apiUrl(this.backend || location.origin, CFG._resolvedToken, path);
+            const r = await fetch(url, { ...FETCH_INIT, cache: 'no-store', redirect: 'error' });
+            if (r.status === 404 && path !== '/api/manager') {
                 this._statusUrl = '/api/manager';
                 return;   // the 4s tick retries immediately against the old route
             }
@@ -3954,8 +3859,20 @@ class Shell {
             }
             // Live terminal parsing owns the active tab's activity state, but
             // provider/model changes still apply to that tab immediately.
-            if (id === this.activeId && rt._opened && this.viewMode !== 'tiles') continue;
-            if (sess.status) this._setStatus(id, sess.status);
+            if (rt._opened && this._isLiveTab(id)) continue;
+            // A legacy daemon sees raw escape sequences. It can seed a tab,
+            // but must not undo a locally observed decision or error every 4s.
+            const s = this._agentBuf.get(id);
+            const sb = this._streamBuf?.get(id);
+            const currentScreen = sess.statusSource === 'screen' && !(sb?.lastOutput > requestedAt - 300);
+            if (sess.status && !s?.pending && (currentScreen || !s?.hasSignal)) {
+                if (currentScreen && sb) sb.dirty = false;
+                if (s && this._agentStatus.get(id) !== sess.status) {
+                    s.statusLine = s.actionLine = '';
+                    s.activity = this._statusLabel(sess.status);
+                }
+                this._setStatus(id, sess.status);
+            }
             if (sess.ctxPct != null && sess.ctxPct !== this._ctxPct.get(id)) {
                 this._ctxPct.set(id, sess.ctxPct);
                 this._updateCtxBar(id, sess.ctxPct);
@@ -3979,197 +3896,6 @@ class Shell {
             try { Notification.requestPermission().catch(() => {}); } catch (_) {}
         };
         document.addEventListener('pointerdown', ask, { once: true });
-    }
-
-    _getDetector() {
-        return this._detector || (this._detector = {
-            working: [
-                /esc to interrupt/i,
-                /\(esc\s+to\s+cancel\)/i,
-                /⠋|⠙|⠹|⠸|⠼|⠴|⠦|⠧|⠇|⠏/,
-                /✳\s*\S/,
-                /\b(?:Thinking|Pondering|Crafting|Running|Executing|Processing|Working|Reading|Writing|Editing|Searching|Fetching|Analyzing|Wrangling|Brewing|Planning|Compiling|Installing|Building|Testing|Formatting|Linting|Deploying|Pushing|Pulling|Cloning|Downloading|Uploading|Generating|Updating|Checking|Scanning|Indexing|Resolving|Compacting|Streaming|Connecting|Waiting|Loading|Preparing|Initializing|Starting|Applying|Committing|Merging|Rebasing|Diffing)\b[.…]/i,
-                /\b(?:Thinking|Pondering|Crafting|Running|Executing|Processing|Working|Reading|Writing|Editing|Searching|Fetching|Analyzing|Wrangling|Brewing|Planning|Compiling|Installing|Building|Testing|Formatting|Linting|Deploying|Pushing|Pulling|Cloning|Downloading|Uploading|Generating|Updating|Checking|Scanning|Indexing|Resolving|Compacting|Streaming|Connecting|Waiting|Loading|Preparing|Initializing|Starting|Applying|Committing|Merging|Rebasing|Diffing)\b.*[…⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/i,
-            ],
-            error: [
-                /API Error\b/i,
-                /Unable to connect to API/i,
-                /\bECONNREFUSED\b/,
-                /\bConnection\s*Refused\b/i,
-                /\bConnection error\b/i,
-                /\bfetch failed\b/i,
-                /\boverloaded_error\b/i,
-            ],
-            // done = finished, waiting for the user (orange). Legacy boxed prompt
-            // + modern Claude Code footer, matched whitespace-flexibly so the
-            // cursor-positioned (space-collapsed) status line still registers —
-            // else a waiting agent falls through to the idle shell-prompt rule
-            // and shows BLUE. Keep in sync with the stream detector above.
-            done: [
-                /╭─+╮[\s\S]*│\s*>/,
-                /╰─+╯/,
-                /│\s*>\s*│/,
-                /│\s*>\s*$/m,
-                /bypass\s*permissions\s*on/i,
-                /accept\s*edits\s*on/i,
-                /plan\s*mode\s*on/i,
-                /shift\s*\+?\s*tab\s*to\s*cycle/i,
-                /⏵⏵/,
-                // Codex CLI idle: "› " composer prompt + "<model> <reasoning> · <cwd>" status line.
-                /(?:^|\n)\s*›\s/m,
-                /\b(?:gpt-[\w.-]+|o[134](?:-[\w-]+)?|codex[\w.-]*)\s+(?:minimal|low|medium|high|xhigh)\s*·/i,
-            ],
-            // See the stream detector above: attention is narrow — only genuine
-            // choice/permission prompts. Idle placeholders and prose that just
-            // mentions approve/confirm must NOT trigger a red status.
-            attention: [
-                /❯\s+(?:Yes|No|Allow once|Allow always|Deny|Accept|Reject)\b/i,
-                /❯\s*\d+\.\s*(?:Yes|No|Allow|Deny|Accept|Reject)/i,
-                /─{10,}[\s\S]{0,200}☐/,
-                /☐\s+\S+[\s\S]{0,300}❯\s+\d+\./,
-                /Do you want to (?:proceed|continue|make this change|accept|create|run|overwrite|delete)/i,
-                /\(y\/n\)/i,
-                /\[Y\/n\]/i,
-                /\(Y\)es\s*\/\s*\(N\)o/i,
-                /Allow\s+(?:Read|Write|Edit|Bash|Execute|NotebookEdit|WebFetch|WebSearch|Agent|LSP|Monitor)\b/i,
-                /\bPermission\s+(?:required|needed)\b/i,
-                // Codex CLI approval modal ("No, and tell Codex what to do differently").
-                /tell Codex what to do/i,
-                /Would you like to (?:run|approve|allow)\b/i,
-            ],
-            shellPrompt: /(?:^|\n)[^\n]{0,80}?(?:[➜❯▶►»](?:\s|$)|[a-zA-Z0-9._-]+@[a-zA-Z0-9._-]+[^\n]*[\$#%]\s*$)/m,
-        });
-    }
-
-    _pollAgentStatusForTab(id) {
-        const DET = this._getDetector();
-        const rt = this.tabs.get(id);
-        if (!rt || !rt._opened) return;
-        // If the stream detector recently fired for this tab, skip the buffer
-        // poll to avoid conflicting state transitions.
-        if (this._streamBuf) {
-            const sb = this._streamBuf.get(id);
-            if (sb && performance.now() - sb.lastDetect < 600) return;
-        }
-        try {
-            const buf = rt.term.buffer.active;
-            const totalRows = rt.term.rows;
-            const startRow = buf.baseY + Math.max(0, totalRows - 20);
-            const endRow = buf.baseY + totalRows;
-            let visible = '';
-            for (let r = startRow; r < endRow; r++) {
-                const line = buf.getLine(r);
-                if (line) visible += line.translateToString(true) + '\n';
-            }
-            if (!visible.trim()) return;
-
-            // Debug: log buffer content for active tab (open DevTools console)
-            if (id === this.activeId && window.__SOA_DEBUG_AGENT) {
-                console.log(`[agent-detect] tab=${id} visible=`, JSON.stringify(visible.split('\n').map((l,i) => `${i}: ${l}`)));
-            }
-
-            // Bottom lines for attention/done detection — AskUser UI can be
-            // 15+ lines tall, so use a wider window for attention checks.
-            const visibleLines = visible.split('\n');
-            const bottomLines = visibleLines.slice(-7).join('\n');
-            const bottomWide = visibleLines.slice(-20).join('\n');
-
-            let next;
-            let activity = '';
-            // Priority: error > working > attention > done > idle. An API/
-            // connection failure must surface as RED even while idle (the error
-            // sits on screen with no new output to drive the stream detector).
-            if (DET.error.some(p => p.test(bottomWide))) {
-                next = 'error';
-                activity = 'API error';
-            } else if (DET.working.some(p => p.test(visible))) {
-                next = 'working';
-                const vm = visible.match(/\b(Thinking|Pondering|Crafting|Running|Executing|Processing|Working|Reading|Writing|Editing|Searching|Fetching|Analyzing|Wrangling|Brewing|Planning|Compiling|Installing|Building|Testing|Formatting|Linting|Deploying|Pushing|Pulling|Cloning|Downloading|Uploading|Generating|Updating|Checking|Scanning|Indexing|Resolving|Compacting|Streaming|Connecting|Waiting|Loading|Preparing|Initializing|Starting|Applying|Committing|Merging|Rebasing|Diffing)\b/i);
-                activity = vm ? vm[1] + '...' : 'Working...';
-            } else if (DET.attention.some(p => p.test(bottomWide))) {
-                next = 'attention';
-                activity = 'Needs input';
-                for (const p of DET.attention) {
-                    const m = bottomWide.match(p);
-                    if (m) { activity = m[0].trim().slice(0, 40); break; }
-                }
-            } else if (DET.done.some(p => p.test(bottomLines))) {
-                next = 'done';
-                activity = 'Awaiting next prompt';
-            } else if (DET.shellPrompt.test(bottomLines)) {
-                next = 'idle';
-                activity = '';
-            } else {
-                next = null;
-            }
-
-            // Extract last meaningful line for tile summary
-            const lines = visible.split('\n').filter(l => l.trim() && !/^[\s─╰╭│]*$/.test(l));
-            const lastLine = lines.length ? lines[lines.length - 1].trim().slice(0, 80) : '';
-
-            // Extract Claude Code status line (e.g. "Thinking… (16s · ↑ 133 tokens)" or "✳ Compacting conversation…")
-            const statusLineMatch = visible.match(/✳\s*[^\n]{3,60}/) ||
-                visible.match(/\b(?:Thinking|Pondering|Crafting|Running|Executing|Processing|Working|Reading|Writing|Editing|Searching|Fetching|Analyzing|Wrangling|Brewing|Planning|Compiling|Installing|Building|Testing|Formatting|Linting|Deploying|Pushing|Pulling|Cloning|Downloading|Uploading|Generating|Updating|Checking|Scanning|Indexing|Resolving|Compacting|Streaming|Connecting|Waiting|Loading|Preparing|Initializing|Starting|Applying|Committing|Merging|Rebasing|Diffing)\b[.…]*(?:\s*\([^)]*\))?[^\n]*/i);
-            const statusLine = statusLineMatch ? statusLineMatch[0].trim().slice(0, 80) : '';
-
-            // Extract current action line (starts with ⏺)
-            const actionMatch = visible.match(/⏺\s+(.+)/);
-            const actionLine = actionMatch ? actionMatch[1].trim().slice(0, 80) : '';
-
-            let s = this._agentBuf.get(id);
-            if (!s) {
-                s = { buf: '', status: 'idle', pending: null, pendingStatus: null, lastChange: 0, activity: '', lastLine: '', statusLine: '', actionLine: '' };
-                this._agentBuf.set(id, s);
-            }
-            s.lastLine = lastLine;
-            if (statusLine) s.statusLine = statusLine;
-            if (actionLine) s.actionLine = actionLine;
-            // Clear stale action/status when idle or done
-            if (next === 'idle' || next === 'done') { s.statusLine = ''; s.actionLine = ''; }
-            // Update activity: use detected label, or fall back to last line as context
-            if (activity) {
-                s.activity = activity;
-            } else if (next === 'idle' && lastLine) {
-                s.activity = lastLine.slice(0, 50);
-            }
-
-            // Debug: log detected state and matching pattern
-            if (id === this.activeId && window.__SOA_DEBUG_AGENT) {
-                const current = this._agentStatus.get(id) || '(none)';
-                console.log(`[agent-detect] tab=${id} current=${current} next=${next} activity="${activity}"`);
-                if (next === 'working') {
-                    const matched = DET.working.find(p => p.test(visible));
-                    console.log(`[agent-detect]   matched working: ${matched}`);
-                }
-            }
-
-            if (next == null) return;
-            const current = this._agentStatus.get(id) || 'idle';
-            // On first detection (no prior status set), apply immediately
-            if (!this._agentStatus.has(id)) {
-                this._setStatus(id, next);
-                return;
-            }
-            if (next === current) {
-                if (s.pending) { clearTimeout(s.pending); s.pending = null; s.pendingStatus = null; }
-                return;
-            }
-
-            // Debounce: attention is urgent, working is quick, done/idle wait
-            const delay = next === 'error'     ? 100
-                        : next === 'attention' ? 100
-                        : next === 'working'   ? 100
-                        : 400;
-
-            if (s.pendingStatus === next) return;
-            if (s.pending) clearTimeout(s.pending);
-            s.pendingStatus = next;
-            s.pending = setTimeout(() => {
-                s.pending = null;
-                s.pendingStatus = null;
-                this._setStatus(id, next);
-            }, delay);
-        } catch (_) {}
     }
 
     // Browser-style tab drag and drop.
@@ -4505,6 +4231,7 @@ class Shell {
         const prev = this._agentStatus.get(id);
         if (prev === status) return;
         this._agentStatus.set(id, status);
+        if (id === this.activeId && this.viewMode === 'chat') this._renderChatStatus();
         // Audible cue when an agent FINISHES a turn (working → done). Gated on the
         // agentDoneSound setting and on prev === 'working' so loading a fleet of
         // already-done tabs (prev === undefined) stays silent — no chime storm.
@@ -6085,12 +5812,14 @@ class Shell {
         const s = ((this._manager && this._manager.sessions) || []).find(x => x.id === this.activeId);
         const textEl = this._chatStatusEl.querySelector('.chat-status-text');
         let state = '', label = 'ready';
-        if (s) {
-            if (s.status === 'working')        { state = 'working';   label = 'working'; }
-            else if (s.status === 'attention') { state = 'input';     label = 'awaiting your input'; }
-            else if (s.status === 'done')      { state = 'completed'; label = 'done'; }
+        const live = this._agentStatus.get(this.activeId) || s?.status;
+        if (live) {
+            if (live === 'working')        { state = 'working';   label = 'working'; }
+            else if (live === 'error') { state = 'error'; label = 'API error'; }
+            else if (live === 'attention') { state = 'input';     label = 'awaiting your input'; }
+            else if (live === 'done')      { state = 'completed'; label = 'done'; }
             else                               { state = '';          label = 'idle'; }
-            if (s.ctxPct != null) label += ' · ctx ' + s.ctxPct + '%';
+            if (s?.ctxPct != null) label += ' · ctx ' + s.ctxPct + '%';
         }
         if (state) this._chatStatusEl.setAttribute('data-state', state);
         else this._chatStatusEl.removeAttribute('data-state');
@@ -7057,7 +6786,7 @@ class Shell {
     }
 
     _renderManagerHead() {
-        const d = this._manager;
+        const d = displayFleet(this._manager, this._agentStatus);
         if (!d || !d.counts || !d.counts.total) {
             this._mgrvHeadEl.replaceChildren(el('div', { class: 'mgrv-empty',
                 text: 'No fleet yet — the supervisor reports sessions here as they open.' }));
@@ -7074,6 +6803,7 @@ class Shell {
         };
         chip('working',    c.working,     'fleet-working');
         chip('need input', c.attention,   'fleet-attention');
+        chip('API error',  c.error,       'fleet-stuck');
         chip('stuck',      c.stuck,       'fleet-stuck');
         chip('idle',       c.idle,        'fleet-idle');
         chip('high ctx',   c.highContext, 'fleet-ctx');
@@ -7393,7 +7123,7 @@ class Shell {
     }
 
     _renderManagerSessions() {
-        const sessions = (this._manager && this._manager.sessions) || [];
+        const sessions = displayFleet(this._manager, this._agentStatus)?.sessions || [];
         if (!sessions.length) {
             this._mgrvSessionsEl.replaceChildren(el('div', { class: 'mgrv-empty', text: 'No sessions yet.' }));
             return;
@@ -7406,15 +7136,17 @@ class Shell {
         };
         const hhmm = (ms) => { const t = new Date(ms); return t.getHours() + ':' + String(t.getMinutes()).padStart(2, '0'); };
         const statusLabel = (s) => ({
-            working: 'Working…', attention: 'Needs input', done: 'Awaiting next prompt', idle: 'Idle',
+            working: 'Working…', attention: 'Needs input', error: 'API error', done: 'Awaiting next prompt', idle: 'Idle',
         })[s] || 'Shell ready';
         const mgrId = this._managerTabId();
         this._mgrvPreEls = new Map();
         const tile = (s) => {
+            const status = s.status || 'idle';
             const flags = [];
             if (s.id === mgrId) flags.push(el('span', { class: 'mgrv-fl mgrv-fl-mgr', text: '◉ MGR' }));
             if (s.stuck) flags.push(el('span', { class: 'mgrv-fl mgrv-fl-stuck', text: 'STUCK' }));
-            if (s.attention) flags.push(el('span', { class: 'mgrv-fl mgrv-fl-attn', text: 'NEEDS YOU' }));
+            if (status === 'error') flags.push(el('span', { class: 'mgrv-fl mgrv-fl-stuck', text: 'API ERROR' }));
+            if (status === 'attention') flags.push(el('span', { class: 'mgrv-fl mgrv-fl-attn', text: 'NEEDS YOU' }));
             if (s.highContext) flags.push(el('span', { class: 'mgrv-fl mgrv-fl-ctx', text: 'HIGH CTX' }));
             if (s.limited) {
                 const when = s.resumeAt ? `resume ${hhmm(s.resumeAt)}` : (s.limitResetAt ? `resets ${hhmm(s.limitResetAt)}` : 'limited');
@@ -7423,12 +7155,11 @@ class Shell {
             // Dashboard tile: rich local data (status/activity/live preview) when
             // this client has the buffer, else the manager snapshot + the daemon's
             // scrollback tail (async, see _mgrvFillTails) so tiles are never blank.
-            const status = this._agentStatus.get(s.id) || s.status || 'idle';
             const pct = (this._ctxPct.get(s.id) != null ? this._ctxPct.get(s.id) : s.ctxPct) || 0;
             const buf = this._agentBuf.get(s.id);
-            const fallback = (s.status === 'idle' || s.status === 'done') && s.idleMs != null
-                ? `${statusLabel(s.status)} · ${ago(s.idleMs)}`
-                : statusLabel(s.status);
+            const fallback = (status === 'idle' || status === 'done') && s.idleMs != null
+                ? `${statusLabel(status)} · ${ago(s.idleMs)}`
+                : statusLabel(status);
             const activity = (buf && buf.activity) || fallback;
             const statusLine = (buf && buf.statusLine) || '';
             const actionLine = (buf && buf.actionLine) || '';
@@ -7453,7 +7184,7 @@ class Shell {
             const act = (label, fn, title) => el('button', {
                 class: 'mgrv-act', type: 'button', text: label, title: title || '',
                 onclick: (e) => { e.stopPropagation(); fn(); } });
-            return el('div', { class: 'tile mgrv-tile', 'data-agent': this._displayAgent(s.id, status), 'data-status': s.status || 'idle' }, [
+            return el('div', { class: 'tile mgrv-tile', 'data-agent': this._displayAgent(s.id, status), 'data-status': status }, [
                 pie, pctEl,
                 el('div', { class: 'tile-head', onclick: () => this._openFromManager(s.id) }, [
                     icon,
@@ -7484,8 +7215,8 @@ class Shell {
         // what's parked. Severity-ordered inside NEEDS YOU.
         const needs = [], working = [], resting = [];
         for (const s of sessions) {
-            const live = this._agentStatus.get(s.id) || s.status;
-            if (s.attention || s.stuck || s.limited || s.highContext || live === 'attention' || live === 'error') needs.push(s);
+            const live = s.status;
+            if (s.stuck || s.limited || s.highContext || live === 'attention' || live === 'error') needs.push(s);
             else if (live === 'working') working.push(s);
             else resting.push(s);
         }
@@ -7821,7 +7552,7 @@ class Shell {
         const persistSel = () => { try { localStorage.setItem('soa_bcast_selection', JSON.stringify([...selected])); } catch (_) {} };
 
         // ---- target selector: one checkbox row per tab --------------------
-        const STATUS_LABELS = { working: 'Working', attention: 'Needs input', done: 'Done', idle: 'Idle' };
+        const STATUS_LABELS = { working: 'Working', attention: 'Needs input', error: 'API error', done: 'Done', idle: 'Idle' };
         const KIND_LABELS = { claude: 'Claude', codex: 'Codex' };
         const rows = ids.map((id) => {
             const rt = this.tabs.get(id);
@@ -8383,7 +8114,7 @@ class Shell {
 
     _renderFleetBar() {
         if (!this._tilesGridEl) return;
-        const d = this._manager;
+        const d = displayFleet(this._manager, this._agentStatus);
         if (!d || !d.counts || !d.counts.total) {
             if (this._fleetBarEl) { this._fleetBarEl.remove(); this._fleetBarEl = null; }
             return;
@@ -8403,6 +8134,7 @@ class Shell {
         };
         chip('working',    c.working,     'fleet-working');
         chip('need input', c.attention,   'fleet-attention');
+        chip('API error',  c.error,       'fleet-stuck');
         chip('stuck',      c.stuck,       'fleet-stuck');
         chip('idle',       c.idle,        'fleet-idle');
         chip('high ctx',   c.highContext, 'fleet-ctx');
@@ -8763,7 +8495,7 @@ async function _doBoot() {
     // naming only the top-level file. Without the guard that error killed
     // boot dead with no retry and no way to pair a backend.
     try {
-        await import('/assets/app-wc.js?v=multi-chat-20261228');
+        await import('/assets/app-wc.js?v=feedback-status-20261230');
     } catch (err) {
         console.error('[soa-web] sandbox module graph failed to load', err);
         // Name the actual failing resource(s) — the error string won't.
@@ -9074,7 +8806,7 @@ function renderMobileWelcome() {
         const v = document.querySelector('.mwel'); if (v) v.remove();
         if (boot) boot.classList.remove('hidden');
         const bs = $('#boot-status'); if (bs) bs.textContent = tr('boot.opening');
-        import('/assets/app-wc.js?v=multi-chat-20261228').catch((err) => renderSandboxFailure(err));
+        import('/assets/app-wc.js?v=feedback-status-20261230').catch((err) => renderSandboxFailure(err));
     });
 
     // Language switcher — flips the page and re-renders the welcome in place.
