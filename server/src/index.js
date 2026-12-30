@@ -1183,7 +1183,7 @@ function onWsConnect(ws, session, req) {
         }, 3000);
         if (session._managerInterval.unref) session._managerInterval.unref();
 
-        autoPilot.instance.attach(session.tabMgr, (tabId) => session._agentStatus && session._agentStatus.get(tabId) || 'idle');
+        autoPilot.instance.attach(session.tabMgr, tabId => sessionManager.ensure(session).tabs.get(tabId)?.status || 'idle');
     }
 
     restoreSavedTabsIntoSession(session);

@@ -26,7 +26,12 @@ function harness(mode = 'tabs') {
         close() { this.closed = true; }
     }
     const context = vm.createContext({
-        console, Map, Set, Notification,
+        console, Map, Set, Notification, performance,
+        ...require('../../web/public/m/agentSignals'),
+        location: { origin: 'https://www.s0a.app' },
+        CFG: { _resolvedToken: 'fixture' },
+        FETCH_INIT: { credentials: 'include' },
+        apiUrl: (backend, token, path) => backend + path + '?t=' + token,
         window: { focus() {} },
         document: { getElementById: id => elements.get(id), body: { appendChild: node => elements.set(node.attrs.id, node) } },
         el: (tag, attrs, children) => new Element(tag, attrs, children),
@@ -44,6 +49,8 @@ function harness(mode = 'tabs') {
     Object.assign(shell, {
         tabs: new Map([[1, runtime(1)], [2, runtime(2)]]), activeId: 1, viewMode: mode,
         _agentModel: new Map(), _agentKind: new Map(), _agentEffort: new Map(),
+        _agentBuf: new Map(), _agentStatus: new Map(), _ctxPct: new Map(),
+        _isLiveTab(id) { return id === this.activeId; },
         _pollDirty: new Set(), _previewVisible: new Map(),
         bridge: { input: (kind, body) => sent.push({ kind, ...body }) },
         audio: { play() {} }, _chatTitleFor: id => 'Tab ' + id,
@@ -136,4 +143,31 @@ test('HTTP status refresh updates the active tab model without overriding live a
     assert.equal(shell._agentEffort.get(1), 'high');
     assert.equal(shell.tabs.get(1).agent, 'codex', 'provider metadata also recovers terminal input modes');
     assert.equal(statuses.length, 0, 'the active terminal still owns its live activity state');
+});
+
+test('a hidden tab ignores its frozen screen and stale supervisor reads, including an obsolete timer', async () => {
+    const { shell, context } = harness();
+    const scheduled = new Set();
+    context.setTimeout = fn => { scheduled.add(fn); return fn; };
+    context.clearTimeout = fn => scheduled.delete(fn);
+    shell._setStatus = (id, status) => shell._agentStatus.set(id, status);
+    shell.backend = 'https://fixture.invalid';
+    const fetched = [];
+    context.fetch = async url => {
+        fetched.push(url);
+        return { ok: true, json: async () => ({ sessions: [{ id: 2, status: 'attention' }] }) };
+    };
+    shell._detectAgentFromStream(2, '✳ Working…', true);
+    shell._detectAgentFromStream(2, '\x1b[2J› 1. Yes, proceed (y)', true);
+    assert.equal(scheduled.size, 1);
+    shell._detectAgentFromStream(2, '\x1b[2J✳ Thinking…', true);
+    assert.equal(scheduled.size, 0, 'resumed work cancels the pending approval alert');
+    shell._pollAgentStatusForTab(2);
+    await shell._pullServerStatus();
+    assert.deepEqual(fetched, ['https://fixture.invalid/api/fleet/status?t=fixture']);
+    assert.equal(shell._agentStatus.get(2), 'working');
+    shell._detectAgentFromStream(2, '\x1b[2JAPI Error: 503', true);
+    shell._resetAgentMonitor(2);
+    assert.equal(scheduled.size, 0);
+    assert.equal(shell._streamBuf.has(2), false);
 });

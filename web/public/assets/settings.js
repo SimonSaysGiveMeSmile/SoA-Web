@@ -1008,7 +1008,7 @@ function collectFromDOM(prev) {
 
 // PERMISSIONS: the sidebar's permissions panel, mounted on first open of the
 // tab. Same module URL as app.js imports, so it shares the live instance.
-const WIDGETS_URL = '/assets/widgets.js?v=multi-chat-20261228';
+const WIDGETS_URL = '/assets/widgets.js?v=feedback-status-20261230';
 function buildPermissionsPane(close, onDispose) {
     const pane = el('div', { class: 'settings-perms' });
     const hint = el('p', { class: 'settings-hint', text: tr('widget.permissions.help') });
@@ -1019,6 +1019,105 @@ function buildPermissionsPane(close, onDispose) {
         pane._mounted = true;
         import(WIDGETS_URL).then(m => onDispose(m.mountPermissionsPane(host, { close })))
             .catch(() => { host.textContent = 'Permissions could not load. Reload and try again.'; });
+    };
+    return pane;
+}
+
+// Feedback belongs to the hosted app. The paired backend's _apiFetch attaches
+// a session token and can point at a user's own computer.
+function buildFeedbackPane() {
+    const endpoint = 'https://www.s0a.app/api/feedback';
+    const options = { credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'error', cache: 'no-store' };
+    const field = el('textarea', {
+        class: 'profile-input', id: 'feedback-message', maxlength: 2000, rows: 6,
+        autocomplete: 'off', placeholder: 'What worked well? What could be better?',
+        'aria-describedby': 'feedback-privacy',
+    });
+    const count = el('span', { class: 'feedback-count' });
+    const status = el('div', { class: 'feedback-status', role: 'status', 'aria-live': 'polite' });
+    const send = el('button', { class: 'soa-modal-copy', type: 'button', text: 'Send anonymously' });
+    const copy = el('button', { class: 'soa-modal-copy', type: 'button', text: 'Copy message' });
+    let busy = false, ready = false, checking = false, sendKey;
+    function refresh() {
+        const empty = !field.value.trim();
+        count.textContent = field.value.length + ' / ' + field.maxLength;
+        send.disabled = busy || !ready || empty;
+        send.textContent = busy ? 'Sending…' : 'Send anonymously';
+        field.readOnly = busy;
+        copy.hidden = checking || (ready && !status.dataset.error);
+        copy.disabled = busy || empty;
+    }
+    function report(text, error = false) {
+        status.textContent = text;
+        if (error) status.dataset.error = 'true';
+        else delete status.dataset.error;
+        refresh();
+    }
+    const unavailable = 'Sending is unavailable. You can copy your message.';
+    field.addEventListener('input', () => {
+        sendKey = null;
+        if (ready && !status.dataset.error) report('');
+        else refresh();
+    });
+    copy.addEventListener('click', async () => {
+        try {
+            await navigator.clipboard.writeText(field.value);
+            report('Message copied.', !ready);
+        } catch (_) {
+            field.focus();
+            field.select();
+            report('Message selected. Use Copy on your device.', true);
+        }
+    });
+    send.addEventListener('click', async () => {
+        if (send.disabled) return;
+        busy = true;
+        report('');
+        let failure = 'Couldn’t confirm the send. Try again or copy your message.';
+        try {
+            sendKey ||= crypto.randomUUID();
+            const result = await fetch(endpoint, {
+                ...options, method: 'POST', signal: AbortSignal.timeout(12000),
+                headers: { 'Content-Type': 'application/json', 'Idempotency-Key': sendKey },
+                body: JSON.stringify({ message: field.value.trim() }),
+            });
+            if (result.status === 202 && (await result.json()).ok === true) {
+                field.value = '';
+                sendKey = null;
+                failure = '';
+            } else if (result.status === 429) {
+                failure = 'Too many messages. Try again in 10 minutes.';
+            } else if (result.status === 503) {
+                ready = false;
+                failure = unavailable;
+            }
+        } catch (_) { /* Keep the message and the same retry key. */ }
+        busy = false;
+        report(failure || 'Thanks. Your feedback was accepted for delivery.', !!failure);
+    });
+    const pane = el('div', { class: 'settings-pane-body feedback-pane' }, [
+        el('div', { class: 'feedback-heading' }, [
+            el('label', { for: field.id, text: 'Anonymous feedback' }), count,
+        ]),
+        field,
+        el('div', { class: 'feedback-privacy', id: 'feedback-privacy' }, [
+            'Only your message goes to ', el('strong', { text: 'info@s0a.app' }),
+            '. Leave out personal details and secrets.',
+        ]),
+        el('div', { class: 'feedback-actions' }, [send, copy]),
+        status,
+    ]);
+    refresh();
+    pane._mount = async () => {
+        if (checking || ready || busy) return;
+        checking = true;
+        report('Checking availability…');
+        try {
+            const res = await fetch(endpoint, { ...options, signal: AbortSignal.timeout(5000) });
+            ready = res.ok && (await res.json()).ready === true;
+        } catch (_) { ready = false; }
+        checking = false;
+        report(ready ? '' : unavailable, !ready);
     };
     return pane;
 }
@@ -1051,10 +1150,12 @@ export function openSettingsModal({ tab: openTab } = {}) {
         env:        buildEnvPane(),
         automation: buildAutomationPane(),
         permissions: buildPermissionsPane(() => close(), d => { if (backdrop.isConnected) disposePerms = d; else d(); }),
+        feedback:   buildFeedbackPane(),
     };
     Object.values(panes).forEach(p => p.classList.add('settings-pane'));
     (panes[defaultTab] || panes.appearance).classList.add('settings-pane--active');
-    if (defaultTab === 'permissions') panes.permissions._mount();
+    card.dataset.settingsTab = defaultTab;
+    panes[defaultTab]?._mount?.();
 
     const tabDefs = [
         ['profile',    'Profile'],
@@ -1065,12 +1166,21 @@ export function openSettingsModal({ tab: openTab } = {}) {
         ['env',        tr('settings.tab.env')],
         ['automation', tr('settings.tab.automation')],
         ['permissions', tr('widget.permissions')],
+        ['feedback', 'Feedback'],
     ];
     const tabs = tabDefs.map(([k, label]) => {
         const isActive = k === defaultTab;
-        const t = el('div', { class: 'settings-tab' + (isActive ? ' settings-tab--active' : ''), text: label });
+        const t = el('div', { class: 'settings-tab' + (isActive ? ' settings-tab--active' : ''), text: label,
+            role: 'button', tabindex: '0', 'aria-pressed': String(isActive) });
+        t.addEventListener('keydown', e => {
+            if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); t.click(); }
+        });
         t.addEventListener('click', () => {
-            card.querySelectorAll('.settings-tab').forEach(x => x.classList.remove('settings-tab--active'));
+            card.dataset.settingsTab = k;
+            card.querySelectorAll('.settings-tab').forEach(x => {
+                x.classList.remove('settings-tab--active');
+                x.setAttribute('aria-pressed', String(x === t));
+            });
             card.querySelectorAll('.settings-pane').forEach(x => x.classList.remove('settings-pane--active'));
             t.classList.add('settings-tab--active');
             panes[k].classList.add('settings-pane--active');

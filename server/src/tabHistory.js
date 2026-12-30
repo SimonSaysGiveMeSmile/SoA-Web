@@ -65,6 +65,8 @@ class TabHistory {
         this.disposed = false;
     }
 
+    get parsing() { return this._unparsed.length > 0; }
+
     feed(data) {
         if (this.disposed || typeof data !== 'string' || !data.length) return;
         this.bytes += data.length;

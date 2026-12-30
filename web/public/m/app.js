@@ -18,7 +18,7 @@ import { DoorFailover, preferredDoor } from './doors.js';
 import { TermBuffer } from './terminal.js';
 import { pdfAction } from './pdfPreview.js?v=pdf-1';
 import { TermHistory, pullDistance } from './termHistory.js';
-import { classifyAgent, cssStatus } from './agentDetect.js';
+import { classifyAgent, cssStatus, screenText, displayFleet } from './agentDetect.js';
 import { modelBadge, sessionMetadata } from './sessionMetadata.js';
 import { VirtualKeyboard } from './keyboard.js';
 import { maybeFocus, getAutoFocusPref, setAutoFocusPref } from './focusPolicy.js';
@@ -3057,7 +3057,7 @@ class App {
     _renderManagerBar() {
         const bar = document.getElementById('manager-bar');
         if (!bar) return;
-        const d = this._manager;
+        const d = displayFleet(this._manager, this._mobileStatus);
         if (!d || !d.counts || !d.counts.total) { bar.hidden = true; return; }
         const c = d.counts;
         const chip = (label, n, cls) => n > 0
@@ -3078,6 +3078,7 @@ class App {
             mgrBadge +
             chip('working', c.working, 'mgr-working') +
             chip('need input', c.attention, 'mgr-attention') +
+            chip('API error', c.error, 'mgr-stuck') +
             chip('stuck', c.stuck, 'mgr-stuck') +
             chip('idle', c.idle, 'mgr-idle') +
             chip('high&nbsp;ctx', c.highContext, 'mgr-ctx') +
@@ -3096,7 +3097,7 @@ class App {
     // exited). Falls back to the local tab list before the first manager frame.
     _renderTiles() {
         if (!this.tilesEl) return;
-        const sup = (this._manager && this._manager.sessions) || [];
+        const sup = displayFleet(this._manager, this._mobileStatus)?.sessions || [];
         const tabs = (this._snapshot && this._snapshot.tabs) || [];
         const byId = new Map(tabs.map(t => [t.id, t]));
         // Prefer the supervisor list (full fleet); else the local tabs.
@@ -3125,8 +3126,8 @@ class App {
         rows.forEach(({ sup: s, tab: t }, i) => {
             const id = s ? s.id : t.id;
             const exited = t ? !!t.exited : false;
-            // Status: server truth first, else the local heuristic.
-            const status = exited ? 'exited' : (s ? s.status : (this._mobileStatus && this._mobileStatus.get(id)) || 'idle');
+            // This device has a parsed terminal for every tab, including background tabs.
+            const status = exited ? 'exited' : this._mobileStatus?.get(id) || s?.status || 'idle';
             const css = exited ? 'exited' : cssStatus(status);
             const name = (s && s.title) || (t && t.title) || `TAB ${i + 1}`;
             const ts = this._tabStates && this._tabStates.get(id);
@@ -3136,7 +3137,8 @@ class App {
             // Flags — the reason a human should care about this row.
             const flags = [];
             if (s && s.stuck) flags.push('<span class="fl fl-stuck">STUCK</span>');
-            if (s && s.attention) flags.push('<span class="fl fl-attn">NEEDS YOU</span>');
+            if (status === 'error') flags.push('<span class="fl fl-stuck">API ERROR</span>');
+            if (status === 'attention') flags.push('<span class="fl fl-attn">NEEDS YOU</span>');
             if (s && s.highContext) flags.push('<span class="fl fl-ctx">HIGH CTX</span>');
             if (s && s.limited) {
                 const when = s.resumeAt ? `resume ${hhmm(s.resumeAt)}` : (s.limitResetAt ? `resets ${hhmm(s.limitResetAt)}` : 'limited');
@@ -3223,6 +3225,7 @@ class App {
         switch (status) {
             case 'working':   return 'Working…';
             case 'attention': return 'Needs input';
+            case 'error':     return 'API error';
             case 'done':      return 'Awaiting next prompt';
             case 'idle':      return 'Idle';
             default:          return 'Shell ready';
@@ -3824,6 +3827,7 @@ class App {
         const map = {
             running:   { state: 'working',   text: 'Agent working' },
             input:     { state: 'input',     text: 'Awaiting your input' },
+            error:     { state: 'error',     text: 'API error' },
             completed: { state: 'completed', text: 'Done' },
         };
         const m = map[css];
@@ -3865,8 +3869,10 @@ class App {
         const { panel, summary, preview, play } = this._chatFeedback;
         const text = this._tabStates.get(this._activeTabId)?.term.recentText(24).trim() || '';
         const status = this._mobileStatus?.get(this._activeTabId);
-        const needsInput = status === 'attention' || /\?\s*\d+\s+questions?|approval required|would you like to proceed|allow this/i.test(text);
-        const label = needsInput ? 'Agent needs your input — view question' : status === 'working' ? 'Agent working — view activity' : 'View terminal activity / play reply';
+        const needsInput = status === 'attention';
+        const label = needsInput ? 'Agent needs your input — view question'
+            : status === 'error' ? 'API error — view details'
+            : status === 'working' ? 'Agent working — view activity' : 'View terminal activity / play reply';
         if (summary.textContent !== label) summary.textContent = label;
         const value = text || 'Waiting for terminal output…';
         if (preview.textContent !== value) preview.textContent = value;
@@ -5190,7 +5196,9 @@ class App {
     _applyHello(data) {
         if (!data) return;
         for (const ts of this._tabStates.values()) ts.term.reset();
-        this._agentRecent?.clear();
+        for (const timer of this._detectTimers?.values() || []) clearTimeout(timer);
+        this._detectTimers?.clear();
+        this._detectAt?.clear();
         this._mobileStatus?.clear();
         // The detector writes data-status straight into the tab buttons, which
         // the strip's skip signature never sees; a full-state HELLO always rebuilds.
@@ -5204,26 +5212,7 @@ class App {
                 this._applyTerminalChunk({ id: r.id, data: r.data });
             }
         }
-        // The per-tab detector is throttled (250ms), so a fast replay burst can
-        // leave a tab's status stale at 'idle' after a reconnect/restart. Force
-        // a fresh classification from each tab's buffered tail now.
-        this._redetectAllTabs();
-    }
-
-    // Re-run agent-status detection for every known tab, ignoring the throttle.
-    // Used after a reconnect replay so the status indicators reflect the current
-    // on-screen state instead of waiting for the next live byte.
-    _redetectAllTabs() {
-        if (!this._agentRecent) return;
-        for (const [id, sb] of this._agentRecent) {
-            const cur = (this._mobileStatus && this._mobileStatus.get(id)) || 'idle';
-            const next = classifyAgent(sb.recent, cur);
-            if (next && next !== cur) {
-                if (!this._mobileStatus) this._mobileStatus = new Map();
-                this._mobileStatus.set(id, next);
-                this._setTabStatusDom(id, next);
-            }
-        }
+        // TermBuffer.onChange classifies each replay once its paint is parsed.
         this._refreshLiveViews();
     }
 
@@ -5382,7 +5371,14 @@ class App {
             this._sizeClaim.observe(t.id, t.cols, t.rows);
         }
         for (const [id, ts] of this._tabStates) {
-            if (!tabs.some(t => t.id === id)) { ts.term.dispose(); this._tabStates.delete(id); }
+            if (!tabs.some(t => t.id === id)) {
+                ts.term.dispose();
+                this._tabStates.delete(id);
+                this._mobileStatus?.delete(id);
+                this._detectAt?.delete(id);
+                clearTimeout(this._detectTimers?.get(id));
+                this._detectTimers?.delete(id);
+            }
         }
 
         this._connectedDevices = snap.connectedDevices || 0;
@@ -6117,9 +6113,7 @@ class App {
 
     // Classify a tab's current screen at most every 250 ms (500 ms for tabs
     // that are not on screen), with one trailing pass so the final state is
-    // never missed. onChange used to delete the tab's _agentRecent entry before
-    // every call, which reset _detectTabAgent's own 250 ms throttle — so with a
-    // busy fleet every tab was classified on every 50 ms change.
+    // never missed, even on a large replay.
     _queueDetect(id) {
         if (!this._detectAt) { this._detectAt = new Map(); this._detectTimers = new Map(); }
         const gap = id === this._activeTabId ? 250 : 500;
@@ -6140,38 +6134,16 @@ class App {
         const ts = this._tabStates.get(id);
         if (!ts) return;                          // tab closed meanwhile
         this._detectAt.set(id, Date.now());
-        if (this._agentRecent) this._agentRecent.delete(id);
-        this._detectTabAgent(id, ts.term.recentText(40));
-    }
-
-    // Watch each tab's stream for agent-status patterns (green=working,
-    // orange=needs input, blue=idle) and colour the tab. Mirrors the desktop's
-    // client-side detection since the server doesn't send a status field.
-    _detectTabAgent(id, data) {
-        if (!this._agentRecent) this._agentRecent = new Map();
         if (!this._mobileStatus) this._mobileStatus = new Map();
-        let sb = this._agentRecent.get(id);
-        if (!sb) { sb = { recent: '', last: 0 }; this._agentRecent.set(id, sb); }
-        sb.recent += data;
-        if (sb.recent.length > 2048) sb.recent = sb.recent.slice(-1500);
-        const now = Date.now();
-        if (now - sb.last < 250) return;   // throttle per tab
-        sb.last = now;
-        const cur = this._mobileStatus.get(id) || 'idle';
-        const next = classifyAgent(sb.recent, cur);
+        const cur = this._mobileStatus.get(id);
+        const next = classifyAgent(screenText(ts.term.term), cur);
         if (next && next !== cur) {
             this._mobileStatus.set(id, next);
             this._setTabStatusDom(id, next);
-            // A meeting member flips between working / needs-input on every poke;
-            // while MEET is open that is the room talking, not an alarm.
-            if (next === 'attention' && !this._meetMuted(id)) this._showAgentToast(this._tabName(id));
-            // Keep the IM status strip (and the meeting roster) live.
+            // Initial classification after reconnect is not a new alert.
+            if (cur && next === 'attention' && !this._meetMuted(id)) this._showAgentToast(this._tabName(id));
             this._refreshLiveViews({ tabId: id });
-            sb.recent = '';                // avoid re-detecting stale patterns
         }
-        // Track context % live from the tab's rendered screen (the statusline
-        // where Claude prints it). Scanning the buffer — not the raw stream
-        // window — survives redraws and partial chunks.
         this._scanCtx(id);
     }
 
