@@ -19,6 +19,9 @@
  *     read; writes are also refused under ~/Library and any ".git".
  *
  *     GET /api/health             {version, roots}
+ *     POST /api/pdf               {path} -> PDF bytes (32 MiB max)
+ *     SOA_CODE_PDF_ONLY=1 allows just these two endpoints and requires
+ *     explicit SOA_CODE_ROOTS. No directory listing, editing or search.
  *     GET /api/tree?path=&hidden= one directory level
  *     GET /api/file?path=         utf8 text + sha1 (<= 2 MB, not binary)
  *     PUT /api/file               {path, content, baseSha, create?} atomic write
@@ -47,6 +50,8 @@ const HOST = '127.0.0.1';
 const HOME = os.homedir();
 const STATE_DIR = process.env.SOA_WEB_STATE_DIR || path.join(HOME, '.soa-web-local');
 const MAX_FILE = 2 * 1024 * 1024;
+const MAX_PDF = 32 * 1024 * 1024;
+const PDF_ONLY = process.env.SOA_CODE_PDF_ONLY === '1';
 const MAX_BODY = 4 * 1024 * 1024;
 const MAX_TREE = 5000;
 const FIND_MAX_FILES = 20000;
@@ -75,7 +80,7 @@ function guardList(dirs) {
     return [...out];
 }
 
-const ROOTS = (process.env.SOA_CODE_ROOTS ? process.env.SOA_CODE_ROOTS.split(':') : [HOME])
+const ROOTS = (process.env.SOA_CODE_ROOTS ? process.env.SOA_CODE_ROOTS.split(':') : PDF_ONLY ? [] : [HOME])
     .filter(Boolean)
     .map(r => { try { return fs.realpathSync.native(r); } catch (_) { return null; } })
     .filter(Boolean);
@@ -362,7 +367,30 @@ function statusLetter(xy) {
 
 // ── handlers ────────────────────────────────────────────────────────────
 const handlers = {
-    'GET /api/health': async () => ({ ok: true, version: VERSION, roots: ROOTS }),
+    'GET /api/health': async () => ({ ok: true, version: VERSION, roots: ROOTS, pdfOnly: PDF_ONLY }),
+    'POST /api/pdf': async (_, body) => {
+        const abs = checkInput(body?.path);
+        const allowed = p => /\.pdf$/i.test(p) && !p.split(path.sep).some(s => s.startsWith('.') || /^vault$/i.test(s));
+        if (!allowed(abs)) throw new PolicyError('DENIED', 'only visible PDF files can be previewed');
+        const real = await resolveRead(abs);
+        if (!allowed(real)) throw new PolicyError('DENIED', 'only visible PDF files can be previewed');
+        const fd = await fsp.open(real, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+        try {
+            const stat = await fd.stat();
+            if (!stat.isFile()) throw new PolicyError('DENIED', 'expected a regular file');
+            if (stat.size > MAX_PDF) throw new PolicyError('TOO_LARGE', 'PDF exceeds 32 MB', 413);
+            // Read only the measured length, even if the file is still growing.
+            const bytes = Buffer.alloc(stat.size);
+            let offset = 0;
+            while (offset < bytes.length) {
+                const r = await fd.read(bytes, offset, bytes.length - offset);
+                if (!r.bytesRead) throw new PolicyError('CHANGED', 'PDF changed while reading', 409);
+                offset += r.bytesRead;
+            }
+            if (bytes.toString('latin1', 0, 5) !== '%PDF-') throw new PolicyError('INVALID_PDF', 'invalid PDF', 415);
+            return bytes;
+        } finally { await fd.close(); }
+    },
 
     'GET /api/tree': async (q) => {
         const dir = await resolveRead(q.get('path'));
@@ -595,7 +623,11 @@ const server = http.createServer({
     if (!url.pathname.startsWith('/api/')) return send(res, 404, { ok: false, error: 'not found', code: 'NOT_FOUND' });
     if (req.headers['x-soa-code'] !== '1') return send(res, 403, { ok: false, error: 'missing x-soa-code header', code: 'NO_HEADER' });
     if (!originAllowed(req.headers.origin)) return send(res, 403, { ok: false, error: 'origin not allowed (add it to SOA_CODE_ORIGINS)', code: 'BAD_ORIGIN' });
-    const handler = handlers[`${req.method} ${url.pathname}`];
+    const route = `${req.method} ${url.pathname}`;
+    if (PDF_ONLY && route !== 'GET /api/health' && route !== 'POST /api/pdf') {
+        return send(res, 403, { ok: false, error: 'PDF preview only', code: 'PDF_ONLY' });
+    }
+    const handler = handlers[route];
     if (!handler) {
         const known = Object.keys(handlers).some(k => k.endsWith(' ' + url.pathname));
         return send(res, known ? 405 : 404, { ok: false, error: known ? 'method not allowed' : 'not found', code: known ? 'BAD_METHOD' : 'NOT_FOUND' });
@@ -603,6 +635,14 @@ const server = http.createServer({
     try {
         const body = req.method === 'PUT' || req.method === 'POST' ? await readBody(req) : null;
         const out = await handler(url.searchParams, body);
+        if (Buffer.isBuffer(out)) {
+            res.writeHead(200, {
+                'content-type': 'application/pdf', 'content-length': out.length,
+                'cache-control': 'private, no-store', 'x-content-type-options': 'nosniff',
+                'content-disposition': 'attachment',
+            });
+            return res.end(out);
+        }
         if (out && out.status) return send(res, out.status, out.body);
         send(res, 200, out);
     } catch (e) {

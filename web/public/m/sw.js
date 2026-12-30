@@ -7,12 +7,14 @@
  */
 
 // Scope-relative shell cache supports both standalone / and hosted /m/ apps.
-const VERSION = 'soa-mobile-ios-terminal-20261229b-' + new URL(self.registration.scope).pathname;
+const VERSION = 'soa-mobile-pdf-20261229-' + new URL(self.registration.scope).pathname;
 const SHELL = [
     '/',
     '/index.html',
     '/styles.css',
     '/app.js',
+    '/pdfPreview.js?v=pdf-1',
+    '/pdfPreview.css?v=pdf-1',
     '/quotaAccounts.js',
     '/quotaAccountsView.js',
     '/quotaAccounts.css',

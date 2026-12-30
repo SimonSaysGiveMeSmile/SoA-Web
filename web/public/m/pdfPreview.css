@@ -1,0 +1,76 @@
+/* The trigger is a sibling of the terminal surface, never terminal input. */
+button.soa-pdf-action, dialog.soa-pdf {
+    --paper-ui: var(--soa-bg-panel, var(--bg, #171a1e));
+    --paper-ink: var(--soa-fg, var(--fg, #edf1f4));
+    --paper-accent: var(--soa-accent, var(--accent, #76ceef));
+    --paper-line: color-mix(in srgb, var(--paper-ink) 18%, transparent);
+    font: 500 14px/1.3 system-ui, sans-serif;
+    color: var(--paper-ink);
+    letter-spacing: normal;
+    background: var(--paper-ui);
+    border: 1px solid var(--paper-line);
+    box-sizing: border-box;
+}
+button.soa-pdf-action, dialog.soa-pdf .pdf-message button {
+    color: var(--paper-accent);
+    border: 1px solid color-mix(in srgb, var(--paper-accent) 38%, transparent);
+    border-radius: 9px;
+    background: color-mix(in srgb, var(--paper-accent) 9%, var(--paper-ui));
+    padding: 8px 14px;
+    cursor: pointer;
+    text-transform: none;
+}
+button.soa-pdf-action { position: absolute; z-index: 6; display: inline-flex; align-items: center; gap: 9px; }
+button.soa-pdf-action::before {
+    content: ''; width: 11px; height: 14px; border: 1.5px solid; border-radius: 2px;
+    background: linear-gradient(currentColor,currentColor) center 40%/60% 1px no-repeat,
+        linear-gradient(currentColor,currentColor) center 66%/60% 1px no-repeat;
+}
+#terminal-view .soa-pdf-action { right: 12px; bottom: 14px; min-height: 44px; }
+.soa-pdf-form { display: grid; gap: 12px; }
+.soa-pdf-form label input.cp-filter { display: block; margin: 10px 0 0; width: 100%; height: 40px; box-sizing: border-box; font-size: 16px; }
+.soa-pdf-form p { overflow-wrap: anywhere; }
+.soa-pdf-form .cp-down-a { flex-wrap: wrap; }
+dialog.soa-pdf {
+    width: min(1120px, 96vw); height: 94dvh; max-height: none; max-width: none;
+    margin: auto; padding: 0; border-radius: 15px; overflow: hidden;
+    box-shadow: 0 18px 72px #0005;
+}
+dialog.soa-pdf[open] { display: flex; flex-direction: column; }
+dialog.soa-pdf::backdrop { background: rgb(0 0 0 / 60%); }
+dialog.soa-pdf header {
+    display: flex; flex: none; align-items: center; gap: 10px; padding: 8px 10px 8px 18px;
+    border-bottom: 1px solid var(--paper-line);
+}
+dialog.soa-pdf strong { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+dialog.soa-pdf nav { display: flex; align-items: center; gap: 2px; font-variant-numeric: tabular-nums; }
+dialog.soa-pdf nav + nav { border-inline-start: 1px solid var(--paper-line); padding-inline-start: 10px; }
+dialog.soa-pdf output { font-size: 13px; text-align: center; min-width: 4em; }
+dialog.soa-pdf:not(.ready) nav, dialog.soa-pdf:not(.ready) .pdf-scroll, dialog.soa-pdf [hidden] { display: none; }
+dialog.soa-pdf button {
+    flex: none; min-width: 38px; min-height: 38px; margin: 0; padding: 0 6px; background: transparent; color: inherit;
+    border: 0; border-radius: 8px; font: inherit; letter-spacing: 0; cursor: pointer; touch-action: manipulation;
+}
+dialog.soa-pdf header button { font-size: 23px; line-height: 1; }
+dialog.soa-pdf header [data-fit] { font-size: 13px; min-width: 46px; padding: 0; color: var(--paper-accent); }
+dialog.soa-pdf button:disabled { opacity: 0.32; cursor: default; }
+dialog.soa-pdf button:enabled:hover, button.soa-pdf-action:hover { background: color-mix(in srgb, var(--paper-accent) 17%, var(--paper-ui)); }
+dialog.soa-pdf button:focus-visible, button.soa-pdf-action:focus-visible { outline: 2px solid var(--paper-accent); outline-offset: -2px; }
+.soa-pdf .pdf-scroll {
+    flex: 1; position: relative; overflow: auto; overscroll-behavior: contain; touch-action: pan-x pan-y pinch-zoom;
+    padding: 12px; background: color-mix(in srgb, var(--paper-ink) 10%, var(--paper-ui)); overflow-anchor: none;
+}
+.soa-pdf .pdf-page { width: var(--paper-width); aspect-ratio: var(--paper-ratio); margin: 0 auto 12px; background: #fff; color: #222; box-shadow: 0 1px 6px #0002; }
+.soa-pdf .pdf-page:last-child { margin-bottom: 0; }
+.soa-pdf .pdf-page canvas { width: 100%; height: 100%; display: block; }
+.soa-pdf .pdf-message { margin: auto; text-align: center; padding: 20px; }
+.soa-pdf .pdf-message button { display: block; margin: 16px auto 0; }
+@media (max-width: 640px) {
+    dialog.soa-pdf { width: 100%; height: 100dvh; border: 0; border-radius: 0; padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom); }
+    dialog.soa-pdf header { flex-wrap: wrap; gap: 0; padding: 0 8px; justify-content: space-between; }
+    dialog.soa-pdf strong { flex: 1 1 calc(100% - 48px); padding-left: 6px; box-sizing: border-box; }
+    dialog.soa-pdf nav { order: 2; gap: 0; }
+    dialog.soa-pdf nav + nav { padding: 0; border: 0; }
+    dialog.soa-pdf header button { min-width: 44px; min-height: 44px; }
+    dialog.soa-pdf output { min-width: 3.5em; }
+}

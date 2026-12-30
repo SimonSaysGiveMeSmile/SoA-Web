@@ -25,7 +25,8 @@ import { PERF, ptime, pstream, prender } from '/assets/perf.js?v=2';
 import { pickFolder } from '/assets/folderPicker.js?v=1';
 import { openNewTabChooser, paintThemeAction, wireMoreMenu } from '/assets/desktopControls.js?v=inline-web-20261220';
 import { workspace } from '/assets/browserWorkspace.js?v=multi-chat-20261228';
-import { mountContextPanel } from '/assets/contextPanel.js?v=codex-scroll-20261228';
+import { mountContextPanel } from '/assets/contextPanel.js?v=pdf-20261229';
+import { pdfAction } from '/m/pdfPreview.js?v=pdf-1';
 import { resolveTheme, xtermTheme, applyThemeAttr, onSystemThemeChange } from '/assets/theme.js?v=web-20261102';
 import { sessionMetadata, modelBadge } from '/m/sessionMetadata.js';
 import { isIOS } from '/m/layoutPrefs.js?v=bcast-kind-20261112';
@@ -575,6 +576,7 @@ class TabRuntime {
         // native scroll, which since the viewport got its overflow back is how
         // most scrolling now happens. Coalesced to one repaint per frame.
         const repaint = () => {
+            this._pdfAction?.refresh();
             if (this._bandRaf) return;
             this._bandRaf = requestAnimationFrame(() => { this._bandRaf = null; this.paintBands(); });
         };
@@ -1619,6 +1621,7 @@ class TabRuntime {
     }
 
     dispose() {
+        this._pdfAction?.dispose();
         this._closeReadback();
         if (this._replayTimer) clearTimeout(this._replayTimer);
         if (this._wRaf) cancelAnimationFrame(this._wRaf);
@@ -2678,6 +2681,8 @@ class Shell {
             return existing;
         }
         const rt = new TabRuntime(id, title);
+        rt._pdfAction = pdfAction(rt.container, () => rt.term, () =>
+            apiUrl(this.backend || CFG._resolvedBackend || location.origin, CFG._resolvedToken, '/preview/6083/api/pdf'));
         rt.onHistory = () => this.contextPanel?.openConversation(id);
         rt.onReadback = delta => this.contextPanel?.openConversation(id, {
             host: rt.container, delta,

@@ -17,6 +17,8 @@
  * underneath. A 4 s stat poll catches the same thing earlier, while you look.
  */
 
+import { previewPdf, choosePdf } from '/m/pdfPreview.js?v=pdf-1';
+
 const VER = 'code-20261106b';
 const PREFIX = '/preview/6083';
 const CM_URL = `/assets/vendor/codemirror-6/cm.js?v=${VER}`;
@@ -430,12 +432,13 @@ class CodePanel {
         if (!this._timer) this._timer = setInterval(() => this._tick(), 1000);
         if (!this._booted) {
             this._booted = true;
+            await this._health();
+            if (this._down) return;
             try { await loadCM(); } catch (e) {
                 this._booted = false;
                 this._toast('The editor failed to load. Reload the page to try again.', 'err');
                 console.warn('[code] editor bundle failed', e);
             }
-            await this._health();
             if (!this._down) this._followCwd(true);
         } else if (this._down) {
             this._health();
@@ -454,6 +457,7 @@ class CodePanel {
     }
 
     focus() {
+        if (this._down === 'pdf') { this._downEl.querySelector('input')?.focus(); return; }
         const b = this._activeBuf();
         if (b && !this._diffOpen) b.ed.focus();
         else (this._tree.querySelector('.cp-row.active') || this._tree.querySelector('.cp-row') || this._filterIn).focus();
@@ -566,6 +570,7 @@ class CodePanel {
         try {
             const h = await this._api('/api/health');
             this._roots = Array.isArray(h.roots) ? h.roots : null;
+            if (h.pdfOnly) { this._setDown('pdf'); return false; }
             this._setDown(null);
             return true;
         } catch (_) { return false; }
@@ -574,6 +579,7 @@ class CodePanel {
     _setDown(kind) {
         if (kind === this._down) return;
         this._down = kind;
+        this._bar.hidden = kind === 'pdf';
         const d = this._downEl;
         if (!kind) { d.hidden = true; d.replaceChildren(); this._body.hidden = false; return; }
         this._body.hidden = true;
@@ -586,7 +592,22 @@ class CodePanel {
             retry.textContent = 'Retry';
             if (ok) { if (this._root) this.refresh(); else this._followCwd(true); }
         } });
-        if (kind === 'auth') {
+        if (kind === 'pdf') {
+            const label = el('label', { class: 'cp-down-t', text: 'Preview a PDF' });
+            const input = el('input', { class: 'cp-filter', placeholder: '/path/to/file.pdf',
+                'aria-label': 'PDF path on the host', required: '', autocapitalize: 'off', autocomplete: 'off', spellcheck: 'false' });
+            label.appendChild(input);
+            d.replaceChildren(el('form', { class: 'soa-pdf-form', onsubmit: e => {
+                e.preventDefault();
+                this.openFile(input.value.trim());
+            } }, [
+                label, el('p', { class: 'cp-down-s', text: 'Read only · ' + this._roots.join(' · ') }),
+                el('div', { class: 'cp-down-a' }, [
+                    el('button', { class: 'cp-btn cp-btn-primary', type: 'submit', text: 'Preview PDF' }),
+                    el('button', { class: 'cp-btn', type: 'button', text: 'Choose from device', onclick: choosePdf }),
+                ]),
+            ]));
+        } else if (kind === 'auth') {
             d.replaceChildren(
                 el('p', { class: 'cp-down-t', text: 'This device is not allowed to reach the code service.' }),
                 el('p', { class: 'cp-down-s', text: 'Pair it again from the desktop, or unlock it with the pairing password, then retry.' }),
@@ -913,6 +934,7 @@ class CodePanel {
     async openFile(path, line, col) {
         if (!path) return;
         if (this.layout === 'phone') this._toggleDrawer(false);
+        if (this._down === 'pdf' || /\.pdf$/i.test(path)) return previewPdf(path, this._url('/api/pdf'));
         const have = this._bufs.get(path);
         if (have) {
             this._activate(path);

@@ -66,7 +66,7 @@ const LS_WIDTH = 'soa_ctx_w', LS_BANDS = 'soa_ctx_bands', LS_TAB = 'soa_ctx_tab'
 const LS_VIEW = 'soa_ctx_view', LS_CODE_WIDE = 'soa_code_wide';
 // Widen gives the code view about this much of the window.
 const WIDE_FRAC = 0.6;
-const CODE_PANEL_URL = '/assets/codePanel.js?v=code-20261106b';
+const CODE_PANEL_URL = '/assets/codePanel.js?v=pdf-20261229';
 const IS_MAC = /Mac|iPhone|iPad|iPod/.test(navigator.platform || navigator.userAgent || '');
 const KEY_STEP = 8;
 
