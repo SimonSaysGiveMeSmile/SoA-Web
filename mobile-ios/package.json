@@ -10,7 +10,7 @@
     "fix-spm": "node scripts/fix-spm.js"
   },
   "dependencies": {
-    "@capacitor/cli": "^8.4.1",
+    "@capacitor/cli": "^8.7.2",
     "@capacitor/core": "^8.4.1",
     "@capacitor/ios": "^8.4.3",
     "@capacitor/splash-screen": "^8.0.1",
