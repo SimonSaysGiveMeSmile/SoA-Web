@@ -802,8 +802,15 @@ class App {
         try { navigator.storage?.persist?.().catch(() => {}); } catch (_) {}
         this._historyKeys = new Map();
         this._chatDrafts = new Map();
-        for (const id of ['chat-history', 'reconnect-history'])
-            document.getElementById(id)?.addEventListener('click', () => this._openHistory());
+        document.getElementById('reconnect-history')?.addEventListener('click', () => this._openHistory());
+        document.getElementById('chat-history')?.addEventListener('click', () => {
+            if (!this._termHistory || this.socket?.state !== SocketState.CONNECTED || !this._codexTerminal()) {
+                return this._openHistory();
+            }
+            if (this._currentView !== 'terminal-view') this._showView('terminal-view');
+            this.termEl.scrollTop = 0;
+            this._termHistory.earlier(this._activeTabId, this.termEl.clientHeight);
+        });
         // Saving serialises the whole on-device archive (up to ~1.4M chars) into
         // localStorage; doing it on every typed character stalled typing on
         // slower phones. Save shortly after typing pauses; pagehide, hidden and
@@ -1604,7 +1611,7 @@ class App {
         this.kbd = new VirtualKeyboard(this.kbdEl, {
             ios: this._ios,
             onInput: (kind, payload) => {
-                if (this._ios && (this._userScrolledUp || this._termHistory?.tab != null)) this._returnToLive();
+                if ((this._ios && this._userScrolledUp) || this._termHistory?.tab != null) this._returnToLive();
                 sounds.play('key');
                 if (kind === 'term-keys' || kind === 'hotkey') {
                     payload.id = this._activeTabId;
@@ -1654,15 +1661,20 @@ class App {
             }
         });
 
-        if (this._ios) this._termHistory = new TermHistory({
+        this._termHistory = new TermHistory({
             host: this.termEl,
+            requiredAgent: this._ios ? null : 'codex',
+            getGrid: () => this._tabStates.get(this._activeTabId)?.term.term.buffer.active,
+            // A short grid may already be at scrollTop 0. In that case
+            // prepending history doesn't fire a native scroll event.
+            onRead: () => { this._userScrolledUp = true; this._updateTermJump(); },
             request: (path, signal) => this._api(path, null, { signal }),
             notify: text => this._toast(text),
         });
         this.termEl.addEventListener('scroll', () => {
             this._userScrolledUp = !this._isAtBottom();
-            if (this._ios && !this._userScrolledUp && !this._termTouch &&
-                (this._paintHeld || this._termHistory.node)) this._returnToLive();
+            if (!this._userScrolledUp && !this._termTouch &&
+                ((this._ios && this._paintHeld) || this._termHistory.node)) this._returnToLive();
             this._updateTermJump();
         }, { passive: true });
         // Paints are held while a finger is down on a scrolled-up terminal (see
@@ -1691,7 +1703,7 @@ class App {
             this._termTouch = false;
             const start = this._pullStart;
             this._pullStart = null;
-            if (this._ios) {
+            if (this._ios || this._termHistory.tab != null || this._codexTerminal()) {
                 this._userScrolledUp = !this._isAtBottom();
                 const end = e.changedTouches?.[0];
                 // With a short grid WebKit can synthesize a click even
@@ -2746,7 +2758,7 @@ class App {
         // is the ONLY place that raises the keyboard. Switching views (incl. from
         // the dashboard) never engages it on its own.
         this.termEl.addEventListener('click', (e) => {
-            if (this._ios && this._ignoreTouchClick && e.detail > 0) {
+            if (this._ignoreTouchClick && e.detail > 0) {
                 this._ignoreTouchClick = false;
                 e.preventDefault();
                 return;
@@ -3528,6 +3540,18 @@ class App {
             ...(terminal?.trim() ? { terminal } : {}),
         });
         if (!this._history.available) this._voiceStatus('Browser storage is full or unavailable; new history may not survive closing this page.');
+    }
+
+    _codexTerminal() {
+        const id = this._activeTabId;
+        const metadata = this._manager?.sessions?.find(s => s.id === id)
+            || this._snapshot?.tabs?.find(t => t.id === id);
+        const agent = sessionMetadata(metadata).agent;
+        if (agent) return agent === 'codex';
+        const term = this._tabStates?.get(id)?.term.term;
+        // Older snapshots omit the provider. Only use the visible CLI
+        // signature, never a user-defined tab title or another tab's data.
+        return !!term && /^[ \t]*(?:[│╭]?[ \t]*OpenAI Codex\b|›(?:\s|$)|gpt-[\w.-]+\s+(?:minimal|low|medium|high|xhigh|max)\s*·)/im.test(screenText(term));
     }
 
     _openHistory() {
@@ -5342,7 +5366,7 @@ class App {
         }
         // _switchTabLocal sets _activeTabId before applying a snapshot.
         // Compare with the tab we last displayed, including plain shells.
-        if (this._ios && (!this._hasReceivedSnapshot || this._displayedTab !== activeId)) {
+        if (!this._hasReceivedSnapshot || this._displayedTab !== activeId) {
             this._displayedTab = activeId;
             this._termHistory?.clear();
             this._userScrolledUp = this._paintHeld = this._termTouch = false;
@@ -6205,8 +6229,8 @@ class App {
         if (this._termSelected()) { this._paintHeld = true; return; }
         // Hold the iOS reading position even when new output rolls the oldest
         // rows out of the grid. The parser stays live until we catch up.
-        if (this._ios ? this._termTouch || this._userScrolledUp || this._termHistory?.node
-            : this._termTouch && this._userScrolledUp) {
+        if (this._termHistory?.node || (this._ios ? this._termTouch || this._userScrolledUp
+            : this._termTouch && this._userScrolledUp)) {
             this._paintHeld = true;
             return;
         }
@@ -6276,7 +6300,7 @@ class App {
         this._scrollBottomPending = true;
         requestAnimationFrame(() => {
             this._scrollBottomPending = false;
-            if (this._ios && (this._termTouch || this._userScrolledUp || this._termHistory?.node)) return;
+            if (this._termHistory?.node || (this._ios && (this._termTouch || this._userScrolledUp))) return;
             this.termEl.scrollTop = this.termEl.scrollHeight;
         });
     }

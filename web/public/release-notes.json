@@ -1,6 +1,16 @@
 {
   "notes": [
     {
+      "id": "2026-12-31-codex-terminal-history",
+      "date": "2026-12-31",
+      "kind": "fix",
+      "title": "Codex history stays in the terminal",
+      "body": "Scroll up to read saved prompts and replies above the live grid. On desktop, Escape or ↓ Live returns to the prompt. On a phone, pull down at the top or choose History.",
+      "where": "Codex terminal",
+      "where_phone": "Terminal",
+      "surfaces": ["desktop", "phone"]
+    },
+    {
       "id": "2026-12-29-pdf-preview",
       "date": "2026-12-29",
       "kind": "fix",
