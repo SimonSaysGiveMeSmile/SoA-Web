@@ -25,7 +25,8 @@ import { PERF, ptime, pstream, prender } from '/assets/perf.js?v=2';
 import { pickFolder } from '/assets/folderPicker.js?v=1';
 import { openNewTabChooser, paintThemeAction, wireMoreMenu } from '/assets/desktopControls.js?v=inline-web-20261220';
 import { workspace } from '/assets/browserWorkspace.js?v=multi-chat-20261228';
-import { mountContextPanel } from '/assets/contextPanel.js?v=pdf-20261229';
+import { mountContextPanel } from '/assets/contextPanel.js?v=terminal-history-20261231';
+import { CodexScrollback } from '/m/termHistory.js?v=terminal-history-20261231';
 import { pdfAction } from '/m/pdfPreview.js?v=pdf-1';
 import { resolveTheme, xtermTheme, applyThemeAttr, onSystemThemeChange } from '/assets/theme.js?v=web-20261102';
 import { agentSignal, screenText, displayFleet } from '/m/agentDetect.js?v=status-20261230';
@@ -491,7 +492,11 @@ class TabRuntime {
         // it is invisible. A very low-alpha wash plus a saturated left rail
         // reads as a block without touching legibility of the glyphs beneath.
         this.bandsEl = el('div', { class: 'term-bands', 'aria-hidden': 'true' });
-        this.container.appendChild(this.bandsEl);
+        // Scrolling into older Codex output moves the whole grid, including
+        // the bands. The emulator always measures the same viewport height.
+        this.gridEl = el('div', { class: 'term-grid' }, [this.bandsEl]);
+        this.flowEl = el('div', { class: 'term-flow' }, [this.gridEl]);
+        this.container.appendChild(this.flowEl);
         const s = getSettings();
         const fontSize = s.termFontSize;
         this.term = new Terminal({
@@ -563,7 +568,7 @@ class TabRuntime {
         if (this._opened) return true;
         const rect = this.container.getBoundingClientRect();
         if (rect.width < 2 || rect.height < 2) return false;
-        this.term.open(this.container);
+        this.term.open(this.gridEl);
         if (IOS) {
             const textarea = this.term.element.querySelector('.xterm-helper-textarea');
             if (textarea) bindIOSInput(textarea, text => {
@@ -615,8 +620,8 @@ class TabRuntime {
         this._liveBtn.hidden = true;
         this._historyBtn = el('button', {
             type: 'button', class: 'term-history', text: 'History',
-            title: 'Read the saved Codex conversation', 'aria-haspopup': 'dialog',
-            onclick: () => this.onHistory?.(),
+            title: 'Scroll to earlier Codex output',
+            onclick: () => this.readHistory(),
         });
         this._historyBtn.hidden = true;
         this.container.appendChild(el('div', { class: 'term-reading' }, [this._historyBtn, this._liveBtn]));
@@ -640,8 +645,26 @@ class TabRuntime {
             e.stopPropagation();
             this._scrollPixels(e.deltaY * unit);
         }, { passive: false, capture: true });
+        this.container.addEventListener('paste', () => {
+            if (this._reader) this.scrollToBottom();
+        }, true);
         this.container.addEventListener('keydown', e => {
-            if (this._reader) return;
+            if (this._reader) {
+                if (e.target?.closest?.('select,button')) return;
+                if (e.key === 'Escape' || e.key === 'End') this.scrollToBottom();
+                else if (e.key === 'PageUp' || e.key === 'PageDown') {
+                    this._scrollHistory(this.flowEl.clientHeight * (e.key === 'PageUp' ? -1 : 1));
+                } else {
+                    // Keep xterm as the input target. The first typed key
+                    // must reach the existing prompt exactly once.
+                    if (!e.ctrlKey && !e.metaKey && !e.altKey &&
+                        (e.key?.length === 1 || ['Enter', 'Backspace', 'Tab'].includes(e.key))) this.scrollToBottom();
+                    return;
+                }
+                e.preventDefault();
+                e.stopPropagation();
+                return;
+            }
             if (e.shiftKey && e.key === 'PageUp' && !e.ctrlKey && !e.altKey && !e.metaKey) {
                 if (this._scrollHistory(-this.container.clientHeight)) {
                     e.preventDefault();
@@ -662,6 +685,39 @@ class TabRuntime {
         return !!mode && mode !== 'none';
     }
 
+    readHistory(firstPage) {
+        if (this._agent !== 'codex' || !this._opened) return;
+        if (!this._reader) {
+            this.setFollow(false);
+            this.term.scrollToTop();
+            this._startReadback(-this.flowEl.clientHeight, firstPage);
+        }
+        maybeFocus(this);
+    }
+
+    _startReadback(dy, firstPage) {
+        this._syncHistoryStyle();
+        this._reader = this.onReadback?.(dy, firstPage);
+        if (!this._reader) return false;
+        this.setFollow(false);
+        this._historyBtn.hidden = true;
+        return true;
+    }
+
+    _syncHistoryStyle() {
+        const { fontFamily, fontSize, theme } = this.term.options;
+        this.flowEl.style.setProperty('--history-font', fontFamily);
+        this.flowEl.style.setProperty('--history-size', fontSize + 'px');
+        this.flowEl.style.setProperty('--history-line', (this._cellHeight() || fontSize * 1.2) + 'px');
+        this.flowEl.style.setProperty('--history-color', theme.foreground);
+    }
+
+    _resumeGrid(dy) {
+        this._closeReadback();
+        if (dy) this._scrollPixels(dy);
+        this._noteFollow();
+    }
+
     // A Codex redraw can fill a screen with cursor moves and never push a
     // single line into xterm history. At the top, continue directly into
     // the saved conversation. Never replay transcript text into the PTY.
@@ -679,14 +735,22 @@ class TabRuntime {
             if (this._mouseOn()) return false;
             if (dy > 0) return true;
         }
-        if (dy >= 0 || buf.viewportY > 0) return false;
-        this._reader = this.onReadback(dy);
-        return !!this._reader;
+        if (dy >= 0) return false;
+        if (buf.viewportY > 0) {
+            // Only apply the portion of the gesture that crossed row zero.
+            const top = this._vp?.scrollTop;
+            if (!(top > 0) || top + dy >= 0) return false;
+            this._scrollPixels(-top);
+            dy += top;
+        }
+        return this._startReadback(dy);
     }
 
     _closeReadback() {
-        this._reader?.dispose();
+        if (!this._reader) return;
+        this._reader.dispose();
         this._reader = null;
+        this._historyBtn.hidden = this._follow || this._agent !== 'codex';
     }
 
     _readIntent(dy) {
@@ -734,7 +798,7 @@ class TabRuntime {
         const c = this.container;
         let lastY = null, startY = 0, startX = 0, moved = false, wheelAcc = 0;
         c.addEventListener('touchstart', (e) => {
-            if (this._reader || e.touches.length !== 1) { lastY = null; return; }
+            if (e.touches.length !== 1 || e.target?.closest?.('select,button')) { lastY = null; return; }
             lastY = startY = e.touches[0].clientY;
             startX = e.touches[0].clientX;
             moved = false; wheelAcc = 0;
@@ -753,11 +817,10 @@ class TabRuntime {
             const dy = lastY - y;
             lastY = y;
             if (!dy) return;
-            // iOS can reach the start of a fixed Codex screen with no
-            // scrollback at all. Continue the drag into the wheel reader.
-            if (IOS && (this._reader || (y - startY >= 32 &&
+            // Drag past row zero on a fixed Codex screen.
+            if ((this._reader || (y - startY >= 32 &&
                 y - startY > Math.abs(e.touches[0].clientX - startX))) &&
-                this._scrollHistory(this._reader ? dy : startY - y)) {
+                this._scrollHistory(dy)) {
                 if (e.cancelable) e.preventDefault();
                 e.stopPropagation();
                 return;
@@ -855,6 +918,7 @@ class TabRuntime {
     // all mean a viewport at rest is routinely a fraction of a pixel short of
     // its own scrollHeight, and an exact comparison reads that as "scrolled up".
     _noteFollow() {
+        if (this._reader) return;
         const vp = this._vp;
         if (!vp || !vp.clientHeight) return;
         const cellH = this._cellHeight() || 18;
@@ -1611,8 +1675,7 @@ class TabRuntime {
     }
 
     focus() {
-        if (this._reader) this._reader.focus();
-        else if (this._opened) this.term.focus();
+        if (this._opened) this.term.focus();
     }
 
     applySettings(s) {
@@ -2681,11 +2744,26 @@ class Shell {
         const rt = new TabRuntime(id, title);
         rt._pdfAction = pdfAction(rt.container, () => rt.term, () =>
             apiUrl(this.backend || CFG._resolvedBackend || location.origin, CFG._resolvedToken, '/preview/6083/api/pdf'));
-        rt.onHistory = () => this.contextPanel?.openConversation(id);
-        rt.onReadback = delta => this.contextPanel?.openConversation(id, {
-            host: rt.container, delta,
-            live: () => { rt.scrollToBottom(); this._focusTerm(rt); },
-        });
+        rt.onReadback = (delta, firstPage) => {
+            const reader = new CodexScrollback({
+                host: rt.flowEl, tab: id, getGrid: () => rt.term.buffer.active,
+                resume: dy => rt._resumeGrid(dy),
+                request: async (path, signal) => {
+                    if (firstPage) {
+                        const page = firstPage;
+                        firstPage = null;
+                        return page;
+                    }
+                    const url = apiUrl(this.backend || location.origin, CFG._resolvedToken, path);
+                    const response = await fetch(url, { credentials: 'include', cache: 'no-store', signal });
+                    const data = await response.json();
+                    if (!response.ok || !data.ok) throw new Error('History unavailable');
+                    return data;
+                },
+            });
+            reader.scroll(delta);
+            return reader;
+        };
         this.termsEl.appendChild(rt.container);
         rt.attach(
             data => { this.bridge.input(INPUT_KIND.TERM_KEYS, { id, text: data }); this._orgTouch(id); },
@@ -5081,6 +5159,7 @@ class Shell {
         const xt = xtermTheme(resolved);
         for (const rt of this.tabs.values()) {
             try { if (rt.term) rt.term.options.theme = xt; } catch (_) {}
+            if (rt._reader) { rt._syncHistoryStyle(); rt._reader.show(); }
         }
         paintThemeAction(resolved);
         return resolved;

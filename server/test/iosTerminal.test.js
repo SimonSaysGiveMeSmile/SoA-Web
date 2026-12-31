@@ -116,6 +116,35 @@ test('Android keeps streaming edits with no iOS dictation handling', () => {
 
 const load = file => import('data:text/javascript;base64,' + Buffer.from(mobile(file)).toString('base64'));
 
+test('saved Codex lines stop at the native grid without dropping repeated earlier prompts', async () => {
+    const { TermHistory } = await load('termHistory.js');
+    const rows = ['› repeat', '• first line', '  second line', '› Waiting'];
+    const grid = { length: rows.length, getLine: i => ({ translateToString: () => rows[i] }) };
+    const prompt = { role: 'user', text: 'repeat' };
+    const pages = [
+        { messages: [{ role: 'assistant', text: 'first line\nsecond line' }], hasMore: true, nextBefore: 222 },
+        { messages: [prompt, prompt], hasMore: false },
+    ];
+    const reader = new TermHistory({ host: {}, getGrid: () => grid, notify: assert.fail,
+        request: async () => ({ sessionId: 'one', agent: 'codex', ...pages.shift() }) });
+    const seen = [];
+    reader._prepend = messages => seen.push(...messages);
+    await reader.earlier(1, 50);
+    assert.deepEqual(seen, [prompt]);
+    assert.equal(pages.length, 0);
+});
+
+test('a Codex-only history request cannot display Claude turns or a Claude chooser', async () => {
+    const { TermHistory } = await load('termHistory.js');
+    const notices = [];
+    const reader = new TermHistory({ host: {}, requiredAgent: 'codex', notify: msg => notices.push(msg),
+        request: async () => ({ agent: 'claude', chooseConversation: true, conversations: [{ id: 'another' }] }) });
+    await reader.earlier(1, 50);
+    assert.deepEqual(notices, ['No matching conversation for this tab.']);
+    assert.equal(reader.session, undefined);
+    assert.equal(reader.chooser, undefined);
+});
+
 test('full dashboard handles cumulative updates before xterm, including a correction and a paste', async () => {
     const { bindIOSInput } = await load('iosTerminal.js');
     const listeners = {}, parent = {};

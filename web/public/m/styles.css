@@ -1028,6 +1028,19 @@ html.soa-ios #term > div:first-child { margin-block-start: auto; }
     padding-bottom: 4px;
 }
 #term-history > div { margin-bottom: 16px; }
+#term-history.term-saved-lines {
+    font: inherit;
+    white-space: pre-wrap;
+    margin: 0;
+    border: 0;
+    padding: 0;
+}
+#term-history.term-saved-lines > div {
+    margin: 0;
+    padding: 0 0 1lh 2ch;
+    text-indent: -2ch;
+}
+#term-history [data-role="user"] > span { color: var(--accent); }
 #term-history strong {
     display: block;
     margin-bottom: 4px;

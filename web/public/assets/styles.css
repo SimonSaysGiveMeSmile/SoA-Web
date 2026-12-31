@@ -916,6 +916,29 @@ html[data-load="high"] .set-row { transition: none !important; }
   padding: 4px 0 4px 6px;
 }
 .terms .term.active { display: block; }
+/* A terminal scrolls through saved lines and the real xterm grid in
+   sequence. A full-height grid keeps the PTY dimensions independent of
+   history length. The buttons remain outside the moving content. */
+.term-flow, .term-grid { position: relative; height: 100%; }
+.term-flow { overflow: hidden; overflow-anchor: none; }
+.term-grid { overflow: clip; }
+.term .term-grid .term-bands { inset: 0; }
+.term-flow .term-saved-lines {
+  font: var(--history-size)/var(--history-line) var(--history-font);
+  color: var(--history-color);
+  white-space: pre-wrap; overflow-wrap: anywhere; letter-spacing: normal;
+  user-select: text; -webkit-user-select: text; cursor: text;
+}
+.term-saved-lines > div { padding: 0 0 1lh 2ch; text-indent: -2ch; }
+.term-saved-lines [data-role="user"] > span { color: var(--soa-accent); }
+.term-history-choice, .term-history-note {
+  position: absolute; inset: 4px 6px auto; z-index: 7;
+  background: var(--soa-bg-panel); color: var(--soa-fg);
+  font: 13px/1.4 var(--font-mono); padding: 6px;
+  display: flex; align-items: center; gap: 6px;
+}
+.term-history-choice select { flex: 1; min-width: 0; }
+.term-history-choice button { min-width: 32px; min-height: 32px; }
 .terms .xterm { height: 100%; width: 100%; }
 .terms .xterm-viewport {
   background: transparent !important;
@@ -2086,39 +2109,29 @@ html[data-theme="light"] .wiz-pair-err, html[data-theme="dim"] .wiz-pair-err { c
     border: 1px solid var(--soa-line); border-radius: 14px;
 }
 #soa-conversation::backdrop { background: rgba(0, 0, 0, .46); }
-/* Codex can redraw a fixed screen without ever creating terminal rows.
-   Keep its saved conversation inside this tab and leave the live grid sized. */
-.term .term-scrollback {
-    position: absolute; inset: 0; z-index: 7; display: flex; flex-direction: column;
-    background: var(--soa-bg); color: var(--soa-fg); overflow: hidden; user-select: text;
-}
-.term-scrollback .devhist-head { background: var(--soa-bg-panel); justify-content: flex-start; }
-.term-scrollback .devhist-list, .term-scrollback .devhist-head { max-width: none; }
-.term-scrollback .devhist-item { background: transparent; }
-.term-scrollback .devhist-back { background: var(--soa-accent); color: var(--soa-bg); }
-:is(#soa-conversation, .term-scrollback) .devhist-head {
+#soa-conversation .devhist-head {
     flex-wrap: wrap; margin: 0; padding: 12px 16px; gap: 8px; border-bottom: 1px solid var(--soa-line);
 }
 #soa-conversation .devhist-head h2 { margin-right: auto; }
-:is(#soa-conversation, .term-scrollback) button { margin: 0; font-size: 12px; letter-spacing: normal; min-height: 34px; }
-:is(#soa-conversation, .term-scrollback) .devhist-sub { margin: 0; text-align: center; padding: 5px 12px; color: var(--soa-fg); }
-:is(#soa-conversation, .term-scrollback) .devhist-sub:empty { display: none; }
-:is(#soa-conversation, .term-scrollback) .devhist-list {
+#soa-conversation button { margin: 0; font-size: 12px; letter-spacing: normal; min-height: 34px; }
+#soa-conversation .devhist-sub { margin: 0; text-align: center; padding: 5px 12px; color: var(--soa-fg); }
+#soa-conversation .devhist-sub:empty { display: none; }
+#soa-conversation .devhist-list {
     display: block; flex: 1; margin: 0; padding: 0 clamp(16px, 4vw, 36px);
     overflow-y: auto; overscroll-behavior: contain; overflow-anchor: none; outline-offset: -3px;
 }
-:is(#soa-conversation, .term-scrollback) .devhist-item { border: 0; border-radius: 0; padding: 20px 0; }
-:is(#soa-conversation, .term-scrollback) .devhist-item + .devhist-item { border-top: 1px solid var(--soa-line); }
-:is(#soa-conversation, .term-scrollback) .devhist-title { margin: 0 0 7px; color: var(--soa-accent); }
-:is(#soa-conversation, .term-scrollback) .devhist-text {
+#soa-conversation .devhist-item { border: 0; border-radius: 0; padding: 20px 0; }
+#soa-conversation .devhist-item + .devhist-item { border-top: 1px solid var(--soa-line); }
+#soa-conversation .devhist-title { margin: 0 0 7px; color: var(--soa-accent); }
+#soa-conversation .devhist-text {
     max-height: none; overflow: visible; overflow-wrap: anywhere; padding: 0; border: 0;
     background: transparent; font: 15px/1.6 var(--font-mono); letter-spacing: normal;
 }
-:is(#soa-conversation, .term-scrollback) select { max-width: 100%; margin: 16px 0; }
+#soa-conversation select { max-width: 100%; margin: 16px 0; }
 @media (max-width: 560px) {
-    :is(#soa-conversation, .term-scrollback) .devhist-head h2 { width: 100%; }
-    :is(#soa-conversation, .term-scrollback) .devhist-head { padding: 10px; gap: 6px; }
-    :is(#soa-conversation, .term-scrollback) button { min-height: 40px; padding-inline: 8px; }
+    #soa-conversation .devhist-head h2 { width: 100%; }
+    #soa-conversation .devhist-head { padding: 10px; gap: 6px; }
+    #soa-conversation button { min-height: 40px; padding-inline: 8px; }
 }
 
 /* A tablet on the companion welcome chooses where the pairing lands. */

@@ -25,7 +25,7 @@ function harness({ width = 1000, height = 500, cell = { width: 10, height: 20 },
             this.clientWidth = width;
             this.clientHeight = height;
             this.children = [];
-            this.style = {};
+            this.style = { setProperty(key, value) { this[key] = value; } };
             this.dataset = {};
             this.listeners = {};
             this.parts = null;
@@ -120,7 +120,7 @@ function harness({ width = 1000, height = 500, cell = { width: 10, height: 20 },
         viewport.scrollTop = 0;
         viewport.scrollHeight = 1000;
         viewport.clientHeight = height;
-        rt.container.parts = { '.xterm-viewport': viewport, '.xterm-screen': new Element() };
+        rt.gridEl.parts = { '.xterm-viewport': viewport, '.xterm-screen': new Element() };
     }
     return {
         rt,
@@ -671,6 +671,22 @@ test('Codex redraws with no scrollback consume the first wheel and keep momentum
     rt.scrollToBottom();
     assert.equal(closed, 1);
     assert.equal(rt._follow, true);
+});
+
+test('Codex carries only the overscroll into saved rows and returns through native rows', () => {
+    const { rt, viewport } = readingTab();
+    const deltas = [];
+    rt.onReadback = dy => { deltas.push(dy); return { dispose() {} }; };
+    rt.container.emit('wheel', { deltaY: -530, stopPropagation() {} });
+    assert.deepEqual(deltas, [-30]);
+    assert.equal(rt.term._buf.viewportY, 0);
+    assert.equal(rt._liveBtn.hidden, false);
+    assert.equal(rt._historyBtn.hidden, true);
+    rt._resumeGrid(80);
+    assert.equal(viewport.scrollTop, 80);
+    assert.equal(rt.term._buf.viewportY, 4);
+    assert.equal(rt._follow, false);
+    assert.equal(rt._historyBtn.hidden, false);
 });
 
 test('Codex alternate screen without mouse tracking consumes both wheel directions instead of sending arrow keys', () => {

@@ -1282,29 +1282,32 @@ class ContextCanvas {
         ])));
     }
 
-    openConversation(id = this.getTabId(), inline = null) {
+    openConversation(id = this.getTabId()) {
         if (id == null) return;
-        if (!inline) document.getElementById('soa-conversation')?.close();
-        const dialog = inline
-            ? el('section', { class: 'term-scrollback', 'aria-label': 'Codex history' })
-            : el('dialog', { id: 'soa-conversation', 'aria-label': 'Full conversation' });
+        const previous = document.getElementById('soa-conversation');
+        previous?.close();
+        previous?.remove();
+        const rt = this.shell?.tabs.get(id);
+        const inTerminal = firstPage => {
+            if (id !== this.getTabId() || this.shell.tabs.get(id) !== rt) return;
+            if (this.shell.viewMode !== 'tabs') this.shell._setView('tabs');
+            this.shell._browserWorkspace?.hide(false);
+            rt.readHistory(firstPage);
+        };
+        if (rt?._agent === 'codex') return inTerminal();
+        const dialog = el('dialog', { id: 'soa-conversation', 'aria-label': 'Full conversation' });
+        const showDialog = () => {
+            if (dialog.open || !dialog.isConnected) return;
+            if (id !== this.getTabId()) { dialog.remove(); return; }
+            dialog.showModal();
+        };
         const list = el('div', { class: 'devhist-list', tabindex: '0', role: 'region', 'aria-label': 'Messages' });
         const status = el('p', { class: 'devhist-sub', role: 'status', text: 'Loading…' });
-        const close = el('button', { class: 'devhist-back', text: inline ? '↓ Live' : 'Close',
-            onclick: () => inline ? inline.live() : dialog.close() });
+        const close = el('button', { class: 'devhist-back', text: 'Close', onclick: () => dialog.close() });
         const older = el('button', { class: 'devhist-copy', text: 'Earlier messages' });
         const refresh = el('button', { class: 'devhist-copy', text: 'Refresh', onclick: () => load(true) });
         const controller = new AbortController();
         let cursor = null, thread = null, selectedThread = null;
-        // The first trackpad flick can finish before the first request does.
-        // Apply the accumulated distance once the list has real geometry.
-        let pending = inline?.delta || 0, positioned = false;
-        const position = () => {
-            if (positioned || !thread || !list.childElementCount || !list.clientHeight) return;
-            list.scrollTop = list.scrollHeight - list.clientHeight + pending;
-            pending = 0;
-            positioned = true;
-        };
         const load = async (reset = false) => {
             if (older.disabled || controller.signal.aborted) return;
             older.disabled = refresh.disabled = true;
@@ -1317,9 +1320,18 @@ class ContextCanvas {
                     const url = api(this.backend, `/api/agent-history?tab=${id}${before != null ? '&before=' + before : ''}${selectedThread ? '&session=' + encodeURIComponent(selectedThread) : ''}`);
                     const response = await fetch(url, { credentials: 'include', cache: 'no-store', signal: controller.signal });
                     data = await response.json();
-                    if (controller.signal.aborted) return;
+                    if (controller.signal.aborted || !dialog.isConnected) return;
+                    if (id !== this.getTabId()) { dialog.remove(); return; }
                     if (!response.ok || !data.ok) throw new Error(data.error || 'Conversation unavailable');
-                    if (inline && data.agent !== 'codex') throw new Error('This tab is no longer running Codex.');
+                    // The history endpoint can identify a new Codex tab before
+                    // the first fleet update. Never render it as a chat dialog.
+                    if (rt && data.agent === 'codex') {
+                        dialog.remove();
+                        if (this.shell.tabs.get(id) !== rt || id !== this.getTabId()) return;
+                        rt.setAgent('codex');
+                        return inTerminal(data);
+                    }
+                    showDialog();
                     if (thread && thread !== data.sessionId) throw new Error('This tab switched conversations. Close and reopen history.');
                     if (data.chooseConversation) break;
                     thread = data.sessionId;
@@ -1339,7 +1351,7 @@ class ContextCanvas {
                 const fragment = document.createDocumentFragment();
                 for (const message of data.messages) {
                     fragment.append(el('article', { class: 'devhist-item' }, [
-                        el('p', { class: 'devhist-title', text: message.role === 'user' ? 'You' : data.agent === 'codex' ? 'Codex' : 'Claude' }),
+                        el('p', { class: 'devhist-title', text: message.role === 'user' ? 'You' : 'Claude' }),
                         el('pre', { class: 'devhist-text', text: message.text }),
                     ]));
                 }
@@ -1350,60 +1362,20 @@ class ContextCanvas {
                 if (reset) list.replaceChildren(fragment); else list.prepend(fragment);
                 cursor = data.nextBefore; older.hidden = !data.hasMore;
                 status.textContent = data.hasMore ? (data.messages.length ? '' : 'More history available') : 'Beginning of conversation';
-                if (anchor) {
-                    list.scrollTop += anchor.getBoundingClientRect().top - previous + pending;
-                    pending = 0;
-                } else {
-                    positioned = false;
-                    position();
-                }
-                if (inline && reset && cursor != null && list.clientHeight && list.scrollHeight <= list.clientHeight) {
-                    // One short page may contain just a prompt after a large tool record.
-                    queueMicrotask(() => load());
-                }
-                if (!inline) list.focus({ preventScroll: true });
-            } catch (error) { status.textContent = error.message; }
+                if (anchor) list.scrollTop += anchor.getBoundingClientRect().top - previous;
+                else list.scrollTop = list.scrollHeight;
+                list.focus({ preventScroll: true });
+            } catch (error) { showDialog(); status.textContent = error.message; }
             finally { older.disabled = refresh.disabled = false; }
         };
         older.addEventListener('click', () => load());
-        const title = el('h2', { text: inline ? 'Codex history' : 'Conversation' });
-        dialog.append(el('header', { class: 'devhist-head' },
-            inline ? [close, title, older, refresh] : [title, older, refresh, close]), status, list);
-        const dispose = () => { controller.abort(); dialog.remove(); };
-        if (!inline) {
-            dialog.addEventListener('close', dispose, { once: true });
-            document.body.append(dialog); dialog.showModal();
-            return load(true);
-        }
-
-        const scroll = dy => {
-            if (!positioned) {
-                pending += dy;
-                if (dy > 0 && pending >= 0) inline.live();
-                return;
-            }
-            const target = list.scrollTop + dy;
-            list.scrollTop = target;
-            if (dy < 0 && list.scrollTop <= 1 && cursor != null) {
-                // Carry the part of the gesture that crossed the page edge.
-                pending = Math.max(-list.clientHeight, pending + Math.min(0, target));
-                load();
-            } else pending = 0;
-            if (dy > 0 && list.scrollHeight - list.clientHeight - list.scrollTop <= 1) inline.live();
-        };
-        const focus = () => list.focus({ preventScroll: true });
-        dialog.addEventListener('keydown', e => {
-            if (e.target.tagName === 'SELECT') return;
-            if (e.key === 'Escape' || e.key === 'End') inline.live();
-            else if (e.key === 'PageUp' || e.key === 'PageDown') scroll(list.clientHeight * (e.key === 'PageUp' ? -1 : 1));
-            else return;
-            e.preventDefault();
-            e.stopPropagation();
-        });
-        inline.host.appendChild(dialog);
-        focus();
-        load(true);
-        return { scroll, dispose, focus, show: position };
+        const title = el('h2', { text: 'Conversation' });
+        dialog.append(el('header', { class: 'devhist-head' }, [title, older, refresh, close]), status, list);
+        dialog.addEventListener('close', () => { controller.abort(); dialog.remove(); }, { once: true });
+        document.body.append(dialog);
+        // Don't flash a chat window while the tab's provider is unknown.
+        if (rt?._agent === 'claude') showDialog();
+        return load(true);
     }
 
     _renderSteps() {
