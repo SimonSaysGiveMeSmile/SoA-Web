@@ -966,11 +966,11 @@ html[data-load="high"] .set-row { transition: none !important; }
    status bar and inside the grid's own right edge, floats (so it can never
    change the terminal's height, and therefore can never cause a SIGWINCH), and
    is the single click back to the live screen. */
-.terms .term-reading {
+.term .term-reading {
   position: absolute; right: 14px; bottom: 34px; z-index: 6;
   display: flex; gap: 6px;
 }
-.terms .term-reading button {
+.term .term-reading button {
   padding: 7px 12px;
   font-family: var(--font-mono); font-size: 12px; line-height: 1;
   letter-spacing: 0.04em;
@@ -981,14 +981,11 @@ html[data-load="high"] .set-row { transition: none !important; }
   opacity: 0.92;
   animation: term-live-in 140ms ease-out;
 }
-.terms .term-reading .term-history {
-  color: var(--soa-fg); background: var(--soa-bg-panel); border: 1px solid var(--soa-line);
-}
-.terms .term-reading button:hover { opacity: 1; }
-.terms .term-reading button[hidden] { display: none; }
-@media (pointer: coarse) { .terms .term-reading button { min-height: 40px; } }
+.term .term-reading button:hover { opacity: 1; }
+.term .term-reading button[hidden] { display: none; }
+@media (pointer: coarse) { .term .term-reading button { min-height: 40px; } }
 @keyframes term-live-in { from { opacity: 0; transform: translateY(4px); } }
-@media (prefers-reduced-motion: reduce) { .terms .term-reading button { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .term .term-reading button { animation: none; } }
 .terms .xterm-screen { width: 100% !important; }
 .terms .term-empty {
   display: grid; place-items: center; height: 100%;

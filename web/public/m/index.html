@@ -32,6 +32,7 @@
     <link rel="apple-touch-icon" href="apple-touch-icon.png" />
     <title>Son of Anton · Mobile</title>
     <link rel="stylesheet" href="styles.css" />
+    <link rel="stylesheet" href="termHistory.css?v=history-button-20270101" />
     <link rel="stylesheet" href="pdfPreview.css?v=pdf-1" />
     <link rel="stylesheet" href="voice-chat.css" />
     <link rel="stylesheet" href="health.css" />
@@ -102,6 +103,7 @@
         <main id="stage">
             <section id="terminal-view" class="view active">
                 <pre id="term"></pre>
+                <button id="term-history-button" class="term-history" type="button" aria-label="Codex history" title="Show saved Codex history" hidden>History</button>
                 <button id="term-jump" class="term-jump" type="button" aria-label="Jump to latest output">↓ LATEST</button>
             </section>
             <section id="chat-view" class="view">
@@ -549,6 +551,6 @@
     </div>
 
     <div id="agent-toast"></div>
-    <script type="module" src="app.js"></script>
+    <script type="module" src="app.js?v=history-button-20270101"></script>
 </body>
 </html>

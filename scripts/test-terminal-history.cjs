@@ -77,13 +77,26 @@ for (const engine of [chromium, webkit]) test('Codex scrolls in the terminal in 
         assert.equal(await page.locator('dialog[open], .devhist-item, .term-scrollback').count(), 0);
         assert.equal(await page.evaluate(() => window.__SOA_WEB__._shell.viewMode), 'tabs');
     };
-    await wheel(-115);
-    await wheel(-30);
+    // A fixed screen has no native rows above it. Scrolling past the
+    // boundary must never request a transcript, even on repeated flicks.
+    await grid.locator('.xterm-screen').click();
+    await page.mouse.wheel(0, -115);
+    await wheel(-300);
+    await page.keyboard.press('Shift+PageUp');
+    assert.equal(await page.evaluate(() => !!window.__SOA_WEB__._shell.tabs.get(1)._reader), false);
+    assert.deepEqual(requests, []);
+    const history = term.getByRole('button', { name: 'Codex history' });
+    const corner = await history.boundingBox();
+    const box = await term.boundingBox();
+    assert.ok(corner && corner.x >= box.x && corner.x < box.x + 16 && corner.y >= box.y && corner.y < box.y + 16);
+    assert.ok(corner.y + corner.height <= before.y, 'History clears the first terminal row');
+    await history.click();
     await rows.nth(39).waitFor();
+    assert.equal(await history.isVisible(), false);
     await noChat();
     const after = await grid.boundingBox();
     assert.equal(after.height, before.height);
-    assert.ok(Math.abs(after.y - before.y - 145) < 2);
+    assert.ok(after.y > before.y + before.height - 2);
     assert.equal(await rows.first().textContent(), '› Saved line 40\n    <b>plain text</b>');
     assert.equal(await rows.locator('b').count(), 0);
     await wheel(-4000);
@@ -100,9 +113,13 @@ for (const engine of [chromium, webkit]) test('Codex scrolls in the terminal in 
     await page.keyboard.press('Escape');
     assert.equal(await rows.count(), 0);
     await page.keyboard.press('Shift+PageUp');
+    assert.equal(await history.isVisible(), true);
+    assert.equal(await rows.count(), 0);
+    await history.click();
     await rows.first().waitFor();
     await term.locator('.term-live').click();
     assert.equal(await rows.count(), 0);
+    assert.equal(await history.isVisible(), true);
 
     // With real scrollback the dedicated History control also stays inline.
     for (const client of ws.clients) client.send(JSON.stringify({
@@ -110,14 +127,21 @@ for (const engine of [chromium, webkit]) test('Codex scrolls in the terminal in 
     }));
     await page.waitForFunction(() => document.querySelector('.term.active .xterm-viewport').scrollTop > 100);
     await term.locator('.xterm-screen').hover();
-    await page.mouse.wheel(0, -60);
-    await term.locator('.term-history').click();
+    const count = requests.length;
+    await page.mouse.wheel(0, -6000);
+    await page.waitForFunction(() => document.querySelector('.term.active .xterm-viewport').scrollTop <= 1);
+    await wheel(-180);
+    assert.equal(await page.evaluate(() => !!window.__SOA_WEB__._shell.tabs.get(1)._reader), false);
+    assert.equal(requests.length, count);
+    assert.deepEqual(await history.boundingBox(), corner);
+    await history.click();
     await rows.first().waitFor();
     await noChat();
     assert.deepEqual(keys, []);
     await page.keyboard.type('test');
     assert.equal(await rows.count(), 0);
     await page.locator('.tab[data-tab-id="2"]').first().click();
+    assert.equal(await history.isVisible(), false);
     await page.evaluate(() => window.__SOA_WEB__._shell.contextPanel.openConversation(2));
     await page.locator('#soa-conversation[open] .devhist-item').first().waitFor();
     assert.equal(keys.join(''), 'test');

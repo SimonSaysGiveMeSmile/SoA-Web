@@ -7,12 +7,12 @@
  */
 
 // Scope-relative shell cache supports both standalone / and hosted /m/ apps.
-const VERSION = 'soa-mobile-terminal-history-20261231-' + new URL(self.registration.scope).pathname;
+const VERSION = 'soa-mobile-history-button-20270101-' + new URL(self.registration.scope).pathname;
 const SHELL = [
     '/',
     '/index.html',
     '/styles.css',
-    '/app.js',
+    '/app.js?v=history-button-20270101',
     '/pdfPreview.js?v=pdf-1',
     '/pdfPreview.css?v=pdf-1',
     '/quotaAccounts.js',
@@ -26,6 +26,7 @@ const SHELL = [
     '/ansi.js',
     '/terminal.js',
     '/termHistory.js',
+    '/termHistory.css?v=history-button-20270101',
     '/voice-chat.js',
     '/dictation.js',
     '/chat-attachments.js',

@@ -743,6 +743,7 @@ class App {
         this._userScrolledUp = false;
         this._currentView = 'terminal-view';   // HTML default; kept in sync by _showView
         this.termJump = document.getElementById('term-jump');
+        this.termHistoryButton = document.getElementById('term-history-button');
 
         this._micStream = null;
         this._micAnalyser = null;
@@ -803,13 +804,16 @@ class App {
         this._historyKeys = new Map();
         this._chatDrafts = new Map();
         document.getElementById('reconnect-history')?.addEventListener('click', () => this._openHistory());
-        document.getElementById('chat-history')?.addEventListener('click', () => {
-            if (!this._termHistory || this.socket?.state !== SocketState.CONNECTED || !this._codexTerminal()) {
-                return this._openHistory();
-            }
+        const readCodex = () => {
+            if (!this._termHistory || this.socket?.state !== SocketState.CONNECTED || this._terminalAgent() !== 'codex') return false;
             if (this._currentView !== 'terminal-view') this._showView('terminal-view');
             this.termEl.scrollTop = 0;
-            this._termHistory.earlier(this._activeTabId, this.termEl.clientHeight);
+            this._readTerminalHistory('codex', this.termEl.clientHeight);
+            return true;
+        };
+        this.termHistoryButton?.addEventListener('click', readCodex);
+        document.getElementById('chat-history')?.addEventListener('click', () => {
+            if (!readCodex()) this._openHistory();
         });
         // Saving serialises the whole on-device archive (up to ~1.4M chars) into
         // localStorage; doing it on every typed character stalled typing on
@@ -1663,7 +1667,6 @@ class App {
 
         this._termHistory = new TermHistory({
             host: this.termEl,
-            requiredAgent: this._ios ? null : 'codex',
             getGrid: () => this._tabStates.get(this._activeTabId)?.term.term.buffer.active,
             // A short grid may already be at scrollTop 0. In that case
             // prepending history doesn't fire a native scroll event.
@@ -1703,16 +1706,20 @@ class App {
             this._termTouch = false;
             const start = this._pullStart;
             this._pullStart = null;
-            if (this._ios || this._termHistory.tab != null || this._codexTerminal()) {
+            const agent = this._terminalAgent();
+            if (this._ios || this._termHistory.tab != null || agent === 'codex') {
                 this._userScrolledUp = !this._isAtBottom();
                 const end = e.changedTouches?.[0];
                 // With a short grid WebKit can synthesize a click even
                 // after a drag. A new tap resets this on touchstart.
                 this._ignoreTouchClick = !start || !end || e.type === 'touchcancel' ||
                     Math.hypot(end.clientX - start.x, end.clientY - start.y) > 10;
-                if (e.type === 'touchend' && start?.tab === this._activeTabId && !this._termSelected()) {
+                // Pulls can page through an open transcript. Only a confirmed
+                // Claude tab retains the original iOS pull-to-open shortcut.
+                if ((this._termHistory.node || (this._ios && agent === 'claude')) &&
+                    e.type === 'touchend' && start?.tab === this._activeTabId && !this._termSelected()) {
                     const distance = pullDistance(start, end, this.termEl.scrollTop);
-                    if (distance) this._termHistory.earlier(start.tab, distance);
+                    if (distance) this._readTerminalHistory(this._termHistory.agent || agent, distance);
                 }
                 if (this._termHistory.node && !this._userScrolledUp) this._returnToLive();
             }
@@ -2966,6 +2973,7 @@ class App {
         // Manager-gated: ignore fleet frames on a free/unlicensed install.
         if (!(this._caps && this._caps.manager)) return;
         this._manager = d;
+        this._updateHistoryButton();
         this._updateTodoBadge();
         // The snapshot carries every room (open first), so the meeting's roster,
         // relay meter and budget stay live off the existing 3s frame — no poll.
@@ -2980,7 +2988,11 @@ class App {
         if (!(this._caps && this._caps.manager)) return;
         try {
             const d = await this._api('/api/manager');
-            if (d && d.ok !== false && d.counts) { this._manager = d; this._updateTodoBadge(); }
+            if (d && d.ok !== false && d.counts) {
+                this._manager = d;
+                this._updateHistoryButton();
+                this._updateTodoBadge();
+            }
         } catch (_) { /* fall back to the last WS frame */ }
     }
 
@@ -3542,16 +3554,32 @@ class App {
         if (!this._history.available) this._voiceStatus('Browser storage is full or unavailable; new history may not survive closing this page.');
     }
 
-    _codexTerminal() {
+    _terminalAgent(screen) {
         const id = this._activeTabId;
-        const metadata = this._manager?.sessions?.find(s => s.id === id)
-            || this._snapshot?.tabs?.find(t => t.id === id);
-        const agent = sessionMetadata(metadata).agent;
-        if (agent) return agent === 'codex';
+        if (id == null) return null;
+        const agent = sessionMetadata(this._manager?.sessions?.find(s => s.id === id)).agent
+            || sessionMetadata(this._snapshot?.tabs?.find(t => t.id === id)).agent;
+        if (agent) return agent;
         const term = this._tabStates?.get(id)?.term.term;
         // Older snapshots omit the provider. Only use the visible CLI
         // signature, never a user-defined tab title or another tab's data.
-        return !!term && /^[ \t]*(?:[│╭]?[ \t]*OpenAI Codex\b|›(?:\s|$)|gpt-[\w.-]+\s+(?:minimal|low|medium|high|xhigh|max)\s*·)/im.test(screenText(term));
+        return term && /^[ \t]*(?:[│╭]?[ \t]*OpenAI Codex\b|›(?:\s|$)|gpt-[\w.-]+\s+(?:minimal|low|medium|high|xhigh|max)\s*·)/im.test(screen ?? screenText(term))
+            ? 'codex' : null;
+    }
+
+    _updateHistoryButton(screen) {
+        if (!this.termHistoryButton) return;
+        const hidden = this.socket?.state !== SocketState.CONNECTED || this._terminalAgent(screen) !== 'codex';
+        if (this.termHistoryButton.hidden !== hidden) this.termHistoryButton.hidden = hidden;
+    }
+
+    _readTerminalHistory(agent, distance) {
+        const history = this._termHistory;
+        if (history.pending || history.chooser) return;
+        // A stale Claude status must never let an iOS pull open a Codex
+        // transcript. Check the response before showing even a chooser.
+        history.requiredAgent = agent;
+        history.earlier(this._activeTabId, distance);
     }
 
     _openHistory() {
@@ -5018,6 +5046,7 @@ class App {
     }
 
     _setStatus(state, text) {
+        this._updateHistoryButton();
         this.statusDot.setAttribute('data-state', state);
         this.statusText.textContent = text;
         if (state === 'connected' && !this._diagTimer) {
@@ -5847,6 +5876,7 @@ class App {
 
     _renderActiveTerminal() {
         if (this._currentView !== 'terminal-view' || document.hidden) return;
+        this._updateHistoryButton();
         // Repaint the active tab's grid buffer (e.g. after a tab switch or a
         // snapshot). Content lives in each tab's TermBuffer; here we just render
         // whichever is active and fit the font.
@@ -6160,7 +6190,9 @@ class App {
         this._detectAt.set(id, Date.now());
         if (!this._mobileStatus) this._mobileStatus = new Map();
         const cur = this._mobileStatus.get(id);
-        const next = classifyAgent(screenText(ts.term.term), cur);
+        const screen = screenText(ts.term.term);
+        if (id === this._activeTabId) this._updateHistoryButton(screen);
+        const next = classifyAgent(screen, cur);
         if (next && next !== cur) {
             this._mobileStatus.set(id, next);
             this._setTabStatusDom(id, next);
