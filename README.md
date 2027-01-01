@@ -15,7 +15,7 @@ Derived from [SoA-Prod](https://github.com/SimonSaysGiveMeSmile) (the desktop So
 ## Features
 
 - **Web terminal with real shells.** `node-pty` on the server, xterm.js in the browser, framed JSON over WebSocket. Interactive tools (`vim`, `htop`, `claude`, `ssh`) work as they do locally.
-- **Read earlier Codex replies.** Scroll up, press Shift+Page Up or choose **Full conversation**. Saved prompts (`›`) and replies (`•`) appear directly above the terminal grid. Scroll down, press Escape or choose **↓ Live** to return to the prompt. On a phone, pull down at the top or choose **History**. Beyond the terminal buffer, only recorded messages are available.
+- **Read earlier Codex replies.** Choose **History** in the upper-left corner of the terminal to see saved prompts (`›`) and replies (`•`) inline. Ordinary scrolling and Shift+Page Up stay within the terminal buffer. To return to the prompt, choose **↓ Live** on desktop or **↓ Latest** on a phone.
 - **Phone companion.** A dependency-free mobile PWA at `/m/`, paired over a Cloudflare Quick Tunnel (ngrok / localtunnel fallback) with a QR code in the sidebar.
 - **Tabs that survive restarts.** Each tab's directory, scrollback and agent session are saved to disk and restored after a daemon restart (see [RECOVERY.md](RECOVERY.md)).
 - **Fleet manager for AI agents.** A supervisor tracks every tab's status, context use and stuck/needs-input state; `scripts/soa-sessions` lets a manager agent read and drive other sessions.

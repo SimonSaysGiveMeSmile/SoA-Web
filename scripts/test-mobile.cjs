@@ -11,6 +11,8 @@ const { webkit, chromium, devices } = require('playwright');
 async function fixture(t) {
     const app = express();
     const requests = [], writes = [];
+    // The first-run notice sits above the terminal's upper-left corner.
+    app.get('/release-notes.json', (_, res) => res.json({ notes: [] }));
     app.get('/api/ping', (_, res) => res.json({ ok: true, tokenRequired: false, passwordRequired: false }));
     app.get('/api/agent-history', (req, res) => {
         requests.push(req.query);
@@ -102,25 +104,44 @@ for (const device of ['Pixel 7', 'iPhone 15']) test(device + ' types once and sc
         await page.keyboard.press('Enter');
     }
     await field.blur();
-    if (ios) await pull(page);
-    else await page.locator('#chat-history').evaluate(el => el.click());
+    await pull(page);
+    assert.equal(await page.evaluate(() => window._app._termHistory.tab == null), true);
+    assert.deepEqual(requests, []);
+    const history = page.locator('#terminal-view').getByRole('button', { name: 'Codex history' });
+    const corner = await history.boundingBox();
+    const box = await page.locator('#terminal-view').boundingBox();
+    assert.ok(corner && corner.x >= box.x && corner.x < box.x + 16 && corner.y >= box.y && corner.y < box.y + 16);
+    assert.ok(corner.y + corner.height <= (await page.locator('#term').boundingBox()).y);
+    await history.tap();
     const chooser = page.locator('#term-history-choice select');
     await chooser.waitFor();
+    assert.equal(await history.isVisible(), false);
     assert.equal(requests.length, 1);
     assert.equal(await field.evaluate(el => document.activeElement === el), false);
     await chooser.selectOption('two');
     await page.waitForSelector('#term-history > div:nth-child(25)');
     await pull(page);
     await page.waitForSelector('#term-history > div:nth-child(50)');
+    assert.equal(await history.isVisible(), false);
     assert.deepEqual(requests.map(q => [q.session, q.before]), [[undefined, undefined], ['two', undefined], ['two', '1000']]);
     assert.equal(await page.locator('#term-history > div').first().textContent(), '• two message 1');
     assert.equal(await page.locator('#session-history, #term-history strong').count(), 0);
     assert.match(await page.locator('#term').textContent(), /Type a message/);
     assert.equal(await page.evaluate(() => window._app._currentView), 'terminal-view');
+    await page.locator('#term-jump').tap();
+    await history.waitFor();
+    await pull(page);
+    assert.equal(await page.evaluate(() => window._app._termHistory.tab == null), true);
+    assert.equal(requests.length, 3);
+    await page.locator('#chat-history').evaluate(el => el.click());
+    await chooser.waitFor();
+    await chooser.selectOption('two');
+    await page.waitForSelector('#term-history > div:nth-child(25)');
 
     await page.evaluate(() => window._app._switchTabLocal(2));
     await page.waitForFunction(() => document.querySelector('#term').textContent.includes('Shell row 144'));
     assert.equal(await page.locator('#term-history').count(), 0);
+    assert.equal(await history.isVisible(), false);
     const term = page.locator('#term');
     await term.evaluate(el => { el.scrollTop = 88; });
     await page.waitForSelector('#term-jump.visible');

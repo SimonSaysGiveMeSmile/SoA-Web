@@ -1,6 +1,16 @@
 {
   "notes": [
     {
+      "id": "2027-01-01-codex-history-button",
+      "date": "2027-01-01",
+      "kind": "fix",
+      "title": "Open Codex history on demand",
+      "body": "Choose History at the top left of a Codex terminal to read saved messages. Scrolling stays in the terminal until you open history.",
+      "where": "Codex terminal",
+      "where_phone": "Terminal",
+      "surfaces": ["desktop", "phone"]
+    },
+    {
       "id": "2026-12-31-codex-terminal-history",
       "date": "2026-12-31",
       "kind": "fix",

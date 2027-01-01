@@ -70,6 +70,7 @@ function harness({ width = 1000, height = 500, cell = { width: 10, height: 20 },
         // file reasons about: where the buffer ends and where you are looking.
         get buffer() { return { active: this._buf }; }
         scrollLines(n) { this._buf.viewportY = Math.max(0, Math.min(this._buf.baseY, this._buf.viewportY + n)); }
+        scrollToTop() { this._buf.viewportY = 0; }
         scrollToBottom() { this._buf.viewportY = this._buf.baseY; this.scrollToBottomCount++; }
         onData() {}
         onResize(listener) { this.resizeListener = listener; }
@@ -95,6 +96,7 @@ function harness({ width = 1000, height = 500, cell = { width: 10, height: 20 },
         resolveTheme: value => value,
         xtermTheme: () => ({}),
         tr: () => 'terminal',
+        maybeFocus: () => {},
         PERF: { on: false },
         LoadGuard: { high: false, frameMs: () => 16 },
         prender: () => {},
@@ -625,7 +627,7 @@ test('terminal client: a delayed Live callback cannot undo a new reading gesture
     assert.equal(rt._liveBtn.hidden, false);
     rt.scrollToBottom();
     assert.equal(rt.term._buf.viewportY, 25);
-    assert.equal(rt._historyBtn.hidden, true);
+    assert.equal(rt._historyBtn.hidden, false, 'History stays available at the live prompt');
 });
 
 test('terminal client: Codex offers saved messages when the terminal has no older rows', () => {
@@ -640,7 +642,7 @@ test('terminal client: Codex offers saved messages when the terminal has no olde
     assert.equal(rt._historyBtn.hidden, true);
 });
 
-test('Codex redraws with no scrollback consume the first wheel and keep momentum in the same reader', () => {
+test('Codex redraws with no scrollback only page saved output after an explicit open', () => {
     const { rt, viewport } = readingTab();
     rt.term._buf.baseY = rt.term._buf.viewportY = viewport.scrollTop = 0;
     viewport.scrollHeight = viewport.clientHeight;
@@ -655,13 +657,20 @@ test('Codex redraws with no scrollback consume the first wheel and keep momentum
     const wheel = (deltaY, extra = {}) => rt.container.emit('wheel', {
         deltaY, cancelable: true, preventDefault() { prevented++; }, stopPropagation() { stopped++; }, ...extra,
     });
+    assert.equal(rt._historyBtn.hidden, false);
     wheel(100);
     wheel(-100, { ctrlKey: true });
     wheel(-100, { __soaSynthetic: true });
     assert.equal(opened, 0);
     wheel(-35);
     wheel(-3, { deltaMode: 1 });
-    assert.deepEqual(deltas, [-35, -60]);
+    assert.equal(opened, 0);
+    assert.equal(rt._follow, true);
+    rt.readHistory();
+    rt.readHistory();
+    wheel(-35);
+    wheel(-3, { deltaMode: 1 });
+    assert.deepEqual(deltas, [-rt.flowEl.clientHeight, -35, -60]);
     assert.equal(opened, 1);
     assert.equal(prevented, 2);
     assert.equal(stopped, 2);
@@ -671,17 +680,22 @@ test('Codex redraws with no scrollback consume the first wheel and keep momentum
     rt.scrollToBottom();
     assert.equal(closed, 1);
     assert.equal(rt._follow, true);
+    assert.equal(rt._historyBtn.hidden, false);
 });
 
-test('Codex carries only the overscroll into saved rows and returns through native rows', () => {
+test('Codex overscroll stops at row zero until History is requested', () => {
     const { rt, viewport } = readingTab();
     const deltas = [];
     rt.onReadback = dy => { deltas.push(dy); return { dispose() {} }; };
     rt.container.emit('wheel', { deltaY: -530, stopPropagation() {} });
-    assert.deepEqual(deltas, [-30]);
+    assert.deepEqual(deltas, []);
     assert.equal(rt.term._buf.viewportY, 0);
     assert.equal(rt._liveBtn.hidden, false);
+    assert.equal(rt._historyBtn.hidden, false);
+    rt.readHistory();
+    assert.deepEqual(deltas, [-rt.flowEl.clientHeight]);
     assert.equal(rt._historyBtn.hidden, true);
+    viewport.scrollTop = 0; // The DOM clamps scrollTop at zero.
     rt._resumeGrid(80);
     assert.equal(viewport.scrollTop, 80);
     assert.equal(rt.term._buf.viewportY, 4);
@@ -698,18 +712,18 @@ test('Codex alternate screen without mouse tracking consumes both wheel directio
     const wheel = deltaY => rt.container.emit('wheel', { deltaY, cancelable: true,
         preventDefault() { prevented++; }, stopPropagation() { stopped++; } });
     wheel(-120);
-    assert.equal(opened, 1);
+    assert.equal(opened, 0);
     rt.scrollToBottom();
     wheel(85);
     assert.equal(prevented, 2);
     assert.equal(stopped, 2);
-    assert.equal(opened, 1);
+    assert.equal(opened, 0);
     rt.setAgent('claude');
     wheel(-120);
     assert.equal(stopped, 2, 'Claude input was not intercepted');
 });
 
-test('only Codex can extend a normal terminal at its oldest row, including with Shift+PageUp', () => {
+test('Shift+PageUp never opens Codex history and provider switches close it', () => {
     const { rt } = readingTab();
     let opens = 0, disposed = 0;
     rt.onReadback = () => { opens++; return { dispose: () => disposed++ }; };
@@ -722,14 +736,19 @@ test('only Codex can extend a normal terminal at its oldest row, including with 
     rt.term._buf.type = 'normal';
     rt.setAgent('claude');
     up();
+    rt.readHistory();
     assert.equal(opens, 0);
     rt.setAgent('codex');
     up();
+    assert.equal(opens, 0);
+    rt.readHistory();
     assert.equal(opens, 1);
     rt.setAgent('claude');
     assert.equal(disposed, 1);
     rt.setAgent('codex');
     up();
+    assert.equal(opens, 1);
+    rt.readHistory();
     rt.resetReplay();
     assert.equal(disposed, 2);
     rt.dispose();
@@ -752,7 +771,7 @@ test('terminal client: a repaint that never closes still cannot defer output twi
     assert.equal(rt._wq.length, 0);
 });
 
-test('iOS drag pulls up fixed-screen Codex history and leaves horizontal pans alone', () => {
+test('iOS terminal drags only page Codex history after an explicit open', () => {
     const { context, rt, viewport } = readingTab();
     context.IOS = true;
     rt.term.modes.mouseTrackingMode = 'none';
@@ -766,5 +785,9 @@ test('iOS drag pulls up fixed-screen Codex history and leaves horizontal pans al
     rt.container.emit('touchstart', drag(20, 10));
     rt.container.emit('touchmove', drag(20, 54));
     rt.container.emit('touchmove', drag(20, 60));
-    assert.deepEqual(moves, [-44, -6]);
+    assert.deepEqual(moves, []);
+    rt.readHistory();
+    rt.container.emit('touchstart', drag(20, 10));
+    rt.container.emit('touchmove', drag(20, 54));
+    assert.deepEqual(moves, [-rt.flowEl.clientHeight, -44]);
 });

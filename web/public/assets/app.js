@@ -620,17 +620,19 @@ class TabRuntime {
         this._liveBtn.hidden = true;
         this._historyBtn = el('button', {
             type: 'button', class: 'term-history', text: 'History',
-            title: 'Scroll to earlier Codex output',
+            'aria-label': 'Codex history', title: 'Show saved Codex history',
             onclick: () => this.readHistory(),
         });
-        this._historyBtn.hidden = true;
-        this.container.appendChild(el('div', { class: 'term-reading' }, [this._historyBtn, this._liveBtn]));
+        this._historyBtn.hidden = this._agent !== 'codex';
+        this.container.appendChild(this._historyBtn);
+        this.container.appendChild(el('div', { class: 'term-reading' }, this._liveBtn));
         // Capture intent before xterm handles it. Its render can precede the
         // DOM scroll event, especially for Shift+PageUp and trackpad flicks.
         this.container.addEventListener('wheel', (e) => {
             if (!e.deltaY || e.ctrlKey || e.metaKey || e.__soaSynthetic) return;
             const unit = e.deltaMode === 1 ? (this._cellHeight() || 18) : e.deltaMode === 2 ? vp?.clientHeight || 1 : 1;
-            if (this._scrollHistory(e.deltaY * unit)) {
+            if (this._reader || this._blockArrowScroll()) {
+                this._reader?.scroll(e.deltaY * unit);
                 if (e.cancelable) e.preventDefault();
                 e.stopPropagation();
                 return;
@@ -653,7 +655,7 @@ class TabRuntime {
                 if (e.target?.closest?.('select,button')) return;
                 if (e.key === 'Escape' || e.key === 'End') this.scrollToBottom();
                 else if (e.key === 'PageUp' || e.key === 'PageDown') {
-                    this._scrollHistory(this.flowEl.clientHeight * (e.key === 'PageUp' ? -1 : 1));
+                    this._reader.scroll(this.flowEl.clientHeight * (e.key === 'PageUp' ? -1 : 1));
                 } else {
                     // Keep xterm as the input target. The first typed key
                     // must reach the existing prompt exactly once.
@@ -666,11 +668,11 @@ class TabRuntime {
                 return;
             }
             if (e.shiftKey && e.key === 'PageUp' && !e.ctrlKey && !e.altKey && !e.metaKey) {
-                if (this._scrollHistory(-this.container.clientHeight)) {
+                if (this._blockArrowScroll()) {
                     e.preventDefault();
                     e.stopPropagation();
                 } else this._readIntent(-1);
-            } else if (this._follow) this._historyBtn.hidden = true;
+            }
         }, true);
         this._attachTouchScroll();
         this._attachTouchFocusGuard();
@@ -685,23 +687,18 @@ class TabRuntime {
         return !!mode && mode !== 'none';
     }
 
+    // Only the History button and the explicit Full conversation command
+    // enter saved output. Native scrollback always stops at its first row.
     readHistory(firstPage) {
-        if (this._agent !== 'codex' || !this._opened) return;
+        if (this._agent !== 'codex' || !this._opened || !this.onReadback) return;
         if (!this._reader) {
             this.setFollow(false);
             this.term.scrollToTop();
-            this._startReadback(-this.flowEl.clientHeight, firstPage);
+            this._syncHistoryStyle();
+            this._reader = this.onReadback(-this.flowEl.clientHeight, firstPage);
+            this._historyBtn.hidden = true;
         }
         maybeFocus(this);
-    }
-
-    _startReadback(dy, firstPage) {
-        this._syncHistoryStyle();
-        this._reader = this.onReadback?.(dy, firstPage);
-        if (!this._reader) return false;
-        this.setFollow(false);
-        this._historyBtn.hidden = true;
-        return true;
     }
 
     _syncHistoryStyle() {
@@ -718,49 +715,24 @@ class TabRuntime {
         this._noteFollow();
     }
 
-    // A Codex redraw can fill a screen with cursor moves and never push a
-    // single line into xterm history. At the top, continue directly into
-    // the saved conversation. Never replay transcript text into the PTY.
-    _scrollHistory(dy) {
-        if (this._reader) {
-            this._reader.scroll(dy);
-            return true;
-        }
-        if (this._agent !== 'codex' || !this.onReadback) return false;
-        const buf = this.term.buffer.active;
-        // Codex also runs in the alternate buffer. Without a mouse request
-        // xterm converts wheel motion there into repeated prompt arrow keys.
-        // Consume downward momentum even after the reader has just closed.
-        if (buf.type === 'alternate') {
-            if (this._mouseOn()) return false;
-            if (dy > 0) return true;
-        }
-        if (dy >= 0) return false;
-        if (buf.viewportY > 0) {
-            // Only apply the portion of the gesture that crossed row zero.
-            const top = this._vp?.scrollTop;
-            if (!(top > 0) || top + dy >= 0) return false;
-            this._scrollPixels(-top);
-            dy += top;
-        }
-        return this._startReadback(dy);
+    // Without a mouse request xterm translates alternate-screen wheel
+    // motion to arrow keys. Don't let a flick edit the Codex prompt.
+    _blockArrowScroll() {
+        return this._agent === 'codex' && this.term.buffer.active.type === 'alternate' && !this._mouseOn();
     }
 
     _closeReadback() {
         if (!this._reader) return;
         this._reader.dispose();
         this._reader = null;
-        this._historyBtn.hidden = this._follow || this._agent !== 'codex';
+        this._historyBtn.hidden = this._agent !== 'codex';
     }
 
     _readIntent(dy) {
         const buf = this.term.buffer.active;
         if (buf.type === 'alternate') return;
-        // A short or reconnected Codex screen can have no rows above it.
-        // Still offer the conversation without pretending we left the tail.
-        if (this._agent === 'codex' && !buf.baseY) {
-            this._historyBtn.hidden = dy >= 0;
-        } else if (dy < 0) this.setFollow(false);
+        if (this._agent === 'codex' && !buf.baseY) return;
+        if (dy < 0) this.setFollow(false);
     }
 
     // For gestures we handle ourselves, commit the row synchronously. A
@@ -796,11 +768,10 @@ class TabRuntime {
     // never touch the event, and a short drag stays a tap.
     _attachTouchScroll() {
         const c = this.container;
-        let lastY = null, startY = 0, startX = 0, moved = false, wheelAcc = 0;
+        let lastY = null, startY = 0, moved = false, wheelAcc = 0;
         c.addEventListener('touchstart', (e) => {
             if (e.touches.length !== 1 || e.target?.closest?.('select,button')) { lastY = null; return; }
             lastY = startY = e.touches[0].clientY;
-            startX = e.touches[0].clientX;
             moved = false; wheelAcc = 0;
         }, { passive: true, capture: true });
         c.addEventListener('touchmove', (e) => {
@@ -817,10 +788,8 @@ class TabRuntime {
             const dy = lastY - y;
             lastY = y;
             if (!dy) return;
-            // Drag past row zero on a fixed Codex screen.
-            if ((this._reader || (y - startY >= 32 &&
-                y - startY > Math.abs(e.touches[0].clientX - startX))) &&
-                this._scrollHistory(dy)) {
+            if (this._reader || this._blockArrowScroll()) {
+                this._reader?.scroll(dy);
                 if (e.cancelable) e.preventDefault();
                 e.stopPropagation();
                 return;
@@ -909,7 +878,6 @@ class TabRuntime {
         if (this._follow === on) return;
         this._follow = on;
         if (this._liveBtn) this._liveBtn.hidden = on;
-        if (this._historyBtn) this._historyBtn.hidden = on || this._agent !== 'codex';
         if (on) this._followTail(true);
     }
 
@@ -1123,9 +1091,13 @@ class TabRuntime {
     setAgent(agent) {
         const next = agent === 'codex' || agent === 'claude' ? agent : null;
         if (next === this._agent) return;
+        const hadHistory = this._agent === 'codex';
         this._closeReadback();
         this._agent = next;
-        if (this._historyBtn) this._historyBtn.hidden = this._follow || next !== 'codex';
+        this.container.dataset.agent = next || '';
+        if (this._historyBtn) this._historyBtn.hidden = next !== 'codex';
+        // Fit the inset once on provider changes, never on a scroll or click.
+        if (this._opened && hadHistory !== (next === 'codex')) this.fitNow();
         if (next === 'codex') this.write(TabRuntime.MOUSE_RESET);
     }
 
@@ -1666,7 +1638,6 @@ class TabRuntime {
         if (!this._opened) return;
         this._follow = true;
         if (this._liveBtn) this._liveBtn.hidden = true;
-        if (this._historyBtn) this._historyBtn.hidden = true;
         try { this.term.scrollToBottom(); } catch (_) {}
         // Reflow and queued writes can finish later. Honour any reading
         // gesture that started in the meantime in both callbacks.
