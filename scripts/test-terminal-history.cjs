@@ -48,6 +48,36 @@ async function fixture(t) {
     return { url: 'http://127.0.0.1:' + server.address().port, keys, requests, ws };
 }
 
+// Chrome can reuse even a must-revalidate response on Back. Keep the HTTP
+// cache enabled here (Playwright routing disables it) and simulate a release.
+test('Back after a deployment picks up the current terminal UI and runtime config', async t => {
+    const { headers } = require('../vercel.json');
+    const app = express();
+    let build = 'old';
+    app.get('/away', (_, res) => res.send('Another page'));
+    app.get(['/', '/_config.js'], (req, res) => {
+        const rule = headers.find(h => h.source === req.path);
+        const policy = rule?.headers.find(h => h.key.toLowerCase() === 'cache-control');
+        res.set('Cache-Control', policy?.value || 'public, max-age=0, must-revalidate');
+        if (req.path === '/_config.js') return res.type('js').send(`window.configBuild = "${build}";`);
+        res.send(`<script src="/_config.js"></script><main>${build}</main>`);
+    });
+    const server = app.listen(0, '127.0.0.1');
+    t.after(() => server.close());
+    await once(server, 'listening');
+    const origin = 'http://127.0.0.1:' + server.address().port;
+    const browser = await chromium.launch({ executablePath: process.env.SOA_BROWSER_EXECUTABLE });
+    t.after(() => browser.close());
+    const page = await browser.newPage();
+    const versions = () => page.evaluate(() => [document.querySelector('main').textContent, window.configBuild]);
+    await page.goto(origin);
+    assert.deepEqual(await versions(), ['old', 'old']);
+    await page.goto(origin + '/away');
+    build = 'current';
+    await page.goBack();
+    assert.deepEqual(await versions(), ['current', 'current']);
+});
+
 for (const engine of [chromium, webkit]) test('Codex scrolls in the terminal in ' + engine.name(), async t => {
     const { url, keys, requests, ws } = await fixture(t);
     const browser = await engine.launch(engine === chromium ? { executablePath: process.env.SOA_BROWSER_EXECUTABLE } : {});
