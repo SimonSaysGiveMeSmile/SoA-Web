@@ -72,13 +72,57 @@ async function pull(page) {
     });
 }
 
-for (const device of ['Pixel 7', 'iPhone 15']) test(device + ' types once and scrolls through terminal output', async t => {
-    const { url, requests, writes } = await fixture(t);
+async function mobilePage(t, device) {
     const ios = device === 'iPhone 15';
     const browser = ios ? await webkit.launch() : await chromium.launch({ executablePath: process.env.SOA_BROWSER_EXECUTABLE });
     t.after(() => browser.close());
     const page = await browser.newPage({ ...devices[device], serviceWorkers: 'block' });
     page.setDefaultTimeout(8000);
+    return page;
+}
+
+for (const device of ['Pixel 7', 'iPhone 15']) test(device + ' can select, persist and leave clear glass', async t => {
+    const { url, writes } = await fixture(t);
+    const page = await mobilePage(t, device);
+    const root = page.locator('html');
+    const openThemes = async () => {
+        await page.tap('#btn-overflow');
+        await page.tap('#btn-settings');
+    };
+    await page.goto(url);
+    await page.waitForFunction(() => document.querySelector('#term').textContent.includes('Type a message'));
+    assert.equal(await root.getAttribute('data-theme'), 'mono');
+    await openThemes();
+    for (const [theme, scheme] of [['glass-day', 'light'], ['glass-night', 'dark']]) {
+        await page.tap('.theme-swatch[data-theme="' + theme + '"]');
+        assert.equal(await root.getAttribute('data-scheme'), scheme);
+        assert.equal(await page.locator('.theme-swatch[aria-pressed="true"]').getAttribute('data-theme'), theme);
+        assert.match(await page.locator('.settings-sheet').evaluate(el => getComputedStyle(el).backgroundColor), /^rgb\(/);
+        for (const selector of ['#topbar', '#tabs .tab:not(.active)', '#chat-composer']) {
+            const style = await page.locator(selector).first().evaluate(el => {
+                const s = getComputedStyle(el);
+                return [s.backgroundColor, s.backdropFilter || s.webkitBackdropFilter || 'none', s.boxShadow];
+            });
+            assert.match(style[0], /^rgba\(.*0\.0[68]\)$/);
+            assert.equal(style[1], 'none');
+            assert.doesNotMatch(style[2], /inset/);
+        }
+    }
+    await page.reload();
+    await page.waitForSelector('html[data-theme="glass-night"]');
+    await page.emulateMedia({ contrast: 'more' });
+    assert.equal(await page.locator('#app').evaluate(el => getComputedStyle(el).backgroundImage), 'none');
+    assert.match(await page.locator('#topbar').evaluate(el => getComputedStyle(el).backgroundColor), /^rgb\(/);
+    await openThemes();
+    await page.tap('.theme-swatch[data-theme="mono"]');
+    assert.equal(await root.getAttribute('data-theme'), 'mono');
+    assert.deepEqual(writes, []);
+});
+
+for (const device of ['Pixel 7', 'iPhone 15']) test(device + ' types once and scrolls through terminal output', async t => {
+    const { url, requests, writes } = await fixture(t);
+    const ios = device === 'iPhone 15';
+    const page = await mobilePage(t, device);
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
     const documents = [];
