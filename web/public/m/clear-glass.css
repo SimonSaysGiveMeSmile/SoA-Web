@@ -1,0 +1,136 @@
+/* Two opt-in mobile themes. One stationary field behind the scrolling views.
+   Transparent surfaces reveal it directly, without a filter pass per item. */
+html[data-theme="glass-day"] {
+    --glass: rgba(170, 197, 217, .08);
+    --glass-shadow: 0 1px 2px #10304c0b, 0 10px 22px -10px #16395636;
+    --glass-low: 0 2px 6px #16395613;
+    --glass-blue: #075ebc;
+    --glass-ice: #80d9eb78;
+    --glass-sky: #8bafe864;
+    --glass-light: #ffffffd6;
+    --glass-shade: #85bbde38;
+    --glass-paper: #f5faffb8;
+}
+html[data-theme="glass-night"] {
+    --glass: rgba(156, 190, 214, .06);
+    --glass-shadow: 0 2px 3px #02081726, 0 14px 30px -12px #0009;
+    --glass-low: 0 2px 6px #03091638;
+    --glass-blue: #1263be;
+    --glass-ice: #0788a866;
+    --glass-sky: #406bc579;
+    --glass-light: #92caea1f;
+    --glass-shade: #275b7f33;
+    --glass-paper: #071321ba;
+}
+
+html[data-theme^="glass-"] {
+    --glass-field:
+        radial-gradient(130% 53% at 111% 6%, var(--glass-sky), transparent 82%),
+        radial-gradient(115% 48% at -18% 22%, var(--glass-ice), transparent 81%),
+        radial-gradient(134% 74% at -27% 8%, transparent 62%, var(--glass-light) 80%, transparent 81%),
+        radial-gradient(132% 78% at 120% 94%, var(--glass-ice), transparent 65%, var(--glass-shade) 76%, transparent 77%),
+        radial-gradient(104% 48% at 3% 105%, var(--glass-sky), transparent 90%);
+}
+html[data-theme^="glass-"] #app {
+    background-color: var(--bg);
+    background-image: var(--glass-field);
+}
+html[data-theme^="glass-"] #diag-toggle {
+    color: var(--fg-dim);
+    border-color: transparent;
+    opacity: 1;
+}
+html[data-theme^="glass-"] :is(#topbar, #tabs, #kbd, .chat-composer, .meet-bar, .meet-composer, .manager-bar),
+html[data-theme^="glass-"] :is(.tabchip, #topbar .bb-btn, #tabs .tab, .k, .term-history, .overflow-btn) {
+    background: var(--glass);
+    border-color: transparent;
+    box-shadow: var(--glass-low);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+}
+
+/* Keep the text plane quiet and the existing terminal grid intact. */
+html[data-theme^="glass-"] #term {
+    background: var(--glass-paper);
+}
+html[data-theme^="glass-"] .kbd-compose {
+    background: var(--glass-paper);
+    border-color: transparent;
+}
+html[data-theme^="glass-"] .kbd-hidden-input { background: transparent; }
+html[data-theme^="glass-"] :is(.kbd-hidden-input, .chat-input)::placeholder {
+    color: var(--fg-dim);
+    opacity: 1;
+}
+
+/* The chat stylesheet normally adds a second light field and a masked rim. */
+html[data-theme^="glass-"] #chat-view::before,
+html[data-theme^="glass-"] #chat-view::after,
+html[data-theme^="glass-"] #chat-view .vc-glass::before {
+    content: none;
+    animation: none;
+}
+html[data-theme^="glass-"] :is(#chat-view .vc-glass, #install-hint, .chat-msg.agent, .w-card, .overflow-tile, .theme-swatch) {
+    background: var(--glass);
+    border-color: transparent;
+    box-shadow: var(--glass-shadow);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+}
+html[data-theme^="glass-"] :is(.tabchip, #topbar .bb-btn, #tabs .tab, .k, .term-history, .overflow-btn, .overflow-tile, .theme-swatch):active {
+    background: var(--accent-bg-hover);
+}
+html[data-theme^="glass-"] :is(.theme-swatch.active, #kbd .k.k-mod.active, .k.pressed, .overflow-btn[aria-pressed="true"]) {
+    background: var(--accent-bg-hover);
+    border-color: var(--accent);
+}
+html[data-theme^="glass-"] :is(#tabs .tab.active, #topbar .bb-btn[aria-pressed="true"], .chat-msg.you, #chat-view .chat-send[type="submit"]) {
+    color: #fff;
+    background: var(--glass-blue);
+    border-color: transparent;
+    box-shadow: var(--glass-low);
+}
+html[data-theme^="glass-"] #tabs .tab.active[data-status]::before {
+    box-shadow: 0 0 0 2px white;
+}
+
+/* Translucent controls over an opaque sheet keep terminal text out of menus. */
+html[data-theme^="glass-"] :is(.overflow-sheet, .tabsheet, .settings-sheet, .reconnect-card, .bcast-sheet) {
+    background-color: var(--panel-bg);
+    background-image: var(--glass-field);
+    border-color: transparent;
+    box-shadow: 0 -12px 42px #020c2433;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+}
+html[data-theme^="glass-"] :is(#settings-overlay, #tabsheet-overlay, #overflow-overlay, #reconnect-overlay, #broadcast-overlay, #convene-overlay) {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+}
+html[data-theme^="glass-"] :is(.tab-menu, .term-jump) {
+    background: var(--panel-bg);
+    box-shadow: var(--glass-shadow);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+}
+html[data-theme^="glass-"] :is(button, input, textarea, select):focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+}
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) {
+    html[data-theme^="glass-"] {
+        --glass: var(--bg-alt);
+        --glass-paper: var(--bg);
+        --glass-field: none;
+        --glass-shadow: none;
+        --glass-low: none;
+    }
+    html[data-theme^="glass-"] :is(.overflow-sheet, .tabsheet, .settings-sheet, .reconnect-card, .bcast-sheet) { box-shadow: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+    html[data-theme^="glass-"] :is(.tab, .chat-status-dot, .status-dot, .meet-dot, .fleet-dot),
+    html[data-theme^="glass-"] .tab[data-status]::before,
+    html[data-theme^="glass-"] .chat-status-text::after {
+        animation: none;
+    }
+}

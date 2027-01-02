@@ -56,7 +56,7 @@ function openMacControl(url) {
 // diagnostics panel so a phone (no console) can confirm whether it loaded the
 // latest code or a stale cached bundle. If the panel shows an old marker, the
 // service worker / HTTP cache is stale → use FORCE RELOAD in Settings.
-const MOBILE_BUILD = 'web · 2026-11-02';
+const MOBILE_BUILD = 'web · 2027-01-01 glass';
 
 const STORAGE_KEY = 'son-of-anton.session';
 const THEME_KEY = 'son-of-anton.theme';
@@ -402,6 +402,32 @@ const THEMES = {
             '--font':           "'Familjen Grotesk', -apple-system, BlinkMacSystemFont, system-ui, sans-serif",
         },
         colorScheme: 'light',
+    },
+};
+
+// Keep the existing Liquid palettes available. The two clear variants use
+// the same fonts and metrics, with solid text over the changing background.
+THEMES['glass-day'] = {
+    name: 'Glass Day',
+    preview: ['#e8f1fa', '#075ebc'],
+    colorScheme: 'light',
+    vars: {
+        ...THEMES['liquid-glass'].vars,
+        '--bg': '#eef5fb', '--bg-alt': '#fcfdff',
+        '--fg': '#10243c', '--fg-dim': '#314862', '--fg-faint': '#50667a',
+        '--accent': '#064f9d', '--panel-bg': '#f3f8fc',
+        '--warn': '#864600', '--err': '#b32032',
+    },
+};
+THEMES['glass-night'] = {
+    name: 'Glass Night',
+    preview: ['#102035', '#9edaff'],
+    colorScheme: 'dark',
+    vars: {
+        ...THEMES['liquid-dark'].vars,
+        '--bg': '#081222', '--bg-alt': '#132439',
+        '--fg': '#f5faff', '--fg-dim': '#c4d6eb', '--fg-faint': '#a2bbd1',
+        '--accent': '#a7dbff', '--panel-bg': '#101f33',
     },
 };
 
@@ -1750,6 +1776,7 @@ class App {
             btn.type = 'button';
             btn.className = 'theme-swatch' + (id === this._currentTheme ? ' active' : '');
             btn.dataset.theme = id;
+            btn.setAttribute('aria-pressed', String(id === this._currentTheme));
 
             const [bgColor, accentColor] = theme.preview;
             btn.innerHTML = `
@@ -1770,6 +1797,7 @@ class App {
         applyTheme(id);
         this.themeGrid.querySelectorAll('.theme-swatch').forEach(el => {
             el.classList.toggle('active', el.dataset.theme === id);
+            el.setAttribute('aria-pressed', String(el.dataset.theme === id));
         });
     }
 
